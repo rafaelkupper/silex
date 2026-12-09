@@ -1,0 +1,67 @@
+# Example llama-swap configuration for Silex (Qwen4-35B-A3B on RTX 3090 / SM86).
+# Replace /path/to/silex and /path/to/models/Qwen4-35B-A3B with your local directories.
+#
+# Three profiles:
+#   1. silex-iq4xs-2gpu: 2x RTX 3090 UD-IQ4_XS (EP=2/TP=2, 511 tok/s fresh code, 524-545 think,
+#                        652 HTTP code, 820 copy-edit, 520 8-slot, 64K-256K paged int8 KV)
+#   2. silex-q8-2gpu:    2x RTX 3090 True Q8_0 (EP=2/TP=2, 420 tok/s fresh code, 462 M2B code,
+#                        755 copy-edit, 484 8-slot, 256K paged int8 KV, deterministic seed)
+#   3. silex-iq4xs-1gpu: 1x RTX 3090 UD-IQ4_XS on GPU 1 (EP=1/TP=1, ZERO AllReduce, 380 tok/s
+#                        fresh code, 380 think, 596-696 copy-edit; leaves GPU 0 100% free!)
+
+models:
+  silex-iq4xs-2gpu:
+    proxy: http://127.0.0.1:${PORT}
+    cmd: >
+      python3
+      /path/to/silex/server/server.py
+      --daemon /path/to/silex/build/silex-daemon
+      --trunk /path/to/models/Qwen4-35B-A3B/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf
+      --ple /path/to/models/Qwen4-35B-A3B/Qwen4-35B-A3B-PLE-Q8_0.gguf
+      --tokenizer /path/to/models/Qwen4-35B-A3B/tokenizer.json
+      --dflash2 /path/to/models/Qwen4-35B-A3B/dflash2-qwen4-35b-a3b-q8.pack
+      --loop-adapter /path/to/models/Qwen4-35B-A3B/Qwen4-35B-A3B-Loop.safetensors
+      --max-seq 65536
+      --max-slots 8
+      --model-id silex-iq4xs-2gpu
+      --host 127.0.0.1
+      --port ${PORT}
+    checkEndpoint: /health
+    ttl: 600
+
+  silex-q8-2gpu:
+    proxy: http://127.0.0.1:${PORT}
+    cmd: >
+      python3
+      /path/to/silex/server/server.py
+      --daemon /path/to/silex/build/silex-daemon
+      --trunk /path/to/models/Qwen4-35B-A3B/qwen4-35b-a3b-Q8_0-trunk40.gguf
+      --ple /path/to/models/Qwen4-35B-A3B/Qwen4-35B-A3B-PLE-Q8_0.gguf
+      --tokenizer /path/to/models/Qwen4-35B-A3B/tokenizer.json
+      --dflash2 /path/to/models/Qwen4-35B-A3B/dflash2-qwen4-35b-a3b-q8.pack
+      --loop-adapter /path/to/models/Qwen4-35B-A3B/Qwen4-35B-A3B-Loop.safetensors
+      --max-seq 65536
+      --max-slots 8
+      --model-id silex-q8-2gpu
+      --host 127.0.0.1
+      --port ${PORT}
+    checkEndpoint: /health
+    ttl: 600
+
+  silex-iq4xs-1gpu:
+    proxy: http://127.0.0.1:${PORT}
+    cmd: >
+      python3
+      /path/to/silex/server/server.py
+      --daemon /path/to/silex/build/silex-1gpu-daemon
+      --trunk /path/to/models/Qwen4-35B-A3B/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf
+      --ple /path/to/models/Qwen4-35B-A3B/Qwen4-35B-A3B-PLE-Q8_0.gguf
+      --tokenizer /path/to/models/Qwen4-35B-A3B/tokenizer.json
+      --dflash2 /path/to/models/Qwen4-35B-A3B/dflash2-qwen4-35b-a3b-q8.pack
+      --max-seq 65536
+      --gpu-id 1
+      --model-id silex-iq4xs-1gpu
+      --host 127.0.0.1
+      --port ${PORT}
+    checkEndpoint: /health
+    ttl: 600

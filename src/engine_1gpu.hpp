@@ -1,0 +1,296 @@
+#pragma once
+
+#include "dflash2.hpp"
+#include "gguf.hpp"
+#include "kernels_batch.cuh"
+#include "kernels_layers.cuh"
+#include "kv_cache.cuh"
+#include "quant_k.cuh"
+#include "quant_soa.cuh"
+#include "sampler.hpp"
+#include "suffix_drafter.hpp"
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace q4 {
+
+// =============================================================================
+// Single-GPU (1x RTX 3090, EP=1 / TP=1) UD-IQ4_XS Qwen4-35B-A3B Engine
+//   - MoE gate+up: native IQ4_XS (4.25 bpw, 11.40 GiB for all 256 experts)
+//   - MoE down:    native Q4_K   (4.50 bpw,  6.04 GiB for all 256 experts)
+//   - Dense/Attn/LM-Head: SOA MatQ8_0 (2.34 GiB, full TP=1, ZERO AllReduce!)
+//   - Paged int8 QSA KV (2 KV heads) + DFlash2 + Wide-64 Suffix + CUDA Graphs!
+// =============================================================================
+
+struct Layer1GPU {
+    // HC mixers
+    const float* hc_attn_norm = nullptr;
+    MatQ8_0      hc_attn_down_inj; // [260, 8192]
+    MatQ8_0      hc_attn_up_t;     // [8192, 256]
+
+    const float* hc_ffn_norm = nullptr;
+    MatQ8_0      hc_ffn_down_inj;  // [260, 8192]
+    MatQ8_0      hc_ffn_up_t;      // [8192, 256]
+
+    // Layer-1 PLE
+    MatQ8_0      ple_key_val;      // [10240, 2048]
+    const float* ple_norm_key   = nullptr;
+    const float* ple_norm_query = nullptr;
+    const float* ple_norm_conv  = nullptr;
+    const half*  ple_conv1d     = nullptr; // [8192, 4] FP16
+
+    // Full TP=1 GDN (30 layers: 16 K-heads, 32 V-heads)
+    MatQ8_0      gdn_in_proj;      // [12352, 2048] = Q[2048]+K[2048]+V[4096]+Z[4096]+a[32]+b[32]
+    const float* ssm_a     = nullptr; // [32]
+    const float* ssm_dt    = nullptr; // [32]
+    const float* ssm_conv  = nullptr; // [8192, 4]
+    const float* ssm_norm  = nullptr; // [128]
+    MatQ8_0      ssm_out;             // [2048, 4096]
+
+    // Full TP=1 QSA (10 layers: 16 Q-heads, 2 KV-heads)
+    MatQ8_0      qsa_qkv_proj;     // [9216, 2048] = Q+Gate[8192] + K[512] + V[512]
+    const float* attn_q_norm = nullptr; // [256]
+    const float* attn_k_norm = nullptr; // [256]
+    MatQ8_0      attn_output;      // [2048, 4096]
+
+    // Full EP=1 4-bit MoE (ALL 256 experts on 1 GPU in PRMT + HW16 SOA!)
+    const float*  ffn_gate_inp    = nullptr; // [256, 2048] F32 (fallback for T > 8)
+    MatQ8_0       ffn_gate_inp_q8;           // [256, 2048] Q8_0 SOA (dp4a router for T=1,4,6,8!)
+    MatIQ4_XS_SOA moe_gate_up_iq4;            // [256 * 1024, 2048] PRMT SOA (interleaved gate/up)
+    MatQ4_K_SOA   moe_down_q4k;               // [256 * 2048, 512]  HW16 SOA
+
+    // Shared expert
+    MatQ8_0      ffn_gate_up_shexp;   // [1024, 2048]
+    MatQ8_0      ffn_down_shexp;      // [2048, 512]
+    const float* ffn_gate_inp_shexp = nullptr; // [2048]
+
+    // Optional control vector direction
+    const float* cvec_dir = nullptr;  // [2048]
+};
+
+struct Qwen4Model1GPU {
+    int dev_id = 0; // Default GPU index (override via --gpu-id)
+    GgufFile trunk_gguf;
+    GgufFile ple_gguf;
+    GgufFile cvec_gguf;
+
+    // Host-resident embeddings (0 MiB VRAM)
+    const uint8_t*   h_token_embd_raw  = nullptr;
+    GgmlType         token_embd_type   = GgmlType::Q8_0;
+    const BlockQ8_0* h_ple_table       = nullptr;
+
+    uint64_t ple_mult[3] = {23703573157769ULL, 20109073645365ULL, 8052911324071ULL};
+    uint64_t ple_head_offset[16] = {
+        0ULL, 10000019ULL, 20000098ULL, 30000201ULL, 40000322ULL, 50000461ULL, 60000602ULL, 70000771ULL,
+        80000960ULL, 90001183ULL, 100001412ULL, 110001659ULL, 120001912ULL, 130002173ULL, 140002444ULL, 150002747ULL
+    };
+    uint64_t ple_head_vocab[16] = {
+        10000019ULL, 10000079ULL, 10000103ULL, 10000121ULL, 10000139ULL, 10000141ULL, 10000169ULL, 10000189ULL,
+        10000223ULL, 10000229ULL, 10000247ULL, 10000253ULL, 10000261ULL, 10000271ULL, 10000303ULL, 10000339ULL
+    };
+
+    bool  has_cvec   = false;
+    float cvec_scale = 1.0f;
+
+    uint8_t* vram_arena = nullptr;
+    size_t   vram_bytes = 0;
+
+    const float* out_hc_norm = nullptr;
+    MatQ8_0      out_hc_down;
+    MatQ8_0      out_hc_up_t;
+    MatQ8_0      lm_head_full; // [248320, 2048]
+    Layer1GPU    layers[Qwen4Config::kLayers];
+
+    bool load(const std::string& trunk_path, const std::string& ple_path,
+              const std::string& cvec_path, float cvec_alpha, int gpu_id, std::string& err);
+    void destroy();
+
+    void lookup_token_embd(int32_t tok, float* out_f32) const;
+    void lookup_ple_embd(int32_t tok_cur, int32_t tok_prev1, int32_t tok_prev2, float* out_f32) const;
+};
+
+struct Batch1GPUPacket {
+    int32_t pos;
+    int32_t T;
+    int32_t pad[2];
+    float emb[64 * 2048];
+    float ple[64 * 2048];
+};
+
+struct Spec1GPUStats {
+    int    prompt_tokens    = 0;
+    int    generated_tokens = 0;
+    int    verify_steps     = 0;
+    int    dflash2_steps    = 0;
+    int    suffix_steps     = 0;
+    int    draft_proposed   = 0;
+    int    draft_accepted   = 0;
+    double prefill_ms       = 0.0;
+    double decode_ms        = 0.0;
+};
+
+class Qwen4Engine1GPU {
+public:
+    static constexpr int kMaxChunkT  = 64;
+    static constexpr int kMaxVerifyT = 16;
+
+    bool init(Qwen4Model1GPU* model, int max_seq = 65536, bool use_graphs = true);
+    bool init_dflash2(const std::string& pack_path, std::string& err);
+    void destroy();
+    void reset_sequence();
+
+    int32_t step_token(int32_t token_id, bool compute_logits);
+    int32_t prefill_tokens(const int32_t* tokens, int n, const float* img_embs = nullptr, int n_img = 0);
+
+    std::vector<int32_t> generate_speculative(
+        const std::vector<int32_t>& prompt,
+        int max_new_tokens,
+        const SamplingParams& sp,
+        bool use_dflash2,
+        bool use_suffix,
+        int32_t eos_id,
+        Spec1GPUStats& stats,
+        const float* img_embs = nullptr,
+        int n_img = 0,
+        std::function<void(int32_t)> on_token = nullptr);
+
+    int  seq_pos() const { return pos_; }
+    int  max_seq() const { return max_seq_; }
+    bool has_dflash2() const { return dflash2_.is_loaded(); }
+
+private:
+    void record_t1(bool include_lm_head);
+    void record_batch(int T, bool commit_immediately, bool compute_logits,
+                      bool need_sampling_stats, const int32_t* draft_ids_for_stats,
+                      float inv_temp, bool capture_taps, bool force_write_logits = false);
+    void run_batch(const int32_t* tokens, int T, bool commit_immediately,
+                   bool compute_logits, bool need_sampling_stats,
+                   const int32_t* draft_ids_for_stats, float inv_temp,
+                   bool capture_taps, const float* img_embs = nullptr,
+                   int n_img = 0, int* img_cursor = nullptr);
+    void commit_batch(int n_commit, bool sync = true);
+    void capture_graphs();
+
+    Qwen4Model1GPU* model_ = nullptr;
+    int  dev_id_ = 1;
+    int  max_seq_ = 0;
+    int  max_pages_ = 0;
+    int  pos_ = 0;
+    bool use_graphs_ = true;
+    std::vector<int32_t> history_;
+
+    int     pending_pos0_ = 0;
+    int     pending_T_    = 0;
+    int32_t pending_tokens_[kMaxVerifyT] = {};
+    bool    pending_has_taps_ = false;
+
+    cudaStream_t    stream_ = nullptr;
+    cudaStream_t    copy_s_ = nullptr;
+    cudaEvent_t     ev_commit_ = nullptr;
+    bool            commit_inflight_ = false;
+    cudaGraphExec_t g_t1_decode_ = nullptr;
+    cudaGraphExec_t g_v4_  = nullptr;
+    cudaGraphExec_t g_v6_  = nullptr;
+    cudaGraphExec_t g_v8_  = nullptr;
+    cudaGraphExec_t g_v8_stoch_ = nullptr; // T=8 verify with logits materialized (stochastic sampling)
+    cudaGraphExec_t g_v16_ = nullptr;
+    cudaGraphExec_t g_commit_[9] = {}; // CUDA-graphed commit_batch for n_commit = 1..8!
+
+    DFlash2Drafter dflash2_;
+    SuffixDrafter  suffix_;
+    float*         d_taps_ = nullptr; // [64, 5 * 2048]
+
+    // Packets
+    Batch1GPUPacket* h_pkt_ = nullptr;
+    Batch1GPUPacket* d_pkt_ = nullptr;
+
+    // Persistent sequence state (TP=1: 32 GDN V-heads, 2 QSA KV-heads)
+    float*   ple_hist_ = nullptr;
+    float*   gdn_conv_[30] = {};
+    float*   gdn_ssm_[30]  = {};
+    int32_t* d_page_table_ = nullptr;
+    int8_t*  qsa_k_qs_[10] = {}; // [max_pages * 128, 2, 256]
+    half*    qsa_k_d_[10]  = {}; // [max_pages * 128, 2, 8]
+    int8_t*  qsa_v_qs_[10] = {};
+    half*    qsa_v_d_[10]  = {};
+
+    // Batched scratch (sized for T <= 64, lm_head for T <= 16!)
+    float*   b_res_hc_       = nullptr;
+    float*   b_hc_xn_        = nullptr;
+    int8_t*  b_hc_xn_qs_     = nullptr;
+    float*   b_hc_xn_d_      = nullptr;
+    float*   b_hc_lo_inj_    = nullptr;
+    float*   b_cur_          = nullptr;
+    int8_t*  b_cur_qs_       = nullptr;
+    float*   b_cur_d_        = nullptr;
+    float*   b_attn_out_     = nullptr;
+
+    int8_t*  b_ple_emb_qs_   = nullptr;
+    float*   b_ple_emb_d_    = nullptr;
+    float*   b_ple_kv_out_   = nullptr;
+    float*   b_ple_kn_       = nullptr;
+    float*   b_ple_qn_       = nullptr;
+    float*   b_ple_gated_    = nullptr;
+    float*   b_ple_normed_   = nullptr;
+
+    float*   b_gdn_in_[30]   = {}; // [0]: [64, 12352], [1..29]: [16, 12352]
+    float*   b_gdn_qkv_[30]  = {}; // [0]: [64, 8192],  [1..29]: [16, 8192]
+    float*   b_gdn_rec_      = nullptr; // [64, 4096]
+    int8_t*  b_attn_in_qs_   = nullptr; // [64, 4096]
+    float*   b_attn_in_d_    = nullptr; // [64, 128]
+
+    float*   b_qsa_qkv_      = nullptr; // [64, 9216]
+    float*   b_qsa_q_        = nullptr; // [64, 16, 256]
+    float*   b_qsa_gate_     = nullptr; // [64, 16, 256]
+    float*   b_qsa_split_acc_= nullptr; // [64, kQsaSplitK, 16, 256]
+    float*   b_qsa_split_m_  = nullptr; // [64, kQsaSplitK, 16]
+    float*   b_qsa_split_l_  = nullptr; // [64, kQsaSplitK, 16]
+
+    float*   b_moe_logits_   = nullptr; // [64, 256]
+    int32_t* b_moe_top_e_    = nullptr; // [64, 8]
+    float*   b_moe_top_w_    = nullptr; // [64, 8]
+    int32_t* b_moe_n_loc_    = nullptr; // [64]
+    int32_t* b_moe_uniq_e_   = nullptr; // [256]
+    int32_t* b_moe_uniq_off_ = nullptr; // [257]
+    int32_t* b_moe_n_uniq_   = nullptr; // [1]
+    int32_t* b_moe_pair_tok_ = nullptr; // [512]
+    int32_t* b_moe_s2p_      = nullptr; // [512]
+    float*   b_moe_pair_hid_ = nullptr; // [512, 512]
+    int8_t*  b_moe_pair_qs_  = nullptr; // [512, 512]
+    float*   b_moe_pair_d_   = nullptr; // [512, 16]
+    float*   b_moe_pair_s_   = nullptr; // [512, 16]
+    float*   b_moe_pair_out_ = nullptr; // [512, 2048]
+    float*   b_moe_out_f_    = nullptr; // [64, 2048]
+
+    float*   b_shexp_mid_f_  = nullptr; // [64, 512]
+    int8_t*  b_shexp_mid_qs_ = nullptr; // [64, 512]
+    float*   b_shexp_mid_d_  = nullptr; // [64, 16]
+    float*   b_shexp_gate_s_ = nullptr; // [64]
+    float*   b_shexp_out_f_  = nullptr; // [64, 2048]
+
+    float*   b_lm_logits_    = nullptr; // [16, 248320] (~15.2 MiB)
+    float*   b_lm_blk_val_   = nullptr; // [16, 31040]
+    int32_t* b_lm_blk_idx_   = nullptr; // [16, 31040]
+    float*   b_lm_best_val_  = nullptr; // [16]
+    int32_t* b_lm_best_idx_  = nullptr; // [16]
+
+    int32_t* b_draft_ids_    = nullptr; // [16]
+    float*   b_samp_max_     = nullptr; // [16]
+    float*   b_samp_se_      = nullptr; // [16]
+    float*   b_samp_dl_      = nullptr; // [16]
+    float*   b_samp_tv_      = nullptr; // [16 * kSampleTopK]
+    int32_t* b_samp_ti_      = nullptr; // [16 * kSampleTopK]
+
+    // Pinned host readback
+    float*   h_best_v_  = nullptr; // [16]
+    int32_t* h_best_i_  = nullptr; // [16]
+    float*   h_samp_max_= nullptr;
+    float*   h_samp_se_ = nullptr;
+    float*   h_samp_dl_ = nullptr;
+    float*   h_samp_tv_ = nullptr;
+    int32_t* h_samp_ti_ = nullptr;
+};
+
+} // namespace q4

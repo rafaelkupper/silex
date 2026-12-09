@@ -1,0 +1,175 @@
+#pragma once
+
+#include "gguf.hpp"
+#include "kernels_q8.cuh"
+#include "quant_soa.cuh"
+#include <cuda_fp16.h>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace q4 {
+
+struct Qwen4Config {
+    static constexpr int kLayers       = 40;
+    static constexpr int kEmbd         = 2048;
+    static constexpr int kHC           = 4;
+    static constexpr int kHCDim        = 8192;
+    static constexpr int kHCLowRank    = 256;
+    static constexpr int kNHead        = 16;
+    static constexpr int kNKVHead      = 2;
+    static constexpr int kHeadDim      = 256;
+    static constexpr int kRopeDim      = 64;
+    static constexpr int kExperts      = 256;
+    static constexpr int kExpertsUsed  = 8;
+    static constexpr int kExpFF        = 512;
+    static constexpr int kSsmKHeads    = 16;
+    static constexpr int kSsmVHeads    = 32;
+    static constexpr int kSsmStateDim  = 128;
+    static constexpr int kSsmInner     = 4096;
+    static constexpr int kSsmConvK     = 4;
+    static constexpr int kVocab        = 248320;
+    static constexpr int kPleLayer     = 1;
+    static constexpr int kPleHeads     = 16;
+    static constexpr int kPleHeadDim   = 128;
+    static constexpr int kPleNgram     = 3;
+    static constexpr int kPleConvK     = 4;
+    static constexpr int kPleHistLen   = 9; // (4 - 1) * 3
+    static constexpr int kPleEosId     = 248044;
+    static constexpr float kRmsEps     = 1e-6f;
+    static constexpr float kRopeBase   = 10000000.0f;
+
+    // TP=2 per-GPU head counts
+    static constexpr int kGdnLocalKHeads = 8;
+    static constexpr int kGdnLocalVHeads = 16;
+    static constexpr int kGdnLocalQKV    = 4096; // 8*128 + 8*128 + 16*128
+    static constexpr int kGdnLocalInProj = 6176; // 4096 QKV + 2048 Z + 16 alpha + 16 beta
+    static constexpr int kQsaLocalQHeads = 8;
+    static constexpr int kQsaLocalKVHeads = 1;
+    static constexpr int kQsaLocalQKV    = 4608; // 8*512 Q+gate + 256 K + 256 V
+    static constexpr int kQsaIdxQK       = 640;  // 4*128 indexer Q + 128 indexer K
+
+    static constexpr bool is_qsa(int il) { return (il % 4) == 3; }
+    static constexpr int qsa_idx(int il) { return il / 4; } // 0..9
+    static constexpr int gdn_idx(int il) { return il - (il / 4); } // 0..29
+};
+
+struct LayerWeightsGPU {
+    // 4-stream Hyper-Connections (replicated, fused down+inject & transposed up!)
+    const float* hc_attn_norm     = nullptr; // F32 [8192]
+    MatQ8_0      hc_attn_down_inj;           // Q8_0 SOA [260, 8192] (rows 0..255 down, 256..259 inject)
+    MatQ8_0      hc_attn_up_t;               // Q8_0 SOA [2048*4, 256] (row d*4 + c)
+
+    const float* hc_ffn_norm      = nullptr; // F32 [8192]
+    MatQ8_0      hc_ffn_down_inj;            // Q8_0 SOA [260, 8192]
+    MatQ8_0      hc_ffn_up_t;                // Q8_0 SOA [2048*4, 256]
+
+    // Head-Parallel TP=2 GDN weights (valid when !is_qsa(il))
+    MatQ8_0      gdn_in_proj;                // Q8_0 SOA [6176, 2048] (QKV[4096] + Z[2048] + alpha[16] + beta[16])
+    const float* ssm_a_local      = nullptr; // F32 [16]
+    const float* ssm_dt_local     = nullptr; // F32 [16]
+    const float* ssm_conv1d_local = nullptr; // F32 [4096, 4]
+    const float* ssm_norm         = nullptr; // F32 [128]
+    MatQ8_0      ssm_out_local;              // Q8_0 SOA [2048, 2048] (col-sliced to 16 local V-heads!)
+
+    // Head-Parallel TP=2 QSA weights (valid when is_qsa(il))
+    MatQ8_0      qsa_qkv_proj;               // Q8_0 SOA [4608, 2048] (Q+gate[4096] + K[256] + V[256])
+    const float* attn_q_norm      = nullptr; // F32 [256]
+    const float* attn_k_norm      = nullptr; // F32 [256]
+    MatQ8_0      attn_output_local;          // Q8_0 SOA [2048, 2048] (col-sliced to 8 local Q-heads!)
+    MatQ8_0      idx_qk_proj;                // Q8_0 SOA [640, 2048] (Q[512] + K[128] Lightning Indexer)
+    const float* idx_q_norm       = nullptr; // F32 [128]
+    const float* idx_k_norm       = nullptr; // F32 [128]
+
+    // PLE weights (valid ONLY at il == 1, replicated)
+    MatQ8_0      ple_key_val;                // Q8_0 SOA [10240, 2048] (key[8192] + val[2048])
+    const float* ple_norm_key     = nullptr; // F32 [8192]
+    const float* ple_norm_query   = nullptr; // F32 [8192]
+    const float* ple_norm_conv    = nullptr; // F32 [8192]
+    const half*  ple_conv1d       = nullptr; // F16 [8192, 4]
+
+    // MoE Router + Shared Expert (replicated; gate & up interleaved [512, 2, 2048]!)
+    const float* ffn_gate_inp       = nullptr; // F32 [256, 2048] (fallback for T > 8)
+    MatQ8_0      ffn_gate_inp_q8;              // Q8_0 SOA [256, 2048] (dp4a router, -0.16 ms across 40L!)
+    const float* ffn_gate_inp_shexp = nullptr; // F32 [2048]
+    MatQ8_0      ffn_gate_up_shexp;            // Q8_0 SOA [1024, 2048] (row 2*r=gate, 2*r+1=up)
+    MatQ8_0      ffn_down_shexp;               // Q8_0 SOA [2048, 512]
+
+    // Asymmetric EP=2 Sharded Routed Experts ([exp_base, exp_base + exp_count))
+    MatQ8_0       ffn_gate_up_exps_local;       // Q8_0 SOA [exp_count * 1024, 2048] (row 2*r=gate, 2*r+1=up)
+    MatQ8_0       ffn_down_exps_local;          // Q8_0 SOA [exp_count * 2048, 512]
+    MatIQ4_XS_SOA ffn_gate_up_exps_iq4;         // IQ4_XS PRMT SOA [exp_count * 1024, 2048] (when is_q4_moe)
+    MatQ4_K_SOA   ffn_down_exps_q4k;            // Q4_K HW16 SOA [exp_count * 2048, 512] (when is_q4_moe)
+
+    // Optional control vector direction (F32 [2048], layers 1..39)
+    const float* cvec_dir = nullptr;
+};
+
+struct RankModelGPU {
+    int dev_id = 0;
+    int exp_base = 0;
+    int exp_count = 128;
+    int lm_row_offset = 0;
+    int lm_rows = 124160;
+    size_t clean_vram_bytes = 0;
+
+    LayerWeightsGPU layers[Qwen4Config::kLayers];
+
+    // Output HC mixer (replicated)
+    const float* out_hc_norm = nullptr; // F32 [8192]
+    MatQ8_0      out_hc_down;           // Q8_0 SOA [256, 8192]
+    MatQ8_0      out_hc_up_t;           // Q8_0 SOA [2048*4, 256]
+
+    // Sharded LM head (124,160 rows per GPU)
+    MatQ8_0      lm_head_local;         // Q8_0 SOA [124160, 2048]
+
+    // Single bulk VRAM arena per GPU
+    uint8_t* vram_arena = nullptr;
+    size_t vram_bytes = 0;
+
+    // Quarantined bad physical VRAM slabs (held until destroy() so CUDA never hands them out)
+    std::vector<void*> quarantined_slabs;
+};
+
+struct Qwen4Model {
+    GgufFile trunk_gguf;
+    GgufFile ple_gguf;
+    GgufFile cvec_gguf;
+
+    // Host-resident tables (0 MiB VRAM!)
+    const BlockQ8_0* h_token_embd     = nullptr; // [248320, 2048] (when Q8_0)
+    const uint8_t*   h_token_embd_raw = nullptr; // raw pointer for Q8_0 or Q5_K
+    GgmlType         token_embd_type  = GgmlType::Q8_0;
+    const BlockQ8_0* h_ple_table      = nullptr; // [160003584, 128]
+    bool             is_q4_moe        = false;   // true when MoE experts are native IQ4_XS + Q4_K!
+
+    // PLE hash constants (exact from GGUF KV)
+    uint64_t ple_mult[3] = {23703573157769ULL, 20109073645365ULL, 8052911324071ULL};
+    uint64_t ple_head_offset[16] = {
+        0ULL, 10000019ULL, 20000098ULL, 30000201ULL, 40000322ULL, 50000461ULL, 60000602ULL, 70000771ULL,
+        80000960ULL, 90001183ULL, 100001412ULL, 110001659ULL, 120001912ULL, 130002173ULL, 140002444ULL, 150002747ULL
+    };
+    uint64_t ple_head_vocab[16] = {
+        10000019ULL, 10000079ULL, 10000103ULL, 10000121ULL, 10000139ULL, 10000141ULL, 10000169ULL, 10000189ULL,
+        10000223ULL, 10000229ULL, 10000247ULL, 10000253ULL, 10000261ULL, 10000271ULL, 10000303ULL, 10000339ULL
+    };
+
+    bool has_cvec = false;
+    float cvec_scale = 1.0f;
+
+    RankModelGPU gpu[2];
+
+    // exp_gpu0 == 0 -> auto-balance by clean VRAM after bad-slab quarantine!
+    bool load(const std::string& trunk_path,
+              const std::string& ple_path,
+              const std::string& cvec_path,
+              float cvec_alpha,
+              std::string& err,
+              int exp_gpu0 = 0);
+    void destroy();
+
+    void lookup_token_embd(int32_t tok, float* out_f32) const;
+    void lookup_ple_embd(int32_t tok_cur, int32_t tok_prev1, int32_t tok_prev2, float* out_f32) const;
+};
+
+} // namespace q4

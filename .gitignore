@@ -1,0 +1,26 @@
+# Build outputs
+build/
+*.o
+*.so
+*.a
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Model weights, packs, and temporary artifacts
+*.gguf
+*.pack
+*.safetensors
+*.bin
+*.sve
+*.sim.json
+
+# OS / Editor
+.DS_Store
+._*
+*.swp
+.vscode/
+.idea/

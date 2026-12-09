@@ -1,0 +1,65 @@
+CUDA_HOME ?= /usr/local/cuda
+NVCC      ?= $(CUDA_HOME)/bin/nvcc
+CXX       ?= g++
+ARCH      ?= sm_86
+
+CXXFLAGS  := -O3 -std=c++20 -Wall -Wextra -Isrc
+NVCCFLAGS := -O3 -std=c++20 -arch=$(ARCH) -Isrc --use_fast_math -Xcompiler -Wall,-Wextra
+
+BUILD_DIR ?= build
+
+.PHONY: all daemons tests m0 m1 m2b m3 m4 m5 clean
+
+all: daemons tests
+
+daemons: $(BUILD_DIR)/silex-daemon $(BUILD_DIR)/silex-1gpu-daemon
+tests: m0 m1 m2b m3 $(BUILD_DIR)/test_m5_1gpu
+
+m0: $(BUILD_DIR)/bench_pcie_allreduce $(BUILD_DIR)/test_gguf_inspect
+m1: $(BUILD_DIR)/test_m1_parity
+m2b: $(BUILD_DIR)/test_m2b_spec
+m3: $(BUILD_DIR)/test_m3_longctx
+m4: $(BUILD_DIR)/silex-daemon
+m5: $(BUILD_DIR)/test_m5_1gpu $(BUILD_DIR)/silex-1gpu-daemon
+
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+CORE_SRCS := src/engine.cu src/model.cu src/dflash2.cu src/loop_adapter.cu src/gguf.cpp
+CORE_HDRS := src/engine.hpp src/model.hpp src/dflash2.hpp src/loop_adapter.hpp \
+             src/kernels_q8.cuh src/kernels_layers.cuh src/kernels_batch.cuh \
+             src/kernels_ragged.cuh src/kernels_tc.cuh src/kv_cache.cuh \
+             src/quant_k.cuh src/quant_soa.cuh src/comm_pcie.cuh \
+             src/gguf.hpp src/sampler.hpp src/suffix_drafter.hpp
+
+$(BUILD_DIR)/bench_pcie_allreduce: tests/bench_pcie_allreduce.cu src/comm_pcie.cuh | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -o $@ tests/bench_pcie_allreduce.cu -lpthread
+
+$(BUILD_DIR)/test_gguf_inspect: tests/test_gguf_inspect.cpp src/gguf.cpp src/gguf.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -o $@ tests/test_gguf_inspect.cpp src/gguf.cpp
+
+$(BUILD_DIR)/test_m1_parity: tests/test_m1_parity.cu $(CORE_SRCS) $(CORE_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -o $@ tests/test_m1_parity.cu $(CORE_SRCS) -lpthread
+
+$(BUILD_DIR)/test_m2b_spec: tests/test_m2b_spec.cu $(CORE_SRCS) $(CORE_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -o $@ tests/test_m2b_spec.cu $(CORE_SRCS) -lpthread
+
+$(BUILD_DIR)/test_m3_longctx: tests/test_m3_longctx.cu $(CORE_SRCS) $(CORE_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -o $@ tests/test_m3_longctx.cu $(CORE_SRCS) -lpthread
+
+$(BUILD_DIR)/silex-daemon: src/server_daemon.cu $(CORE_SRCS) $(CORE_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -o $@ src/server_daemon.cu $(CORE_SRCS) -lpthread
+
+CORE_1GPU_SRCS := src/engine_1gpu.cu src/model.cu src/dflash2.cu src/gguf.cpp
+CORE_1GPU_HDRS := src/engine_1gpu.hpp src/quant_k.cuh src/quant_soa.cuh src/dflash2.hpp \
+                  src/kernels_q8.cuh src/kernels_layers.cuh src/kernels_batch.cuh \
+                  src/kv_cache.cuh src/gguf.hpp src/sampler.hpp src/suffix_drafter.hpp
+
+$(BUILD_DIR)/test_m5_1gpu: tests/test_m5_1gpu.cu $(CORE_1GPU_SRCS) $(CORE_1GPU_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -o $@ tests/test_m5_1gpu.cu $(CORE_1GPU_SRCS) -lpthread
+
+$(BUILD_DIR)/silex-1gpu-daemon: src/server_daemon_1gpu.cu $(CORE_1GPU_SRCS) $(CORE_1GPU_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -o $@ src/server_daemon_1gpu.cu $(CORE_1GPU_SRCS) -lpthread
+
+clean:
+	rm -rf $(BUILD_DIR)
