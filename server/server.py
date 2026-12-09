@@ -347,7 +347,7 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
             messages = body.get("messages", [])
             tools    = body.get("tools")
             stream   = bool(body.get("stream", False))
-            max_toks = int(body.get("max_tokens") or body.get("max_completion_tokens") or 4096)
+            max_toks = int(body.get("max_tokens") or body.get("max_completion_tokens") or 8192)
             temp     = float(body.get("temperature", 0.0))
             top_p    = float(body.get("top_p", 0.95))
             min_p    = float(body.get("min_p", 0.05 if temp > 0 else 0.0))
