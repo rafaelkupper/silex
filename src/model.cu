@@ -457,6 +457,10 @@ bool Qwen4Model::load(const std::string& trunk_path,
     const GgufTensor* t_oh_d = req(trunk_gguf, "output_hc_down.weight");
     const GgufTensor* t_oh_u = req(trunk_gguf, "output_hc_up.weight");
     if (!t_embd || !t_ple || !t_out || !t_oh_n || !t_oh_d || !t_oh_u) return false;
+    if (t_ple->type != GgmlType::Q8_0) {
+        err = "per_layer_token_embd.weight must be Q8_0 (pass the Q8_0 PLE shard, e.g. Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf)";
+        return false;
+    }
 
     h_token_embd     = reinterpret_cast<const BlockQ8_0*>(t_embd->data);
     h_token_embd_raw = t_embd->data;

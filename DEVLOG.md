@@ -540,3 +540,32 @@ To verify that the Break-500 Pass 1 & Pass 2 optimizations (specifically the `Q8
 **Key Takeaways:**
 1. Swapping `Q8_0` router vs exact `FP32` router yields identical Top-1 agreement (`42/48` on `UD-IQ4_XS`, `44/48` on `Q8_0`), identical exact rollout count (`5/10`), and noise-level KL delta (`+0.0008` on `UD-IQ4_XS`, `-0.0016` on `Q8_0`) — confirming **zero output-quality compromise** from `Q8_0` routing.
 2. `Silex UD-IQ4_XS` matches `llama.cpp UD-IQ4_XS`'s own KL distance to `Q8_0` (`0.1001` vs `0.1003`) while achieving tighter rollout similarity to `llama.cpp UD-IQ4_XS` (`0.8785`) than `Strata` itself (`0.8264–0.8345`).
+
+
+---
+
+## 15. 16-Slot CUDA-Graphed Ragged Continuous Batching & `B = 8 / 16` Aggregate Scaling (Breaking 1,000 tok/s!)
+
+The original M4 continuous batcher in `silex-daemon` was capped at `kMaxBatchSlots = 8`, ran eager kernel launches (~600/step), and still used the legacy 1-CTA PHB combine + FP32 router + unfused Shexp/MoE kernels (`519.5 tok/s` @ `B=8`), while `silex-1gpu-daemon` was 1-slot FIFO only.
+
+### What We Built
+1. **`2× RTX 3090` (`silex-daemon`) Upgraded to 16-Slot CUDA-Graphed Ragged Continuous Batching:**
+   - Expanded `kMaxBatchSlots = 16` (`src/kernels_ragged.cuh`, `src/engine.{hpp,cu}`), with automatic asymmetric `EP=2` balancing (`122/134` experts when `max_slots > 8` on `True Q8_0`) so 16 slots + `64K` KV fit cleanly on GPU 0 (`1.6 GiB` free).
+   - Upgraded `record_ragged_rank` to the Silicon-Max / Break-500 kernels: `512`-thread FP16 PHB pull + `4×`-parallel `dim3(4, B)` HC combine+norm+cvec, `Q8_0` `__dp4a` MoE router, fused `Q8_0` MoE GU, `1×`-W-read `64×256` F32 Shexp at `B=8`, zero-write greedy LM-Head at `B=8`, and **lazy per-`B` CUDA Graph capture (`graph_ragged[2..16]`)** eliminating ~600 eager launches/step.
+2. **`1× RTX 3090` (`silex-1gpu-daemon`) Upgraded From 1-Slot FIFO to Full 16-Slot CUDA-Graphed Ragged Batching:**
+   - Added multi-slot state pools (`slot_ple_hist_`, `slot_page_tbl_`, `slot_gdn_conv_`, `slot_gdn_ssm_`), 6 TP=1 ragged kernels (`k_init_ragged_1gpu`, `k_ple_dilated_conv_add_ragged_1gpu`, `k_gdn_conv1d_silu_l2_ragged_tp1`, `k_gdn_recurrent_ragged_tp1`, `k_qsa_prep_qk_rope_paged_int8_ragged_tp1`, `k_qsa_flash_paged_int8_splitk_ragged_tp1`), lazy per-`B` CUDA Graphs (`g_ragged_[2..16]`), and the full continuous-batching scheduler in `src/server_daemon_1gpu.cu` — preserving the `380+ tok/s` `spec_1gpu` single-stream path when `B=1` while switching seamlessly to `ragged_1gpu` (ZERO AllReduce!) for `B = 2..16`.
+3. **Two Real Bugs Caught & Fixed During Bring-Up:**
+   - **Pass-2 `last_only` `hc_norm_ready` bug (`src/engine.cu`, `src/engine_1gpu.cu`):** During greedy multi-token HTTP prefill (`commit_immediately && T > 1`), `res_lm` slices to token `T-1`, so `hc_norm_ready` must be cleared (`if (last_only) hc_norm_ready = false;`) instead of reusing token `0`'s fused Layer-39 `b_hc_xn`.
+   - **PLE Quantization Validation (`src/model.cu`, `src/engine_1gpu.cu`):** Added an explicit `t_ple->type != GgmlType::Q8_0` startup error so passing a quantized non-Q8 PLE shard fails fast with a clear message instead of silently producing `NaN`.
+
+### Verified `B = 1, 8, 16` Aggregate Scaling Across All 3 Profiles (`tests/bench_aggregate.py`, 256 tok/req, `64K` ctx, 16 slots)
+
+| Silex Profile | `B = 1` Decode (`spec`) | **`B = 8` Decode Agg** (`per-user`) | `B = 8` Wall Agg *(incl. 8 prefills)* | **`B = 16` Decode Agg** (`per-user`) | `B = 16` Wall Agg *(incl. 16 prefills)* | Free VRAM @ 64K / 16 slots | Peak Temp |
+|---|---:|---:|---:|---:|---:|---|---|
+| **`2× RTX 3090` `UD-IQ4_XS`** | `489.7 tok/s` (`444.5` wall) | **`843.3 tok/s`** (`105.4`) | `718.4 tok/s` (`89.8`) | **`1,019.1 tok/s`** (`63.7`) | `846.6 tok/s` (`52.9`) | `8.0 / 11.5 GiB` | `49°C / 54°C` |
+| **`2× RTX 3090` `True Q8_0`** | `363.0 tok/s` (`335.0` wall) | **`725.0 tok/s`** (`90.6`) | `624.8 tok/s` (`78.1`) | **`880.8 tok/s`** (`55.0`) | `740.0 tok/s` (`46.3`) | `1.6 / 3.5 GiB` | `52°C / 57°C` |
+| **`1× RTX 3090` `UD-IQ4_XS`** *(GPU 1 only)* | `389.3 tok/s` (`352.2` wall) | **`601.0 tok/s`** (`75.1`) | `532.6 tok/s` (`66.6`) | **`694.8 tok/s`** (`43.4`) | `608.2 tok/s` (`38.0`) | `1.2 GiB` *(GPU 0 `0%`)* | `32°C / 59°C` |
+
+- Every run passed **`8/8` and `16/16` distinct & coherent output verification** (`0` cross-slot leakage, `0` OOM, all GPUs `< 60°C`).
+- `2× RTX 3090 UD-IQ4_XS` jumped from `519.5 tok/s` (old eager M4 `B=8`) to **`843.3 tok/s` decode / `718.4 tok/s` wall at `B=8`** (`+62%` decode / `+38%` wall) and broke **`1,019.1 tok/s` decode / `846.6 tok/s` wall at `B=16`**.
+- `1× RTX 3090 UD-IQ4_XS` hits **`601.0 tok/s` at `B=8`** and **`694.8 tok/s` at `B=16`** on a single RTX 3090 while leaving GPU 0 completely idle (`0%` util, `32°C`).

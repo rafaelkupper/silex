@@ -35,6 +35,7 @@ struct RankStateGPU {
     cudaGraphExec_t graph_verify16   = nullptr;
     cudaGraphExec_t graph_prefill256 = nullptr;
     cudaGraphExec_t graph_commit[8]  = {}; // n_commit = 1..8 on copy_s (overlapped with DFlash2!)
+    cudaGraphExec_t graph_ragged[kMaxBatchSlots + 1] = {}; // lazy-captured B=2..16 greedy ragged CUDA Graphs!
 
     // Device copy of per-step input packet (T=1), batch packet (T=1..256), & ragged packet (B=1..8)
     StepInputPacket*   d_pkt   = nullptr;

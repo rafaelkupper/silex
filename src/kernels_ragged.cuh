@@ -8,9 +8,9 @@
 
 namespace q4 {
 
-static constexpr int kMaxBatchSlots = 8;
+static constexpr int kMaxBatchSlots = 16;
 
-// Per-token ragged slot descriptor for continuous batching (B = 1..8 concurrent sequences!)
+// Per-token ragged slot descriptor for continuous batching (B = 1..16 concurrent sequences!)
 struct RaggedSlotDesc {
     int32_t  pos;            // current position for this slot
     int32_t  pad;

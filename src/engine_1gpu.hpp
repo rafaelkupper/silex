@@ -119,6 +119,32 @@ struct Batch1GPUPacket {
     float ple[64 * 2048];
 };
 
+static constexpr int kMaxBatchSlots1GPU = 16;
+
+struct Ragged1GPUSlotDesc {
+    int32_t  pos;
+    int32_t  pad;
+    float*   ple_hist;       // [9, 8192]
+    int32_t* page_table;     // [max_pages]
+    float*   gdn_conv[30];   // each [3, 8192]
+    float*   gdn_ssm[30];    // each [32, 128, 128]
+};
+
+struct alignas(16) Ragged1GPUPacket {
+    int32_t B;
+    int32_t pad[3];
+    Ragged1GPUSlotDesc slots[kMaxBatchSlots1GPU];
+    float emb[kMaxBatchSlots1GPU * 2048];
+    float ple[kMaxBatchSlots1GPU * 2048];
+};
+
+struct Slot1GPU {
+    bool active = false;
+    int  pos    = 0;
+    std::vector<int32_t> history;
+    std::vector<int32_t> pages;
+};
+
 struct Spec1GPUStats {
     int    prompt_tokens    = 0;
     int    generated_tokens = 0;
@@ -136,13 +162,31 @@ public:
     static constexpr int kMaxChunkT  = 64;
     static constexpr int kMaxVerifyT = 16;
 
-    bool init(Qwen4Model1GPU* model, int max_seq = 65536, bool use_graphs = true);
+    bool init(Qwen4Model1GPU* model, int max_seq = 65536, bool use_graphs = true, int max_slots = 1);
     bool init_dflash2(const std::string& pack_path, std::string& err);
     void destroy();
     void reset_sequence();
 
     int32_t step_token(int32_t token_id, bool compute_logits);
     int32_t prefill_tokens(const int32_t* tokens, int n, const float* img_embs = nullptr, int n_img = 0);
+
+    // Multi-slot continuous batching API (1..16 concurrent requests on 1x RTX 3090, ZERO AllReduce!)
+    int  max_slots() const { return max_slots_; }
+    int  slot_pos(int sid) const { return (sid >= 0 && sid < max_slots_) ? slots_[sid].pos : 0; }
+    int  alloc_slot();
+    void free_slot(int sid);
+    int32_t prefill_slot(int sid, const int32_t* tokens, int n,
+                         const float* img_embs, int n_img,
+                         const SamplingParams& sp, FastRng& rng);
+    std::vector<int32_t> step_slot0_speculative(
+        int32_t anchor, int max_k,
+        const SamplingParams& sp, FastRng& rng,
+        bool use_dflash2, bool use_suffix,
+        Spec1GPUStats* stats);
+    void decode_slots_ragged(
+        const int* sids, const int32_t* toks, int B,
+        const SamplingParams* sps, FastRng* rngs,
+        int32_t* out_next_toks);
 
     std::vector<int32_t> generate_speculative(
         const std::vector<int32_t>& prompt,
@@ -172,14 +216,20 @@ private:
                    int n_img = 0, int* img_cursor = nullptr);
     void commit_batch(int n_commit, bool sync = true);
     void capture_graphs();
+    bool ensure_slot_pages(int sid, int needed_tokens);
+    void bind_slot_as_active(int sid);
+    void record_ragged(int B, bool need_sampling_stats, float inv_temp);
 
     Qwen4Model1GPU* model_ = nullptr;
     int  dev_id_ = 1;
     int  max_seq_ = 0;
     int  max_pages_ = 0;
+    int  max_slots_ = 1;
     int  pos_ = 0;
     bool use_graphs_ = true;
     std::vector<int32_t> history_;
+    std::vector<Slot1GPU> slots_;
+    std::vector<int32_t>  free_pages_;
 
     int     pending_pos0_ = 0;
     int     pending_T_    = 0;
@@ -197,14 +247,23 @@ private:
     cudaGraphExec_t g_v8_stoch_ = nullptr; // T=8 verify with logits materialized (stochastic sampling)
     cudaGraphExec_t g_v16_ = nullptr;
     cudaGraphExec_t g_commit_[9] = {}; // CUDA-graphed commit_batch for n_commit = 1..8!
+    cudaGraphExec_t g_ragged_[kMaxBatchSlots1GPU + 1] = {}; // lazy-captured B=2..16 greedy ragged graphs!
 
     DFlash2Drafter dflash2_;
     SuffixDrafter  suffix_;
     float*         d_taps_ = nullptr; // [64, 5 * 2048]
 
     // Packets
-    Batch1GPUPacket* h_pkt_ = nullptr;
-    Batch1GPUPacket* d_pkt_ = nullptr;
+    Batch1GPUPacket*  h_pkt_  = nullptr;
+    Batch1GPUPacket*  d_pkt_  = nullptr;
+    Ragged1GPUPacket* h_rpkt_ = nullptr;
+    Ragged1GPUPacket* d_rpkt_ = nullptr;
+
+    // Multi-slot persistent state pool (slot 0 aliases primary buffers -> 0 extra VRAM when max_slots == 1!)
+    float*   slot_ple_hist_[kMaxBatchSlots1GPU]     = {};
+    int32_t* slot_page_tbl_[kMaxBatchSlots1GPU]     = {};
+    float*   slot_gdn_conv_[kMaxBatchSlots1GPU][30] = {};
+    float*   slot_gdn_ssm_[kMaxBatchSlots1GPU][30]  = {};
 
     // Persistent sequence state (TP=1: 32 GDN V-heads, 2 QSA KV-heads)
     float*   ple_hist_ = nullptr;

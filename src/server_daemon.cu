@@ -119,11 +119,11 @@ int main(int argc, char** argv) {
     }
 
     // Redirect startup logs to stderr so stdout stays 100% clean protocol lines!
-    std::fprintf(stderr, "[daemon] Loading Qwen4-35B-A3B Q8_0 (max_seq=%d, max_slots=%d)...\n", max_seq, max_slots);
+    std::fprintf(stderr, "[silex-daemon] Loading Qwen4-35B-A3B (max_seq=%d, max_slots=%d)...\n", max_seq, max_slots);
     Qwen4Model model;
     std::string err;
-    // Balance EP=2 experts (128/128 at <=64K -> -8.6% GPU 1 MoE critical path; 116/140 at 256K for headroom!)
-    const int exp_gpu0 = (max_seq <= 65536) ? 128 : ((max_seq <= 131072) ? 122 : 116);
+    // Balance EP=2 experts (128/128 at <=64K/<=8 slots; 122/134 for >8 slots or 128K; 116/140 at 256K!)
+    const int exp_gpu0 = (max_seq > 131072) ? 116 : ((max_seq > 65536 || max_slots > 8) ? 122 : 128);
     std::string cvec_arg = (cvec_path == "-") ? "" : cvec_path;
     if (!model.load(trunk_path, ple_path, cvec_arg, cvec_alpha, err, exp_gpu0)) {
         std::fprintf(stderr, "[daemon] Model load FAILED: %s\n", err.c_str());

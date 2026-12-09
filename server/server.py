@@ -471,7 +471,7 @@ def main():
     ap.add_argument("--vision-exe", default=os.environ.get("SILEX_VISION_EXE", ""),
                     help="Path to CPU vision sidecar binary (e.g. strata-vision) when --mmproj is set")
     ap.add_argument("--max-seq", type=int, default=65536)
-    ap.add_argument("--max-slots", type=int, default=8)
+    ap.add_argument("--max-slots", type=int, default=16)
     ap.add_argument("--gpu-id", type=int, default=-1)
     ap.add_argument("--model-id", default="silex-qwen4-35b-a3b")
     ap.add_argument("--host", default="127.0.0.1")
