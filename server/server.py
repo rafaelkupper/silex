@@ -17,6 +17,7 @@ import json
 import os
 import queue
 import re
+import socket
 import socketserver
 import struct
 import subprocess
@@ -346,7 +347,7 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
             messages = body.get("messages", [])
             tools    = body.get("tools")
             stream   = bool(body.get("stream", False))
-            max_toks = int(body.get("max_tokens") or body.get("max_completion_tokens") or 512)
+            max_toks = int(body.get("max_tokens") or body.get("max_completion_tokens") or 4096)
             temp     = float(body.get("temperature", 0.0))
             top_p    = float(body.get("top_p", 0.95))
             min_p    = float(body.get("min_p", 0.05 if temp > 0 else 0.0))
@@ -372,18 +373,53 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
             in_think = (effort != "off")
 
             if stream:
+                try:
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
                 self.end_headers()
 
                 gen_ids = []
+                pending_think: list[int] = []
+                pending_content: list[int] = []
+                meta = {}
                 while True:
                     kind, payload = q.get()
                     if kind == "err":
                         break
                     if kind == "done":
+                        # Flush any trailing partial UTF-8 bytes before final chunk
+                        if pending_think:
+                            rem = tok.decode(pending_think)
+                            if rem:
+                                chunk = {
+                                    "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
+                                    "choices": [{"index": 0, "delta": {"reasoning_content": rem}, "finish_reason": None}],
+                                }
+                                self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
+                            pending_think.clear()
+                        if pending_content:
+                            rem = tok.decode(pending_content)
+                            if rem:
+                                chunk = {
+                                    "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
+                                    "choices": [{"index": 0, "delta": {"content": rem}, "finish_reason": None}],
+                                }
+                                self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
+                            pending_content.clear()
+                        meta = payload if isinstance(payload, dict) else {}
                         finish = "length" if len(gen_ids) >= max_toks else "stop"
+                        pf_ms = float(meta.get("prefill_ms", 0.0) or 0.0)
+                        dec_ms = float(meta.get("decode_ms", 0.0) or 0.0)
+                        timings = {
+                            "prompt_n": len(prompt_ids),
+                            "prompt_per_second": round(1000.0 * len(prompt_ids) / pf_ms, 2) if pf_ms > 0 else 0.0,
+                            "predicted_n": len(gen_ids),
+                            "predicted_per_second": round(1000.0 * len(gen_ids) / dec_ms, 2) if dec_ms > 0 else 0.0,
+                        }
                         chunk = {
                             "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
                             "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
@@ -392,6 +428,7 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                                 "completion_tokens": len(gen_ids),
                                 "total_tokens": len(prompt_ids) + len(gen_ids),
                             },
+                            "timings": timings,
                         }
                         self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
                         self.wfile.write(b"data: [DONE]\n\n")
@@ -402,8 +439,22 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                     if tid == THINK_C and in_think:
                         in_think = False
                         continue
-                    piece = tok.decode([tid])
-                    delta = {"reasoning_content": piece} if in_think else {"content": piece}
+                    if in_think:
+                        pending_think.append(tid)
+                        piece = tok.decode(pending_think)
+                        if "\ufffd" in piece and len(pending_think) < 4:
+                            continue
+                        pending_think.clear()
+                        delta = {"reasoning_content": piece}
+                    else:
+                        pending_content.append(tid)
+                        piece = tok.decode(pending_content)
+                        if "\ufffd" in piece and len(pending_content) < 4:
+                            continue
+                        pending_content.clear()
+                        delta = {"content": piece}
+                    if not piece:
+                        continue
                     chunk = {
                         "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
                         "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
