@@ -142,11 +142,21 @@ struct ArenaBuilder {
         MatQ4_K_SOA* target;
         std::function<void(uint8_t* qs_dst, uint32_t* dm_dst)> fill_fn;
     };
+    struct Q6kSoaEntry {
+        size_t rows;
+        size_t cols; // multiple of 256
+        size_t qs_offset;
+        size_t qh_offset;
+        size_t d2_offset;
+        MatQ6_K_SOA* target;
+        std::function<void(uint8_t* qs_dst, uint2* qh_dst, uint32_t* d2_dst)> fill_fn;
+    };
 
     std::vector<RawEntry> raw_entries;
     std::vector<Q8SoaEntry> q8_entries;
     std::vector<Iq4SoaEntry> iq4_entries;
     std::vector<Q4kSoaEntry> q4k_entries;
+    std::vector<Q6kSoaEntry> q6k_entries;
     size_t total = 0;
 
     static size_t align256(size_t x) { return (x + 255) & ~size_t(255); }
@@ -210,6 +220,17 @@ struct ArenaBuilder {
         size_t dm_off = align256(total);
         total = dm_off + dm_bytes;
         q4k_entries.push_back({rows, cols, qs_off, dm_off, target, std::move(fill_fn)});
+    }
+
+    void add_q6k_custom(size_t rows, size_t cols, MatQ6_K_SOA* target,
+                        std::function<void(uint8_t* qs_dst, uint2* qh_dst, uint32_t* d2_dst)> fill_fn) {
+        size_t qs_bytes = rows * (cols / 2);
+        size_t qh_bytes = rows * (cols / 32) * sizeof(uint2);
+        size_t d2_bytes = rows * (cols / 32) * sizeof(uint32_t);
+        size_t qs_off = align256(total); total = qs_off + qs_bytes;
+        size_t qh_off = align256(total); total = qh_off + qh_bytes;
+        size_t d2_off = align256(total); total = d2_off + d2_bytes;
+        q6k_entries.push_back({rows, cols, qs_off, qh_off, d2_off, target, std::move(fill_fn)});
     }
 
     // Upload everything into a single clean VRAM arena (quarantine_bad_vram already ran before!).
@@ -294,6 +315,24 @@ struct ArenaBuilder {
             e.target->cols = int(e.cols);
         }
 
+        std::vector<uint2> tmp_q6h;
+        for (const auto& e : q6k_entries) {
+            const size_t qs_bytes = e.rows * (e.cols / 2);
+            const size_t nb_elems = e.rows * (e.cols / 32);
+            if (tmp_q4.size()  < qs_bytes) tmp_q4.resize(qs_bytes);
+            if (tmp_q6h.size() < nb_elems) tmp_q6h.resize(nb_elems);
+            if (tmp_dm.size()  < nb_elems) tmp_dm.resize(nb_elems);
+            e.fill_fn(tmp_q4.data(), tmp_q6h.data(), tmp_dm.data());
+            Q4_CUDA_CHECK(cudaMemcpy(base + e.qs_offset, tmp_q4.data(),  qs_bytes, cudaMemcpyHostToDevice));
+            Q4_CUDA_CHECK(cudaMemcpy(base + e.qh_offset, tmp_q6h.data(), nb_elems * sizeof(uint2), cudaMemcpyHostToDevice));
+            Q4_CUDA_CHECK(cudaMemcpy(base + e.d2_offset, tmp_dm.data(),  nb_elems * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            e.target->qs   = reinterpret_cast<const uint8_t*>(base + e.qs_offset);
+            e.target->qh   = reinterpret_cast<const uint2*>(base + e.qh_offset);
+            e.target->d2   = reinterpret_cast<const half2*>(base + e.d2_offset);
+            e.target->rows = int(e.rows);
+            e.target->cols = int(e.cols);
+        }
+
         *arena_out = base;
         *bytes_out = total;
         return true;
@@ -357,6 +396,8 @@ bool Qwen4Model::load(const std::string& trunk_path,
         const GgufTensor* t0_d = req(trunk_gguf, "blk.0.ffn_down_exps.weight");
         if (!t0_g || !t0_d) return false;
         is_q4_moe = (t0_g->type == GgmlType::IQ4_XS && t0_d->type == GgmlType::Q4_K);
+        const GgufTensor* t0_hcu = trunk_gguf.find("blk.0.hc_attn_up.weight");
+        is_q6k_hc = (t0_hcu && t0_hcu->type == GgmlType::Q6_K && t_oh_u->type == GgmlType::Q6_K);
     }
 
     // Advise OS kernel to asynchronously prefault host-resident token_embd & PLE table into RAM
@@ -372,7 +413,9 @@ bool Qwen4Model::load(const std::string& trunk_path,
         q1.join();
     }
 
-    // Step 2: Determine EP=2 expert split (for Q4 MoE, 128/128 fits cleanly on BOTH GPUs even @ 256K!)
+    // Step 2: Determine EP=2 expert split + optional Q4 shared-expert replication for dynamic load balancing!
+    // In Q4 MoE, each expert across all 40 layers costs 73.40 MB (0.06836 GiB). Replicating experts in
+    // free VRAM lets both GPUs dynamically balance active experts + 300W/260W skew per layer with 0 comm!
     int n_exp0 = 128;
     if (!is_q4_moe) {
         if (exp_gpu0 > 0 && exp_gpu0 < Qwen4Config::kExperts) {
@@ -390,34 +433,91 @@ bool Qwen4Model::load(const std::string& trunk_path,
     }
     const int n_exp1 = Qwen4Config::kExperts - n_exp0;
 
-    // Step 3: Build per-GPU arenas (TP=2 GDN/QSA/LM-Head + Asymmetric EP=2 MoE + Fused/SOA Q8_0!)
+    int extra0 = 0, extra1 = 0;
+    if (is_q4_moe) {
+        // Reserve 10.80 GiB base weights + 5.20 GiB for 128K-256K KV, 8-slot SSM, scratch, DFlash2 & headroom
+        constexpr double kBasePlusReserveBytes = 16.0 * 1024.0 * 1024.0 * 1024.0;
+        constexpr double kQ4ExpBytesAll40 = 40.0 * (1024.0 * 1152.0 + 2048.0 * 320.0); // 73.40 MB/exp
+        int env_sh = -1;
+        if (const char* e = std::getenv("SILEX_EP_SHARED"); e && *e) env_sh = std::atoi(e);
+        if (env_sh != 0) {
+            int max_e0 = std::max(0, int(std::floor((double(gpu[0].clean_vram_bytes) - kBasePlusReserveBytes) / kQ4ExpBytesAll40)));
+            int max_e1 = std::max(0, int(std::floor((double(gpu[1].clean_vram_bytes) - kBasePlusReserveBytes) / kQ4ExpBytesAll40)));
+            max_e0 = std::min(128, (max_e0 / 4) * 4);
+            max_e1 = std::min(128, (max_e1 / 4) * 4);
+            if (env_sh > 0) {
+                int half_req = env_sh / 2;
+                extra0 = std::min(max_e0, half_req);
+                extra1 = std::min(max_e1, env_sh - extra0);
+            } else {
+                extra0 = max_e0;
+                extra1 = max_e1;
+            }
+        }
+    }
+    const int ep_sh_lo = n_exp0 - extra1;
+    const int ep_sh_hi = n_exp0 + extra0;
+
+    // Step 3: Build per-GPU arenas (TP=2 GDN/QSA/LM-Head + Dynamic EP=2 MoE + Fused/SOA Q8_0!)
     ArenaBuilder ab[2];
     for (int r = 0; r < 2; ++r) {
         gpu[r].dev_id = r;
-        gpu[r].exp_base = (r == 0) ? 0 : n_exp0;
-        gpu[r].exp_count = (r == 0) ? n_exp0 : n_exp1;
+        gpu[r].exp_own_base  = (r == 0) ? 0 : n_exp0;
+        gpu[r].exp_own_count = (r == 0) ? n_exp0 : n_exp1;
+        gpu[r].exp_base      = (r == 0) ? 0 : ep_sh_lo;
+        gpu[r].exp_count     = (r == 0) ? ep_sh_hi : (Qwen4Config::kExperts - ep_sh_lo);
+        gpu[r].ep_sh_lo      = ep_sh_lo;
+        gpu[r].ep_sh_hi      = ep_sh_hi;
         gpu[r].lm_rows = Qwen4Config::kVocab / 2;
         gpu[r].lm_row_offset = r * gpu[r].lm_rows;
 
         // Output HC mixer (replicated)
         ab[r].add_raw(t_oh_n->data, t_oh_n->nbytes, &gpu[r].out_hc_norm);
         ab[r].add_q8_tensor(t_oh_d, 0, 256, 8192, &gpu[r].out_hc_down);
-        ab[r].add_q8_custom(8192, 256, &gpu[r].out_hc_up_t, [t_oh_u](int8_t* qs, uint16_t* d) {
-            std::vector<int8_t>  tmp_q(8192ULL * 256);
-            std::vector<uint16_t> tmp_d(8192ULL * 8);
-            unpack_gguf_rows_to_soa_q8(t_oh_u, 0, 8192, 256, tmp_q.data(), tmp_d.data());
-            for (int dim = 0; dim < 2048; ++dim) {
-                for (int c = 0; c < 4; ++c) {
-                    const size_t src_row = size_t(c) * 2048 + dim;
-                    const size_t dst_row = size_t(dim) * 4 + c;
-                    std::memcpy(qs + dst_row * 256, tmp_q.data() + src_row * 256, 256);
-                    std::memcpy(d  + dst_row * 8,   tmp_d.data() + src_row * 8,   8 * sizeof(uint16_t));
+        if (is_q6k_hc) {
+            ab[r].add_q6k_custom(8192, 256, &gpu[r].out_hc_up_q6k,
+                [t_oh_u](uint8_t* qs, uint2* qh, uint32_t* d2) {
+                    const BlockQ6_K* src = reinterpret_cast<const BlockQ6_K*>(t_oh_u->data);
+                    for (int dim = 0; dim < 2048; ++dim) {
+                        for (int c = 0; c < 4; ++c) {
+                            const size_t src_row = size_t(c) * 2048 + dim;
+                            const size_t dst_row = size_t(dim) * 4 + c;
+                            pack_q6_k_row_soa(src + src_row, 256,
+                                              qs + dst_row * 128, qh + dst_row * 8, d2 + dst_row * 8);
+                        }
+                    }
+                });
+        } else {
+            ab[r].add_q8_custom(8192, 256, &gpu[r].out_hc_up_t, [t_oh_u](int8_t* qs, uint16_t* d) {
+                std::vector<int8_t>  tmp_q(8192ULL * 256);
+                std::vector<uint16_t> tmp_d(8192ULL * 8);
+                unpack_gguf_rows_to_soa_q8(t_oh_u, 0, 8192, 256, tmp_q.data(), tmp_d.data());
+                for (int dim = 0; dim < 2048; ++dim) {
+                    for (int c = 0; c < 4; ++c) {
+                        const size_t src_row = size_t(c) * 2048 + dim;
+                        const size_t dst_row = size_t(dim) * 4 + c;
+                        std::memcpy(qs + dst_row * 256, tmp_q.data() + src_row * 256, 256);
+                        std::memcpy(d  + dst_row * 8,   tmp_d.data() + src_row * 8,   8 * sizeof(uint16_t));
+                    }
                 }
-            }
-        });
+            });
+        }
 
         // Sharded LM head (TP=2: 124,160 rows per GPU — supports Q8_0 or Q6_K!)
-        ab[r].add_q8_tensor(t_out, size_t(gpu[r].lm_row_offset), size_t(gpu[r].lm_rows), 2048, &gpu[r].lm_head_local);
+        is_q6k_lm = (t_out->type == GgmlType::Q6_K);
+        if (is_q6k_lm) {
+            const size_t r0 = size_t(gpu[r].lm_row_offset);
+            const size_t nr = size_t(gpu[r].lm_rows);
+            ab[r].add_q6k_custom(nr, 2048, &gpu[r].lm_head_q6k,
+                [t_out, r0, nr](uint8_t* qs, uint2* qh, uint32_t* d2) {
+                    const BlockQ6_K* src = reinterpret_cast<const BlockQ6_K*>(t_out->data);
+                    for (size_t i = 0; i < nr; ++i) {
+                        pack_q6_k_row_soa(src + (r0 + i) * 8, 2048, qs + i * 1024, qh + i * 64, d2 + i * 64);
+                    }
+                });
+        } else {
+            ab[r].add_q8_tensor(t_out, size_t(gpu[r].lm_row_offset), size_t(gpu[r].lm_rows), 2048, &gpu[r].lm_head_local);
+        }
 
         for (int il = 0; il < Qwen4Config::kLayers; ++il) {
             std::string p = "blk." + std::to_string(il) + ".";
@@ -434,7 +534,8 @@ bool Qwen4Model::load(const std::string& trunk_path,
             auto add_hc_pair = [&](const std::string& kind,
                                    const float** norm_dst,
                                    MatQ8_0* down_inj_dst,
-                                   MatQ8_0* up_t_dst) -> bool {
+                                   MatQ8_0* up_t_dst,
+                                   MatQ6_K_SOA* up_q6k_dst) -> bool {
                 const GgufTensor* tn = req(trunk_gguf, p + "hc_" + kind + "_norm.weight");
                 const GgufTensor* td = req(trunk_gguf, p + "hc_" + kind + "_down.weight");
                 const GgufTensor* ti = req(trunk_gguf, p + "hc_" + kind + "_inject.weight");
@@ -449,26 +550,41 @@ bool Qwen4Model::load(const std::string& trunk_path,
                         unpack_gguf_rows_to_soa_q8(td, 0, 256, 8192, qs, d);
                         unpack_gguf_rows_to_soa_q8(ti, 0, 4,   8192, qs + 256ULL * 8192, d + 256ULL * 256);
                     });
-                // Transposed [4, 2048, 256] -> [2048, 4, 256] (supports Q8_0 or Q6_K!)
-                ab[r].add_q8_custom(8192, 256, up_t_dst,
-                    [tu](int8_t* qs, uint16_t* d) {
-                        std::vector<int8_t>  tmp_q(8192ULL * 256);
-                        std::vector<uint16_t> tmp_d(8192ULL * 8);
-                        unpack_gguf_rows_to_soa_q8(tu, 0, 8192, 256, tmp_q.data(), tmp_d.data());
-                        for (int dim = 0; dim < 2048; ++dim) {
-                            for (int c = 0; c < 4; ++c) {
-                                const size_t src_row = size_t(c) * 2048 + dim;
-                                const size_t dst_row = size_t(dim) * 4 + c;
-                                std::memcpy(qs + dst_row * 256, tmp_q.data() + src_row * 256, 256);
-                                std::memcpy(d  + dst_row * 8,   tmp_d.data() + src_row * 8,   8 * sizeof(uint16_t));
+                // Transposed [4, 2048, 256] -> [2048, 4, 256]: native Q6_K SOA when Q6_K (zero requantization!)
+                if (is_q6k_hc && tu->type == GgmlType::Q6_K) {
+                    ab[r].add_q6k_custom(8192, 256, up_q6k_dst,
+                        [tu](uint8_t* qs, uint2* qh, uint32_t* d2) {
+                            const BlockQ6_K* src = reinterpret_cast<const BlockQ6_K*>(tu->data);
+                            for (int dim = 0; dim < 2048; ++dim) {
+                                for (int c = 0; c < 4; ++c) {
+                                    const size_t src_row = size_t(c) * 2048 + dim;
+                                    const size_t dst_row = size_t(dim) * 4 + c;
+                                    pack_q6_k_row_soa(src + src_row, 256,
+                                                      qs + dst_row * 128, qh + dst_row * 8, d2 + dst_row * 8);
+                                }
                             }
-                        }
-                    });
+                        });
+                } else {
+                    ab[r].add_q8_custom(8192, 256, up_t_dst,
+                        [tu](int8_t* qs, uint16_t* d) {
+                            std::vector<int8_t>  tmp_q(8192ULL * 256);
+                            std::vector<uint16_t> tmp_d(8192ULL * 8);
+                            unpack_gguf_rows_to_soa_q8(tu, 0, 8192, 256, tmp_q.data(), tmp_d.data());
+                            for (int dim = 0; dim < 2048; ++dim) {
+                                for (int c = 0; c < 4; ++c) {
+                                    const size_t src_row = size_t(c) * 2048 + dim;
+                                    const size_t dst_row = size_t(dim) * 4 + c;
+                                    std::memcpy(qs + dst_row * 256, tmp_q.data() + src_row * 256, 256);
+                                    std::memcpy(d  + dst_row * 8,   tmp_d.data() + src_row * 8,   8 * sizeof(uint16_t));
+                                }
+                            }
+                        });
+                }
                 return true;
             };
 
-            if (!add_hc_pair("attn", &lw.hc_attn_norm, &lw.hc_attn_down_inj, &lw.hc_attn_up_t)) return false;
-            if (!add_hc_pair("ffn",  &lw.hc_ffn_norm,  &lw.hc_ffn_down_inj,  &lw.hc_ffn_up_t))  return false;
+            if (!add_hc_pair("attn", &lw.hc_attn_norm, &lw.hc_attn_down_inj, &lw.hc_attn_up_t, &lw.hc_attn_up_q6k)) return false;
+            if (!add_hc_pair("ffn",  &lw.hc_ffn_norm,  &lw.hc_ffn_down_inj,  &lw.hc_ffn_up_t,  &lw.hc_ffn_up_q6k))  return false;
 
             if (!Qwen4Config::is_qsa(il)) {
                 // Head-Parallel TP=2 GDN:
@@ -563,13 +679,24 @@ bool Qwen4Model::load(const std::string& trunk_path,
                 if (!check_gguf_tensor_bytes(t_qn, 256ULL * sizeof(float), err) ||
                     !check_gguf_tensor_bytes(t_kn, 256ULL * sizeof(float), err)) return false;
 
-                // Fused qsa_qkv_proj [4608, 2048] (Q+gate[4096] + K[256] + V[256])
-                ab[r].add_q8_custom(Qwen4Config::kQsaLocalQKV, 2048, &lw.qsa_qkv_proj,
-                    [r, t_q, t_k, t_v](int8_t* qs, uint16_t* d) {
+                // QSA Lightning Indexer tensors (fused directly after QSA QKV -> 1 GEMM instead of 2!)
+                const GgufTensor* t_iq  = req(trunk_gguf, p + "indexer.q_proj.weight");
+                const GgufTensor* t_ik  = req(trunk_gguf, p + "indexer.k_proj.weight");
+                const GgufTensor* t_iqn = req(trunk_gguf, p + "indexer.q_norm.weight");
+                const GgufTensor* t_ikn = req(trunk_gguf, p + "indexer.k_norm.weight");
+                if (!t_iq || !t_ik || !t_iqn || !t_ikn) return false;
+                if (!check_gguf_tensor_bytes(t_iqn, 128ULL * sizeof(float), err) ||
+                    !check_gguf_tensor_bytes(t_ikn, 128ULL * sizeof(float), err)) return false;
+
+                // Fused qsa_qkv_idx_proj [5248, 2048] (Q+gate[4096] + K[256] + V[256] + idx_Q[512] + idx_K[128])
+                ab[r].add_q8_custom(Qwen4Config::kQsaLocalQKVIdx, 2048, &lw.qsa_qkv_idx_proj,
+                    [r, t_q, t_k, t_v, t_iq, t_ik](int8_t* qs, uint16_t* d) {
                         constexpr size_t B = 64;
-                        unpack_gguf_rows_to_soa_q8(t_q, size_t(r) * 4096, 4096, 2048, qs + 0,           d + 0);
-                        unpack_gguf_rows_to_soa_q8(t_k, size_t(r) * 256,  256,  2048, qs + 4096 * 2048, d + 4096 * B);
-                        unpack_gguf_rows_to_soa_q8(t_v, size_t(r) * 256,  256,  2048, qs + 4352 * 2048, d + 4352 * B);
+                        unpack_gguf_rows_to_soa_q8(t_q,  size_t(r) * 4096, 4096, 2048, qs + 0,               d + 0);
+                        unpack_gguf_rows_to_soa_q8(t_k,  size_t(r) * 256,  256,  2048, qs + 4096ULL * 2048,  d + 4096ULL * B);
+                        unpack_gguf_rows_to_soa_q8(t_v,  size_t(r) * 256,  256,  2048, qs + 4352ULL * 2048,  d + 4352ULL * B);
+                        unpack_gguf_rows_to_soa_q8(t_iq, 0,                512,  2048, qs + 4608ULL * 2048,  d + 4608ULL * B);
+                        unpack_gguf_rows_to_soa_q8(t_ik, 0,                128,  2048, qs + 5120ULL * 2048,  d + 5120ULL * B);
                     });
 
                 ab[r].add_raw(t_qn->data, t_qn->nbytes, &lw.attn_q_norm);
@@ -585,20 +712,6 @@ bool Qwen4Model::load(const std::string& trunk_path,
                             std::memcpy(qs + row * 2048, tmp_q.data() + row * 4096 + size_t(r) * 2048, 2048);
                             std::memcpy(d  + row * 64,   tmp_d.data() + row * 128  + size_t(r) * 64,   64 * sizeof(uint16_t));
                         }
-                    });
-
-                // QSA Lightning Indexer (replicated, ~1.36 MiB/layer!)
-                const GgufTensor* t_iq  = req(trunk_gguf, p + "indexer.q_proj.weight");
-                const GgufTensor* t_ik  = req(trunk_gguf, p + "indexer.k_proj.weight");
-                const GgufTensor* t_iqn = req(trunk_gguf, p + "indexer.q_norm.weight");
-                const GgufTensor* t_ikn = req(trunk_gguf, p + "indexer.k_norm.weight");
-                if (!t_iq || !t_ik || !t_iqn || !t_ikn) return false;
-                if (!check_gguf_tensor_bytes(t_iqn, 128ULL * sizeof(float), err) ||
-                    !check_gguf_tensor_bytes(t_ikn, 128ULL * sizeof(float), err)) return false;
-                ab[r].add_q8_custom(Qwen4Config::kQsaIdxQK, 2048, &lw.idx_qk_proj,
-                    [t_iq, t_ik](int8_t* qs, uint16_t* d) {
-                        unpack_gguf_rows_to_soa_q8(t_iq, 0, 512, 2048, qs + 0,           d + 0);
-                        unpack_gguf_rows_to_soa_q8(t_ik, 0, 128, 2048, qs + 512ULL*2048, d + 512ULL*64);
                     });
                 ab[r].add_raw(t_iqn->data, t_iqn->nbytes, &lw.idx_q_norm);
                 ab[r].add_raw(t_ikn->data, t_ikn->nbytes, &lw.idx_k_norm);
@@ -763,11 +876,22 @@ bool Qwen4Model::load(const std::string& trunk_path,
         return false;
     }
 
+    // Zero-copy sub-views of fused qsa_qkv_idx_proj [5248, 2048] -> qsa_qkv_proj [4608] + idx_qk_proj [640]
+    for (int r = 0; r < 2; ++r) {
+        for (int il = 0; il < Qwen4Config::kLayers; ++il) {
+            if (!Qwen4Config::is_qsa(il)) continue;
+            auto& lw = gpu[r].layers[il];
+            lw.qsa_qkv_proj = lw.qsa_qkv_idx_proj;
+            lw.idx_qk_proj.qs = lw.qsa_qkv_idx_proj.qs + 4608ULL * 2048;
+            lw.idx_qk_proj.d  = lw.qsa_qkv_idx_proj.d  + 4608ULL * 64;
+        }
+    }
+
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("[silex] Loaded %s SOA TP=2/EP=2 (%d/%d experts) in %.2f s | "
+    std::printf("[silex] Loaded %s SOA TP=2/EP=2 (%d/%d experts, %d shared [%d..%d)) in %.2f s | "
                 "GPU0=%.2f/%.2f GiB clean, GPU1=%.2f/%.2f GiB clean\n",
                 is_q4_moe ? "UD-IQ4_XS" : "Q8_0",
-                gpu[0].exp_count, gpu[1].exp_count, sec,
+                gpu[0].exp_count, gpu[1].exp_count, std::max(0, ep_sh_hi - ep_sh_lo), ep_sh_lo, ep_sh_hi, sec,
                 gpu[0].vram_bytes / 1073741824.0, gpu[0].clean_vram_bytes / 1073741824.0,
                 gpu[1].vram_bytes / 1073741824.0, gpu[1].clean_vram_bytes / 1073741824.0);
     return true;

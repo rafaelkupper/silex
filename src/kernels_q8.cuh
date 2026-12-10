@@ -235,8 +235,12 @@ static __global__ void k_moe_router_topk8_warp(
     float*   __restrict__ local_w,    // [8] corresponding normalized router weights
     int32_t* __restrict__ n_local_out,// [1] number of active experts owned by this GPU (0..8)
     int exp_base,
-    int exp_count
+    int exp_count,
+    int own_base = -1,
+    int own_count = -1
 ) {
+    if (own_base < 0)  own_base  = exp_base;
+    if (own_count < 0) own_count = exp_count;
     const int lane = threadIdx.x; // 0..31
     float v[8];
     float lmax = -1e30f;
@@ -303,9 +307,9 @@ static __global__ void k_moe_router_topk8_warp(
         int n = 0;
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            int le = ids[k] - exp_base;
-            if (le >= 0 && le < exp_count) {
-                local_e[n] = le;
+            int oe = ids[k] - own_base;
+            if (oe >= 0 && oe < own_count) {
+                local_e[n] = ids[k] - exp_base;
                 local_w[n] = ws[k] * inv_w;
                 n++;
             }

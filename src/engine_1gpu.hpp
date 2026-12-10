@@ -160,6 +160,9 @@ struct Spec1GPUStats {
     int    draft_accepted   = 0;
     double prefill_ms       = 0.0;
     double decode_ms        = 0.0;
+    double draft_ms         = 0.0;
+    double verify_ms        = 0.0;
+    double commit_ms        = 0.0;
 };
 
 class Qwen4Engine1GPU {
@@ -365,6 +368,10 @@ private:
     float*   b_samp_dl_      = nullptr; // [16]
     float*   b_samp_tv_      = nullptr; // [16 * kSampleTopK]
     int32_t* b_samp_ti_      = nullptr; // [16 * kSampleTopK]
+    float*   b_samp_c_max_   = nullptr; // [16 * kLogitsChunks]
+    float*   b_samp_c_se_    = nullptr; // [16 * kLogitsChunks]
+    float*   b_samp_c_tv_    = nullptr; // [16 * kLogitsChunks * kLogitsChunkTopK]
+    int32_t* b_samp_c_ti_    = nullptr; // [16 * kLogitsChunks * kLogitsChunkTopK]
 
     // Pinned host readback
     float*   h_best_v_  = nullptr; // [16]

@@ -26,16 +26,12 @@ struct RankStateGPU {
     cudaEvent_t  ev_h2d    = nullptr;
     cudaEvent_t  ev_commit = nullptr;
 
-    // Captured per-GPU CUDA Graphs (T=1 + T=4/6/8/16 verify + T=256 Tensor-Core prefill + commit[1..8]!)
+    // Captured per-GPU CUDA Graphs (T=1 + T=2..8 & 16 verify + T=256 Tensor-Core prefill + commit[1..8]!)
     cudaGraphExec_t graph_prefill    = nullptr;
     cudaGraphExec_t graph_decode     = nullptr;
-    cudaGraphExec_t graph_verify4       = nullptr;
-    cudaGraphExec_t graph_verify6       = nullptr;
-    cudaGraphExec_t graph_verify8       = nullptr;
-    cudaGraphExec_t graph_verify4_stoch = nullptr;
-    cudaGraphExec_t graph_verify6_stoch = nullptr;
-    cudaGraphExec_t graph_verify8_stoch = nullptr;
-    cudaGraphExec_t graph_verify16      = nullptr;
+    cudaGraphExec_t graph_verify[9]       = {}; // T = 2..8 greedy verify graphs
+    cudaGraphExec_t graph_verify_stoch[9] = {}; // T = 2..8 stochastic verify graphs (WRITE_LOGITS=true)
+    cudaGraphExec_t graph_verify16        = nullptr;
     cudaGraphExec_t graph_prefill256 = nullptr;
     cudaGraphExec_t graph_commit[8]  = {}; // n_commit = 1..8 on copy_s (overlapped with DFlash2!)
     cudaGraphExec_t graph_ragged[kMaxBatchSlots + 1]       = {}; // lazy-captured B=1..16 greedy ragged CUDA Graphs!
@@ -202,6 +198,10 @@ struct RankStateGPU {
     float*   b_samp_dlogit    = nullptr; // [64]
     float*   b_samp_topk_v    = nullptr; // [64, kSampleTopK]
     int32_t* b_samp_topk_i    = nullptr; // [64, kSampleTopK]
+    float*   b_samp_c_max     = nullptr; // [64, kLogitsChunks]
+    float*   b_samp_c_se      = nullptr; // [64, kLogitsChunks]
+    float*   b_samp_c_tv      = nullptr; // [64, kLogitsChunks * kLogitsChunkTopK]
+    int32_t* b_samp_c_ti      = nullptr; // [64, kLogitsChunks * kLogitsChunkTopK]
 };
 
 struct StepResult {
@@ -264,7 +264,8 @@ public:
                              float* out_logits_last = nullptr);
 
     void verify_batch_stochastic(const int32_t* tokens, int T, const int32_t* draft_ids_for_stats,
-                                 float temperature, std::vector<ShardedPosDist>& out_dists);
+                                 float temperature, std::vector<ShardedPosDist>& out_dists,
+                                 const SamplingParams* sp_cert = nullptr);
 
     // Commit the first `n_commit` tokens of the most recent verify_batch into PLE/GDN/pos/history/DFlash2!
     void commit_batch(int n_commit, bool sync = true);

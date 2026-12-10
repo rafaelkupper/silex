@@ -2,6 +2,7 @@
 
 #include "kernels_batch.cuh"
 #include "model.hpp"
+#include "sampler.hpp"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -51,6 +52,7 @@ public:
     static constexpr int kRank      = 256;
     static constexpr int kTopK      = 16;
     static constexpr int kNumTaps   = 5;
+    static constexpr int kDf2SplitK = 16;
     // Qwen4/RadixArk DFlash2 taps `attn_mix.cur` at layers {20, 24, 28, 32, 36} (+1 shifted from pack's {19,23,27,31,35}!)
     static constexpr int kTapLayers[kNumTaps] = {20, 24, 28, 32, 36};
 
@@ -71,6 +73,8 @@ public:
 
     // Draft 7 tokens starting from anchor at position `s` (attends to context [max(0, s-2047)..s-1]).
     // Uses both GPUs' sharded target lm_head for exact top-16 candidates + host CandidateSelector!
+    // When sp != nullptr && sp->temperature > 0 && rng != nullptr && out_q7 != nullptr,
+    // samples each draft token from the warped top-16 proposal distribution q_i (0-KL exact!).
     void draft_block(
         int s,
         int32_t anchor_tok,
@@ -80,7 +84,10 @@ public:
         float* lm_logits_g0, // scratch [7 * 124160] on GPU 0
         float* lm_logits_g1, // scratch [7 * 124160] on GPU 1
         int32_t* out_draft7, // host [7]
-        float*   out_probs7  // host [7]
+        float*   out_probs7, // host [7]
+        const SamplingParams* sp = nullptr,
+        FastRng* rng = nullptr,
+        DraftDist* out_q7 = nullptr
     );
 
     void draft_block_1gpu(
@@ -91,7 +98,10 @@ public:
         cudaStream_t stream,
         float* lm_logits_buf, // scratch [7 * 248320] on dev_id_
         int32_t* out_draft7,  // host [7]
-        float*   out_probs7   // host [7]
+        float*   out_probs7,  // host [7]
+        const SamplingParams* sp = nullptr,
+        FastRng* rng = nullptr,
+        DraftDist* out_q7 = nullptr
     );
 
 private:
@@ -134,15 +144,19 @@ private:
     int32_t* d_s_pos_     = nullptr; // [1] (anchor sequence pos s -> CUDA Graph capturable!)
     int32_t* d_app_pos_   = nullptr; // [1] (append_context_taps pos0 -> CUDA Graph capturable!)
     cudaGraphExec_t graph_draft_     = nullptr;
+    cudaGraphExec_t graph_draft_g0_  = nullptr; // Single-GPU0 fused body + vocab-slice lm_head + top16!
     cudaGraphExec_t graph_lm0_       = nullptr;
     cudaGraphExec_t graph_lm1_       = nullptr;
     cudaGraphExec_t graph_append_[9] = {}; // CUDA-graphed append_context_taps for n = 1..8!
     cudaEvent_t     ev_h_ready_      = nullptr;
     bool     graph_ready_            = false;
+    bool     graph_g0_ready_         = false;
     bool     lm_graphs_ready_        = false;
+    int      draft_vocab_g0_         = 0;
     const float* cached_taps_ptr_    = nullptr;
     float*   cached_lm_g0_           = nullptr;
     float*   cached_lm_g1_           = nullptr;
+    float*   cached_lm_g0_only_      = nullptr;
 
     // GPU 0 draft scratch buffers (sized for max(kBlock=8, kMaxVerifyT=64))
     float*  d_h_          = nullptr; // [64, 2048]
@@ -157,6 +171,9 @@ private:
     float*  d_dyn_        = nullptr; // [8, 512]
     float*  d_qkv_        = nullptr; // [64, 2560]
     float*  d_attn_o_     = nullptr; // [8, 2048]
+    float*  d_attn_split_acc_ = nullptr; // [8 * 16 * kDf2SplitK * 128]
+    float*  d_attn_split_m_   = nullptr; // [8 * 16 * kDf2SplitK]
+    float*  d_attn_split_l_   = nullptr; // [8 * 16 * kDf2SplitK]
     float*  d_mlp_mid_    = nullptr; // [8, 6144]
     int8_t* d_mlp_qs_     = nullptr; // [8, 6144]
     float*  d_mlp_d_      = nullptr; // [8, 192]
@@ -167,13 +184,15 @@ private:
     static constexpr int kTop16Chunks = 32;
     int8_t*  d_out_qs_g1_     = nullptr; // [7, 2048] on GPU 1
     float*   d_out_d_g1_      = nullptr; // [7, 64] on GPU 1
-    float*   d_top16_blk_v_[2]= {};      // [7, 32 * 4] stage-1 chunk top-4
-    int32_t* d_top16_blk_i_[2]= {};      // [7, 32 * 4]
+    float*   d_top16_blk_v_[2]= {};      // [7, 32 * 16] stage-1 chunk top-16
+    int32_t* d_top16_blk_i_[2]= {};      // [7, 32 * 16]
     float*   d_top16_v_[2]    = {};      // [7, 16] on GPU 0 & GPU 1
     int32_t* d_top16_i_[2]    = {};      // [7, 16] on GPU 0 & GPU 1
 
     // Pinned host staging for fast draft I/O (< 20 KB total)
     float*   h_anchor_emb_  = nullptr; // [2048]
+    int32_t* h_s_pos_       = nullptr; // [1] pinned async pos
+    int32_t* h_app_pos_     = nullptr; // [1] pinned async append pos
     int8_t*  h_out_qs_      = nullptr; // [7, 2048]
     float*   h_out_d_       = nullptr; // [7, 64]
     float*   h_hp_          = nullptr; // [7, 256]

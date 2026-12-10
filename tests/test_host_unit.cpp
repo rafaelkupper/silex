@@ -389,6 +389,231 @@ void test_speculative_sampler() {
     auto b = SpeculativeSampler::verify_stochastic(dists, &draft_tok, nullptr, 2, sp, r2);
     CHECK(a.accepted_tokens == b.accepted_tokens, "FastRng determinism");
 
+    // 4. Full stochastic multi-token proposal q_i (Leviathan/Chen 0-KL proof over 200,000 trials!)
+    // Deliberately mismatched 6-token target p (with temp=0.6, top_p=0.95, min_p=0.05) vs proposal q
+    {
+        SamplingParams sp_code;
+        sp_code.temperature = 0.6f;
+        sp_code.top_p = 0.95f;
+        sp_code.min_p = 0.05f;
+        const float inv_t = 1.0f / sp_code.temperature;
+
+        // Target logits over 6 tokens [0..5]
+        const float t_logits[6] = {10.0f, 9.7f, 9.2f, 8.7f, 8.1f, 5.0f};
+        double sum_e = 0.0;
+        for (int k = 0; k < 6; ++k) sum_e += std::exp(double(t_logits[k] - t_logits[0]) * inv_t);
+
+        ShardedPosDist td;
+        td.global_max = t_logits[0];
+        td.global_sum_exp = sum_e;
+        for (int k = 0; k < 6; ++k) td.cands.push_back({t_logits[k], k});
+
+        // Compute exact expected warped target distribution p(0..5)
+        double p_exact[6] = {};
+        double top1_p = 1.0 / sum_e;
+        double cum = 0.0;
+        for (int k = 0; k < 6; ++k) {
+            double pk = std::exp(double(t_logits[k] - t_logits[0]) * inv_t) / sum_e;
+            if (k > 0 && pk < sp_code.min_p * top1_p) break;
+            p_exact[k] = pk;
+            cum += pk;
+            if (cum >= sp_code.top_p) break;
+        }
+        for (int k = 0; k < 6; ++k) p_exact[k] /= cum;
+
+        // Deliberately mismatched drafter proposal q (shifted mass, includes an out-of-support token 99!)
+        DraftDist qd;
+        qd.n = 6;
+        qd.ids[0] = 1; qd.probs[0] = 0.36f;
+        qd.ids[1] = 0; qd.probs[1] = 0.28f;
+        qd.ids[2] = 2; qd.probs[2] = 0.16f;
+        qd.ids[3] = 3; qd.probs[3] = 0.10f;
+        qd.ids[4] = 4; qd.probs[4] = 0.05f;
+        qd.ids[5] = 99; qd.probs[5] = 0.05f; // target p(99) == 0 -> must NEVER be accepted!
+
+        double expected_acc = 0.0;
+        for (int k = 0; k < 6; ++k) expected_acc += std::min(p_exact[k], double(qd.prob_of(k)));
+
+        std::vector<ShardedPosDist> td2 = {td, td};
+        FastRng drng(202601), vrng(202602);
+        int emp_counts[6] = {};
+        int accepted = 0;
+        constexpr int M = 200000;
+        for (int trial = 0; trial < M; ++trial) {
+            // Sample x ~ q
+            float u = drng.uniform();
+            float c = 0.0f;
+            int32_t x = qd.ids[qd.n - 1];
+            for (int k = 0; k < qd.n; ++k) {
+                c += qd.probs[k];
+                if (u <= c) { x = qd.ids[k]; break; }
+            }
+            td2[0].draft_logit = (x >= 0 && x < 6) ? t_logits[x] : -1e30f;
+            auto dec = SpeculativeSampler::verify_stochastic(td2, &x, nullptr, 2, sp_code, vrng, &qd);
+            int32_t tok0 = dec.accepted_tokens[0];
+            CHECK(tok0 >= 0 && tok0 < 6, "out-of-support draft token 99 must never be emitted");
+            if (tok0 >= 0 && tok0 < 6) emp_counts[tok0]++;
+            accepted += dec.n_draft_accepted;
+        }
+        double tv = 0.0;
+        for (int k = 0; k < 6; ++k) {
+            double emp = double(emp_counts[k]) / double(M);
+            tv += 0.5 * std::fabs(emp - p_exact[k]);
+            CHECK_NEAR(emp, p_exact[k], 0.005, "0-KL exact target probability per token");
+        }
+        CHECK(tv < 0.005, "Total Variation distance vs exact target distribution < 0.005");
+        double emp_acc = double(accepted) / double(M);
+        CHECK_NEAR(emp_acc, expected_acc, 0.005, "acceptance rate matches sum(min(p, q))");
+    }
+
+    // 5. Shortlist exactness certification (reproduces Astra 6.2 stride-8192 counterexample!)
+    {
+        SamplingParams sp_code;
+        sp_code.temperature = 0.6f;
+        sp_code.top_p = 0.95f;
+        sp_code.min_p = 0.05f;
+        const float inv_t = 1.0f / sp_code.temperature;
+        const float l5[5] = {0.0f, -0.01f, -0.02f, -0.03f, -0.04f};
+        double z5 = 0.0;
+        for (int k = 0; k < 5; ++k) z5 += std::exp(double(l5[k]) * inv_t);
+
+        // Incomplete 4-token shortlist (as if 5th token collided on stride 8192 and was dropped)
+        ShardedPosDist inc;
+        inc.global_max = 0.0f;
+        inc.global_sum_exp = z5;
+        for (int k = 0; k < 4; ++k) inc.cands.push_back({l5[k], k * 8192});
+        CHECK(!SpeculativeSampler::shortlist_is_certified(inc, sp_code),
+              "incomplete shortlist with 19.34% missing mass must FAIL certification");
+
+        // Complete 5-token shortlist -> must PASS certification!
+        ShardedPosDist full = inc;
+        full.cands.push_back({l5[4], 4 * 8192});
+        CHECK(SpeculativeSampler::shortlist_is_certified(full, sp_code),
+              "complete 5-token shortlist must PASS certification");
+    }
+
+    // 6. Exact Block Verification (Sun et al., ICLR 2025) 3-token autoregressive 0-KL joint proof!
+    // Autoregressive target p(y0, y1, y2) over 4^3 = 64 triples vs parallel non-autoregressive
+    // drafter q(x0)*q(x1)*q(x2) (exactly like DFlash2!). Proves:
+    //   (a) Joint TV distance across ALL 64 triples < 0.006 (EXACT 0-KL!), AND
+    //   (b) Block Verification strictly beats Token Verification in expected accepted tokens!
+    {
+        SamplingParams sp1;
+        sp1.temperature = 1.0f;
+        sp1.top_p = 1.0f;
+        sp1.min_p = 0.0f;
+
+        // Autoregressive target logits (4-token vocab {0,1,2,3})
+        // Position 0: p0
+        const double p0_l[4] = {1.1, 0.7, 0.2, -0.3};
+        // Position 1 given y0: sharp/confident target when y0 == 0 or 1!
+        const double p1_l[4][4] = {
+            {2.4, 0.1, -0.5, -1.0},
+            {0.2, 2.2, -0.3, -0.8},
+            {-0.4, 0.3, 1.9, 0.1},
+            {-0.6, -0.2, 0.4, 1.8},
+        };
+        // Position 2 given y1:
+        const double p2_l[4][4] = {
+            {2.5, -0.2, -0.4, -0.9},
+            {-0.3, 2.3, 0.0, -0.7},
+            {0.1, -0.5, 2.1, -0.4},
+            {-0.5, 0.2, -0.3, 2.0},
+        };
+        auto softmax4 = [](const double l[4], double p[4], ShardedPosDist& out) {
+            double mx = l[0];
+            for (int k = 1; k < 4; ++k) if (l[k] > mx) mx = l[k];
+            double se = 0.0;
+            for (int k = 0; k < 4; ++k) se += std::exp(l[k] - mx);
+            out.global_max = static_cast<float>(mx);
+            out.global_sum_exp = se;
+            out.cands.clear();
+            for (int k = 0; k < 4; ++k) {
+                p[k] = std::exp(l[k] - mx) / se;
+                out.cands.push_back({static_cast<float>(l[k]), k});
+            }
+            std::sort(out.cands.begin(), out.cands.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+        };
+
+        double p0[4], p1[4][4], p2[4][4];
+        ShardedPosDist d_p0, d_p1[4], d_p2[4];
+        softmax4(p0_l, p0, d_p0);
+        for (int a = 0; a < 4; ++a) {
+            softmax4(p1_l[a], p1[a], d_p1[a]);
+            softmax4(p2_l[a], p2[a], d_p2[a]);
+        }
+
+        // Parallel drafter q0, q1, q2 (q0 slightly over-confident on tok 0 -> p0/q0 < 1,
+        // while q1, q2 are slightly flatter -> p1/q1 > 1 and p2/q2 > 1 recharge rho!)
+        DraftDist q3[3];
+        const float q_arr[3][4] = {
+            {0.62f, 0.18f, 0.12f, 0.08f},
+            {0.42f, 0.30f, 0.16f, 0.12f},
+            {0.40f, 0.30f, 0.18f, 0.12f},
+        };
+        for (int pos = 0; pos < 3; ++pos) {
+            q3[pos].n = 4;
+            for (int k = 0; k < 4; ++k) { q3[pos].ids[k] = k; q3[pos].probs[k] = q_arr[pos][k]; }
+        }
+
+        auto sample_q = [](const DraftDist& q, FastRng& r) -> int32_t {
+            float u = r.uniform(), c = 0.0f;
+            for (int k = 0; k < q.n; ++k) { c += q.probs[k]; if (u <= c) return q.ids[k]; }
+            return q.ids[q.n - 1];
+        };
+        auto sample_p = [](const double p[4], FastRng& r) -> int32_t {
+            double u = double(r.uniform()), c = 0.0;
+            for (int k = 0; k < 4; ++k) { c += p[k]; if (u <= c) return k; }
+            return 3;
+        };
+
+        // Run both Token Verification (mode=0) and Block Verification (mode=1) for 400,000 trials
+        // completing every triple (y0, y1, y2) with exact autoregressive target continuation!
+        constexpr int M = 400000;
+        int counts_blk[64] = {};
+        double acc_tok = 0.0, acc_blk = 0.0;
+        FastRng rng_t(314159), rng_b(314159);
+        for (int mode = 0; mode < 2; ++mode) {
+            FastRng& rng_m = (mode == 0) ? rng_t : rng_b;
+            for (int trial = 0; trial < M; ++trial) {
+                int32_t x[3] = {sample_q(q3[0], rng_m), sample_q(q3[1], rng_m), sample_q(q3[2], rng_m)};
+                std::vector<ShardedPosDist> pd(4);
+                pd[0] = d_p0;
+                pd[1] = d_p1[x[0]];
+                pd[2] = d_p2[x[1]];
+                pd[3] = d_p0; // dummy bonus dist (we inspect first 3 emitted tokens y0,y1,y2)
+                auto dec = SpeculativeSampler::verify_stochastic(pd, x, nullptr, 4, sp1, rng_m, q3, mode);
+                if (mode == 0) {
+                    acc_tok += dec.n_draft_accepted;
+                } else {
+                    acc_blk += dec.n_draft_accepted;
+                    // Complete the 3-token sequence using exact autoregressive target p
+                    int y[3];
+                    int have = static_cast<int>(dec.accepted_tokens.size());
+                    for (int i = 0; i < std::min(3, have); ++i) y[i] = dec.accepted_tokens[i];
+                    if (have < 2) y[1] = sample_p(p1[y[0]], rng_m);
+                    if (have < 3) y[2] = sample_p(p2[y[1]], rng_m);
+                    counts_blk[(y[0] * 4 + y[1]) * 4 + y[2]]++;
+                }
+            }
+        }
+        double tv_joint = 0.0;
+        for (int a = 0; a < 4; ++a)
+            for (int b = 0; b < 4; ++b)
+                for (int c = 0; c < 4; ++c) {
+                    double exact = p0[a] * p1[a][b] * p2[b][c];
+                    double emp = double(counts_blk[(a * 4 + b) * 4 + c]) / double(M);
+                    tv_joint += 0.5 * std::fabs(emp - exact);
+                }
+        double mean_tok = acc_tok / double(M);
+        double mean_blk = acc_blk / double(M);
+        std::printf("       BlockVerify 3-tok joint TV = %.5f | E[acc] tok=%.4f -> blk=%.4f (+%.1f%%)\n",
+                    tv_joint, mean_tok, mean_blk, 100.0 * (mean_blk - mean_tok) / mean_tok);
+        CHECK(tv_joint < 0.006, "Block Verification 3-token joint TV must be < 0.006 (exact 0-KL!)");
+        CHECK(mean_blk > mean_tok + 0.03, "Block Verification must strictly increase expected accepted tokens");
+    }
+
     std::printf("[PASS] test_speculative_sampler\n");
 }
 

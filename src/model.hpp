@@ -48,6 +48,7 @@ struct Qwen4Config {
     static constexpr int kQsaLocalKVHeads = 1;
     static constexpr int kQsaLocalQKV    = 4608; // 8*512 Q+gate + 256 K + 256 V
     static constexpr int kQsaIdxQK       = 640;  // 4*128 indexer Q + 128 indexer K
+    static constexpr int kQsaLocalQKVIdx = 5248; // Fused QSA QKV[4608] + Indexer QK[640]!
 
     static constexpr bool is_qsa(int il) { return (il % 4) == 3; }
     static constexpr int qsa_idx(int il) { return il / 4; } // 0..9
@@ -58,11 +59,13 @@ struct LayerWeightsGPU {
     // 4-stream Hyper-Connections (replicated, fused down+inject & transposed up!)
     const float* hc_attn_norm     = nullptr; // F32 [8192]
     MatQ8_0      hc_attn_down_inj;           // Q8_0 SOA [260, 8192] (rows 0..255 down, 256..259 inject)
-    MatQ8_0      hc_attn_up_t;               // Q8_0 SOA [2048*4, 256] (row d*4 + c)
+    MatQ8_0      hc_attn_up_t;               // Q8_0 SOA [2048*4, 256] (when GGUF is Q8_0)
+    MatQ6_K_SOA  hc_attn_up_q6k;             // Native Q6_K SOA [2048*4, 256] (when GGUF is Q6_K!)
 
     const float* hc_ffn_norm      = nullptr; // F32 [8192]
     MatQ8_0      hc_ffn_down_inj;            // Q8_0 SOA [260, 8192]
-    MatQ8_0      hc_ffn_up_t;                // Q8_0 SOA [2048*4, 256]
+    MatQ8_0      hc_ffn_up_t;                // Q8_0 SOA [2048*4, 256] (when GGUF is Q8_0)
+    MatQ6_K_SOA  hc_ffn_up_q6k;              // Native Q6_K SOA [2048*4, 256] (when GGUF is Q6_K!)
 
     // Head-Parallel TP=2 GDN weights (valid when !is_qsa(il))
     MatQ8_0      gdn_in_proj;                // Q8_0 SOA [6176, 2048] (QKV[4096] + Z[2048] + alpha[16] + beta[16])
@@ -73,11 +76,12 @@ struct LayerWeightsGPU {
     MatQ8_0      ssm_out_local;              // Q8_0 SOA [2048, 2048] (col-sliced to 16 local V-heads!)
 
     // Head-Parallel TP=2 QSA weights (valid when is_qsa(il))
-    MatQ8_0      qsa_qkv_proj;               // Q8_0 SOA [4608, 2048] (Q+gate[4096] + K[256] + V[256])
+    MatQ8_0      qsa_qkv_idx_proj;           // Q8_0 SOA [5248, 2048] (Q+gate[4096]+K[256]+V[256]+idxQK[640])
+    MatQ8_0      qsa_qkv_proj;               // Zero-copy view [0..4607] of qsa_qkv_idx_proj
     const float* attn_q_norm      = nullptr; // F32 [256]
     const float* attn_k_norm      = nullptr; // F32 [256]
     MatQ8_0      attn_output_local;          // Q8_0 SOA [2048, 2048] (col-sliced to 8 local Q-heads!)
-    MatQ8_0      idx_qk_proj;                // Q8_0 SOA [640, 2048] (Q[512] + K[128] Lightning Indexer)
+    MatQ8_0      idx_qk_proj;                // Zero-copy view [4608..5247] of qsa_qkv_idx_proj
     const float* idx_q_norm       = nullptr; // F32 [128]
     const float* idx_k_norm       = nullptr; // F32 [128]
 
@@ -107,8 +111,12 @@ struct LayerWeightsGPU {
 
 struct RankModelGPU {
     int dev_id = 0;
-    int exp_base = 0;
-    int exp_count = 128;
+    int exp_base = 0;      // First expert loaded in VRAM on this GPU (may overlap peer for dynamic EP=2!)
+    int exp_count = 128;   // Total experts loaded in VRAM on this GPU
+    int exp_own_base = 0;  // Non-overlapping default split start (used by T=1, T>8, ragged B>8)
+    int exp_own_count = 128;
+    int ep_sh_lo = 128;    // Shared expert overlap range [ep_sh_lo, ep_sh_hi) present on BOTH GPUs
+    int ep_sh_hi = 128;
     int lm_row_offset = 0;
     int lm_rows = 124160;
     size_t clean_vram_bytes = 0;
@@ -118,10 +126,12 @@ struct RankModelGPU {
     // Output HC mixer (replicated)
     const float* out_hc_norm = nullptr; // F32 [8192]
     MatQ8_0      out_hc_down;           // Q8_0 SOA [256, 8192]
-    MatQ8_0      out_hc_up_t;           // Q8_0 SOA [2048*4, 256]
+    MatQ8_0      out_hc_up_t;           // Q8_0 SOA [2048*4, 256] (when GGUF is Q8_0)
+    MatQ6_K_SOA  out_hc_up_q6k;         // Native Q6_K SOA [2048*4, 256] (when GGUF is Q6_K!)
 
     // Sharded LM head (124,160 rows per GPU)
-    MatQ8_0      lm_head_local;         // Q8_0 SOA [124160, 2048]
+    MatQ8_0      lm_head_local;         // Q8_0 SOA [124160, 2048] (when GGUF output.weight is Q8_0)
+    MatQ6_K_SOA  lm_head_q6k;           // Native Q6_K SOA [124160, 2048] (when GGUF output.weight is Q6_K!)
 
     // Single bulk VRAM arena per GPU
     uint8_t* vram_arena = nullptr;
@@ -142,6 +152,8 @@ struct Qwen4Model {
     GgmlType         token_embd_type  = GgmlType::Q8_0;
     const BlockQ8_0* h_ple_table      = nullptr; // [160003584, 128]
     bool             is_q4_moe        = false;   // true when MoE experts are native IQ4_XS + Q4_K!
+    bool             is_q6k_lm        = false;   // true when output.weight is native Q6_K SOA!
+    bool             is_q6k_hc        = false;   // true when hc_*_up.weight is native Q6_K SOA!
 
     // PLE hash constants (exact from GGUF KV)
     uint64_t ple_mult[3] = {23703573157769ULL, 20109073645365ULL, 8052911324071ULL};

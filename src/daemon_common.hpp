@@ -190,10 +190,12 @@ void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = st
         std::fprintf(out,
             "DONE %s {\"prompt_tokens\":%d,\"generated_tokens\":%d,\"prefill_ms\":%.2f,"
             "\"decode_ms\":%.2f,\"tok_s\":%.2f,\"loop_passes\":%d,\"mode\":\"%s\","
-            "\"dflash2_steps\":%d,\"suffix_steps\":%d,\"draft_accepted\":%d,\"draft_proposed\":%d}\n",
+            "\"dflash2_steps\":%d,\"suffix_steps\":%d,\"draft_accepted\":%d,\"draft_proposed\":%d,"
+            "\"verify_steps\":%d,\"draft_ms\":%.2f,\"verify_ms\":%.2f,\"commit_ms\":%.2f}\n",
             r.rid.c_str(), r.prompt_tokens, r.generated, r.prefill_ms, dec_ms, tok_s,
             r.loop_passes, mode,
-            r.stats.dflash2_steps, r.stats.suffix_steps, r.stats.draft_accepted, r.stats.draft_proposed);
+            r.stats.dflash2_steps, r.stats.suffix_steps, r.stats.draft_accepted, r.stats.draft_proposed,
+            r.stats.verify_steps, r.stats.draft_ms, r.stats.verify_ms, r.stats.commit_ms);
         std::fflush(out);
         engine.free_slot(r.sid);
     };

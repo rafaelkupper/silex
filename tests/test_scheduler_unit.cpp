@@ -27,10 +27,14 @@ int g_failures = 0;
     } while (0)
 
 struct FakeStats {
-    int dflash2_steps  = 0;
-    int suffix_steps   = 0;
-    int draft_accepted = 0;
-    int draft_proposed = 0;
+    int    dflash2_steps  = 0;
+    int    suffix_steps   = 0;
+    int    draft_accepted = 0;
+    int    draft_proposed = 0;
+    int    verify_steps   = 0;
+    double draft_ms       = 0.0;
+    double verify_ms      = 0.0;
+    double commit_ms      = 0.0;
 };
 
 struct FakeSlot {
