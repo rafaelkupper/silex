@@ -717,8 +717,9 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                     raw_max = body.get("max_completion_tokens")
                 if isinstance(raw_max, bool):
                     raise ValueError("max_tokens must be an integer")
-                # Default 4096 allows full 16-way batching under KV reservation on 64K+ pools;
-                # callers needing longer outputs (e.g. heavy reasoning) pass max_tokens explicitly.
+                # Default 4096 balances output length with KV page reservation (128 tok/page, +16 verify headroom):
+                # short prompts reserve 33 pages (15 concurrent slots on a 64K/512-page pool, 16 on 128K/1024-page);
+                # longer prompts scale concurrency proportionally; callers needing longer outputs pass max_tokens explicitly.
                 max_toks = int(raw_max) if raw_max is not None else 4096
                 if max_toks < 1:
                     raise ValueError("max_tokens must be >= 1")

@@ -331,6 +331,68 @@ void test_kv_hol_bypass_for_small_requests() {
     std::printf("[PASS] test_kv_hol_bypass_for_small_requests\n");
 }
 
+void test_kv_hol_anti_starvation_cap() {
+    // Pool has 16 pages (2048 tokens), max_slots = 8 so a burst of 6 small requests COULD all fit
+    // beside ra (9 pages reserved -> 7 pages left; each small req reserves 2 pages; 1-token max_tokens
+    // finishes immediately at prefill so pages return immediately!).
+    // With kMaxHolBypasses = 4:
+    //   - rs1..rs4 bypass rbig (bypass_count reaches 4)
+    //   - rs5 and rs6 MUST NOT bypass rbig (anti-starvation cap stops bypass even in the same burst!)
+    //   - rbig runs immediately after ra drains, BEFORE rs5 and rs6!
+    FakeEngine eng(2048, 8, 16);
+    std::string pa = write_prompt_file("as_a", {1, 2, 3, 4});
+    std::string pb = write_prompt_file("as_big", {5, 6, 7, 8});
+    std::vector<std::string> ps;
+    for (int i = 1; i <= 6; ++i) {
+        ps.push_back(write_prompt_file("as_s" + std::to_string(i), {10 + i, 20 + i, 30 + i}));
+    }
+
+    std::string cmds =
+        "SUBMIT ra 1000 0.0 1.0 0.0 42 1 248046 " + pa + " -\n"
+        "SUBMIT rbig 1300 0.0 1.0 0.0 42 1 248046 " + pb + " -\n";
+    for (int i = 0; i < 6; ++i) {
+        // max_tokens=2 -> each small req takes 2 pages (fits in 7 remaining) and finishes in 1 ragged step!
+        cmds += "SUBMIT rs" + std::to_string(i + 1) + " 2 0.0 1.0 0.0 42 1 248046 " + ps[i] + " -\n";
+    }
+    cmds += "QUIT\n";
+
+    std::string out = run_script_through_loop(eng, cmds);
+    auto pos_done_a  = out.find("DONE ra ");
+    auto pos_tok_big = out.find("TOK rbig ");
+    auto pos_done_big = out.find("DONE rbig ");
+    CHECK(pos_done_a != std::string::npos && pos_tok_big != std::string::npos && pos_done_big != std::string::npos,
+          "ra and rbig both completed");
+    CHECK(pos_done_a < pos_tok_big, "rbig waited for ra to free pages");
+
+    int bypassed_before_big = 0;
+    for (int i = 1; i <= 6; ++i) {
+        auto pt = out.find("TOK rs" + std::to_string(i) + " ");
+        auto pd = out.find("DONE rs" + std::to_string(i) + " ");
+        CHECK(pt != std::string::npos && pd != std::string::npos, "small req completed");
+        if (pt < pos_tok_big) bypassed_before_big++;
+    }
+    CHECK(bypassed_before_big == 4, "anti-starvation cap MUST allow exactly 4 bypasses before blocking further bypasses");
+    auto pos_tok_s5 = out.find("TOK rs5 ");
+    auto pos_tok_s6 = out.find("TOK rs6 ");
+    CHECK(pos_tok_big < pos_tok_s5 && pos_tok_big < pos_tok_s6,
+          "rs5 and rs6 waited until rbig was admitted (no starvation)");
+    CHECK(eng.free_kv_pages() == 16 && eng.active_slot_count() == 0, "all KV pages reclaimed");
+    std::printf("[PASS] test_kv_hol_anti_starvation_cap (bypassed=%d/6)\n", bypassed_before_big);
+}
+
+void test_daemon_provenance_json() {
+    std::string frag = format_daemon_provenance_json(/*is_2gpu=*/true, /*df2_vocab_eff=*/65536, /*ep_shared_eff=*/140,
+                                                     /*q6k_lm=*/true, /*q6k_hc=*/false);
+    CHECK(frag.find("\"git_commit\":\"") != std::string::npos, "provenance includes git_commit");
+    CHECK(frag.find("\"git_dirty\":") != std::string::npos, "provenance includes git_dirty");
+    CHECK(frag.find("\"df2_vocab\":65536") != std::string::npos, "provenance includes effective df2_vocab");
+    CHECK(frag.find("\"ep_shared\":140") != std::string::npos, "provenance includes effective ep_shared");
+    CHECK(frag.find("\"q6k_lm\":true") != std::string::npos, "provenance includes q6k_lm");
+    CHECK(frag.find("\"q6k_hc\":false") != std::string::npos, "provenance includes q6k_hc");
+    CHECK(frag.find("\"silex_env\":{") != std::string::npos, "provenance includes silex_env");
+    std::printf("[PASS] test_daemon_provenance_json\n");
+}
+
 void test_ragged_concurrent_and_suffix_recovery() {
     FakeEngine eng(2048, 4, 16);
     std::string pa = write_prompt_file("rga", {10, 11, 12});
@@ -439,6 +501,8 @@ int main() {
     test_kv_admission_backpressure_and_drain();
     test_kv_reservation_against_max_tokens();
     test_kv_hol_bypass_for_small_requests();
+    test_kv_hol_anti_starvation_cap();
+    test_daemon_provenance_json();
     test_ragged_concurrent_and_suffix_recovery();
     test_mid_decode_single_slot_oom_isolation();
     test_cancel_active_and_queued();

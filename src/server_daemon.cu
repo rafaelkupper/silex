@@ -85,15 +85,21 @@ int main(int argc, char** argv) {
     size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
     cudaSetDevice(0); cudaMemGetInfo(&f0, &t0);
     cudaSetDevice(1); cudaMemGetInfo(&f1, &t1);
+    const int ep_shared_eff = std::max(0, model.gpu[0].ep_sh_hi - model.gpu[0].ep_sh_lo);
+    const bool q6k_lm = (model.gpu[0].lm_head_q6k.qs != nullptr);
+    const bool q6k_hc = (model.gpu[0].layers[0].hc_attn_up_q6k.qs != nullptr);
+    const std::string prov = format_daemon_provenance_json(
+        /*is_2gpu=*/true, engine.df2_vocab(), ep_shared_eff, q6k_lm, q6k_hc);
     std::printf(
         "READY {\"gpus\":2,\"quant\":\"%s\",\"max_seq\":%d,\"max_slots\":%d,\"dflash2\":%s,\"loop\":%s,\"cvec\":%s,"
-        "\"free_mib_gpu0\":%.1f,\"free_mib_gpu1\":%.1f}\n",
+        "\"free_mib_gpu0\":%.1f,\"free_mib_gpu1\":%.1f,%s}\n",
         model.is_q4_moe ? "UD-IQ4_XS" : "Q8_0",
         max_seq, engine.max_slots(),
         df2_ok ? "true" : "false",
         loop_ok ? "true" : "false",
         cvec_ok ? "true" : "false",
-        f0 / (1024.0 * 1024.0), f1 / (1024.0 * 1024.0));
+        f0 / (1024.0 * 1024.0), f1 / (1024.0 * 1024.0),
+        prov.c_str());
     std::fflush(stdout);
 
     run_daemon_loop<Qwen4Engine, Engine2GPUTraits>(engine);

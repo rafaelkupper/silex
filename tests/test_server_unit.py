@@ -177,7 +177,7 @@ def log(msg):
         lf.write(msg + "\n")
         lf.flush()
 
-print('READY {"gpus":1,"max_slots":4}', flush=True)
+print('READY {"gpus":1,"max_slots":4,"git_commit":"deadbeef","git_dirty":false,"config":{"ep_g1_wt":100,"df2_vocab":0},"silex_env":{"SILEX_EP_G1_WT":"100"}}', flush=True)
 cancelled = set()
 lock = threading.Lock()
 
@@ -251,12 +251,16 @@ for raw in sys.stdin:
                 return sum(1 for ln in read_log().splitlines() if ln.startswith("CANCEL "))
 
             try:
-                # 1. /health returns 200 while alive
+                # 1. /health returns 200 while alive and relays daemon provenance
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 conn.request("GET", "/health")
                 r = conn.getresponse()
                 self.assertEqual(r.status, 200)
-                r.read()
+                hbody = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(hbody.get("git_commit"), "deadbeef")
+                self.assertEqual(hbody.get("git_dirty"), False)
+                self.assertEqual(hbody.get("config", {}).get("ep_g1_wt"), 100)
+                self.assertEqual(hbody.get("silex_env", {}).get("SILEX_EP_G1_WT"), "100")
 
                 # 2. Unsupported response_format returns HTTP 400
                 conn.request(

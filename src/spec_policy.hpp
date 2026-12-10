@@ -40,15 +40,16 @@ public:
         std::array<float, 9> vr_ms_override{};
     };
 
-    explicit SpecDraftPolicy(bool single_gpu = false, bool is_q4_moe = true)
-        : single_gpu_(single_gpu), is_q4_moe_(is_q4_moe) {
+    explicit SpecDraftPolicy(bool single_gpu = false, bool is_q4_moe = true, int df2_vocab = 0)
+        : single_gpu_(single_gpu), is_q4_moe_(is_q4_moe), df2_vocab_(df2_vocab) {
         load_env_config();
         reset_timings();
     }
 
-    void configure(bool single_gpu, bool is_q4_moe) {
+    void configure(bool single_gpu, bool is_q4_moe, int df2_vocab = 0) {
         single_gpu_ = single_gpu;
         is_q4_moe_  = is_q4_moe;
+        df2_vocab_  = df2_vocab;
         reset_timings();
     }
 
@@ -159,16 +160,18 @@ public:
     }
 
     float dr_ms() const { return dr_ms_; }
+    float static_dr_ms() const { return static_dr_ms_; }
     float vr_ms(int T) const { return (T >= 0 && T <= 8) ? vr_ms_[T] : 0.0f; }
 
 private:
     bool single_gpu_ = false;
     bool is_q4_moe_  = true;
+    int  df2_vocab_  = 0;
     Config cfg_{};
 
-    float static_dr_ms_ = 1.15f;
+    float static_dr_ms_ = 1.70f;
     std::array<float, 9> static_vr_ms_{};
-    float dr_ms_ = 1.15f;
+    float dr_ms_ = 1.70f;
     std::array<float, 9> vr_ms_{};
     float base_scale_ema_ = 5.5f;
     bool dr_seen_ = false;
@@ -194,7 +197,9 @@ private:
 
         const float init_base_vr = is_q4_moe_ ? 5.5f : 7.5f;
         base_scale_ema_ = init_base_vr;
-        static_dr_ms_ = (cfg_.dr_ms_override > 0.0f) ? cfg_.dr_ms_override : 1.15f;
+        // Full 248K vocab DFlash2 takes ~1.70 ms; sliced vocab (<=65536) takes ~1.15 ms.
+        const float default_dr_ms = (df2_vocab_ > 0 && df2_vocab_ <= 65536) ? 1.15f : 1.70f;
+        static_dr_ms_ = (cfg_.dr_ms_override > 0.0f) ? cfg_.dr_ms_override : default_dr_ms;
         dr_ms_ = static_dr_ms_;
         if (cfg_.vr_ms_fixed) {
             static_vr_ms_ = cfg_.vr_ms_override;

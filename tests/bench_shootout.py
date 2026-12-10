@@ -12,12 +12,12 @@ import time
 import urllib.request
 
 
-def collect_provenance(base_url: str, model_id: str) -> dict:
-    commit = "unknown"
-    dirty = None
+def collect_provenance(base_url: str, model_id: str, seeds: list[int]) -> dict:
+    client_commit = "unknown"
+    client_dirty = None
     try:
-        commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
-        dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], stderr=subprocess.DEVNULL, text=True).strip())
+        client_commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+        client_dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], stderr=subprocess.DEVNULL, text=True).strip())
     except Exception:
         pass
     health = None
@@ -26,13 +26,21 @@ def collect_provenance(base_url: str, model_id: str) -> dict:
             health = json.loads(r.read().decode("utf-8"))
     except Exception:
         pass
-    silex_env = {k: v for k, v in sorted(os.environ.items()) if k.startswith("SILEX_")}
+    daemon_commit = health.get("git_commit") if isinstance(health, dict) else None
+    daemon_dirty = health.get("git_dirty") if isinstance(health, dict) else None
+    daemon_config = health.get("config") if isinstance(health, dict) else None
+    daemon_env = health.get("silex_env") if isinstance(health, dict) else None
     return {
-        "git_commit": commit,
-        "git_dirty": dirty,
+        "daemon_git_commit": daemon_commit,
+        "daemon_git_dirty": daemon_dirty,
+        "daemon_config": daemon_config,
+        "daemon_silex_env": daemon_env,
+        "client_git_commit": client_commit,
+        "client_git_dirty": client_dirty,
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "model_id": model_id,
-        "silex_env": silex_env,
+        "seeded": bool(seeds),
+        "seeds": seeds,
         "server_health": health,
     }
 
@@ -105,7 +113,7 @@ def main():
     ap.add_argument("--model-id", default="silex-iq4xs-2gpu")
     ap.add_argument("--test-loop", action="store_true")
     ap.add_argument("--repeats", type=int, default=1, help="Number of measured runs per prompt (averaged)")
-    ap.add_argument("--seeds", default="42,101,202,303,404", help="Comma-separated seeds for sampled prompts")
+    ap.add_argument("--seeds", default="", help="Optional comma-separated seeds for deterministic sampled runs (default empty = unseeded production online-EMA path)")
     ap.add_argument("--only", default="", help="Optional comma-separated subset of prompt names to run")
     ap.add_argument("--json-out", default="", help="Optional path to write full JSON results")
     args = ap.parse_args()
@@ -179,7 +187,7 @@ def main():
             continue
         runs = []
         for r_idx in range(args.repeats):
-            seed = seeds[r_idx % len(seeds)] if kw.get("temp", 0.0) > 0.0 else None
+            seed = seeds[r_idx % len(seeds)] if (seeds and kw.get("temp", 0.0) > 0.0) else None
             label = f"{name}#{r_idx+1}" if args.repeats > 1 else name
             runs.append(run_case(base, args.model_id, label, msgs, seed=seed, **kw))
         dec_vals = [r["decode_tok_s"] for r in runs]
@@ -198,7 +206,7 @@ def main():
             print(f"  ==> {name:<24} MEAN({len(runs)}): dec={mean_dec:6.1f} tok/s (min={min(dec_vals):.1f}, max={max(dec_vals):.1f}) | wall={mean_wall:6.1f} tok/s", flush=True)
 
     if args.json_out:
-        payload_out = {"_meta": collect_provenance(base, args.model_id), **summary}
+        payload_out = {"_meta": collect_provenance(base, args.model_id, seeds), **summary}
         with open(args.json_out, "w") as f:
             json.dump(payload_out, f, indent=2)
 

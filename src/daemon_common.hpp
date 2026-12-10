@@ -110,6 +110,113 @@ inline bool read_sve1_file(const std::string& path, std::vector<float>& out, int
     return true;
 }
 
+inline std::string json_escape_str(const char* s) {
+    std::string out;
+    if (!s) return out;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
+        if (*p == '"' || *p == '\\') { out.push_back('\\'); out.push_back(static_cast<char>(*p)); }
+        else if (*p == '\n') out += "\\n";
+        else if (*p == '\r') out += "\\r";
+        else if (*p == '\t') out += "\\t";
+        else if (*p >= 0x20) out.push_back(static_cast<char>(*p));
+    }
+    return out;
+}
+
+inline const char* silex_build_git_commit() {
+#ifdef SILEX_GIT_COMMIT
+    return SILEX_GIT_COMMIT;
+#else
+    return "unknown";
+#endif
+}
+
+inline bool silex_build_git_dirty() {
+#ifdef SILEX_GIT_DIRTY
+    return (SILEX_GIT_DIRTY) != 0;
+#else
+    return false;
+#endif
+}
+
+// Formats daemon build commit, effective runtime knobs, and whitelisted tuning SILEX_* env vars
+// (read from the daemon's own process environment — never host paths or secrets) as a JSON fragment
+// appended into the READY {...} handshake and relayed by server.py /health.
+inline std::string format_daemon_provenance_json(
+    bool is_2gpu,
+    int  df2_vocab_eff,
+    int  ep_shared_eff,
+    bool q6k_lm,
+    bool q6k_hc
+) {
+    auto get_i = [](const char* k, int def) {
+        const char* e = std::getenv(k);
+        return (e && *e) ? std::atoi(e) : def;
+    };
+    auto get_f = [](const char* k, float def) {
+        const char* e = std::getenv(k);
+        return (e && *e) ? std::strtof(e, nullptr) : def;
+    };
+    const int   ep_g1_wt       = is_2gpu ? get_i("SILEX_EP_G1_WT", 100) : 100;
+    const int   optk           = get_i("SILEX_OPTK", -1);
+    const float gamma          = get_f("SILEX_GAMMA", 1.35f);
+    const int   min_k          = get_i("SILEX_MINK", 1);
+    const float dr_ms_override = get_f("SILEX_DR_MS", -1.0f);
+    const char* vr_env         = std::getenv("SILEX_VR_MS");
+    const bool  vr_ms_fixed    = (vr_env && *vr_env);
+    const bool  block_verify   = get_i("SILEX_BLOCK_VERIFY", 0) != 0;
+    const bool  moe_hw16       = get_i("SILEX_MOE_HW16", 1) != 0;
+
+    static constexpr const char* kTuningKeys[] = {
+        "SILEX_ALLOW_UNVERIFIED_VRAM",
+        "SILEX_BLOCK_VERIFY",
+        "SILEX_DF2_QSCALE",
+        "SILEX_DF2_VOCAB",
+        "SILEX_DR_MS",
+        "SILEX_EP_G1_WT",
+        "SILEX_EP_SHARED",
+        "SILEX_GAMMA",
+        "SILEX_MINK",
+        "SILEX_MOE_HW16",
+        "SILEX_NO_Q6K",
+        "SILEX_OPTK",
+        "SILEX_Q6K_HC",
+        "SILEX_SUF_MIN",
+        "SILEX_TH3",
+        "SILEX_TH5",
+        "SILEX_VR_MS",
+    };
+
+    std::ostringstream oss;
+    oss << "\"git_commit\":\"" << json_escape_str(silex_build_git_commit()) << "\""
+        << ",\"git_dirty\":" << (silex_build_git_dirty() ? "true" : "false")
+        << ",\"config\":{"
+        << "\"ep_g1_wt\":" << ep_g1_wt
+        << ",\"ep_shared\":" << ep_shared_eff
+        << ",\"df2_vocab\":" << df2_vocab_eff
+        << ",\"optk\":" << optk
+        << ",\"gamma\":" << gamma
+        << ",\"min_k\":" << min_k
+        << ",\"dr_ms_override\":" << dr_ms_override
+        << ",\"vr_ms_fixed\":" << (vr_ms_fixed ? "true" : "false")
+        << ",\"block_verify\":" << (block_verify ? "true" : "false")
+        << ",\"moe_hw16\":" << (moe_hw16 ? "true" : "false")
+        << ",\"q6k_lm\":" << (q6k_lm ? "true" : "false")
+        << ",\"q6k_hc\":" << (q6k_hc ? "true" : "false")
+        << "},\"silex_env\":{";
+    bool first = true;
+    for (const char* k : kTuningKeys) {
+        const char* v = std::getenv(k);
+        if (v && *v) {
+            if (!first) oss << ",";
+            first = false;
+            oss << "\"" << k << "\":\"" << json_escape_str(v) << "\"";
+        }
+    }
+    oss << "}";
+    return oss.str();
+}
+
 inline bool is_stop_tok(int32_t tok, int32_t eos_id) {
     return tok < 0 || tok == eos_id || tok == 248044 || tok == 248046;
 }
@@ -248,6 +355,7 @@ void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = st
         while (true) {
             reap_cancelled();
             if (static_cast<int>(active.size()) >= engine.max_slots()) break;
+            if (!deferred.empty() && deferred.front().bypass_count >= kMaxHolBypasses) break;
             DaemonPendingReq pr;
             bool was_cancelled = false;
             {

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <cuda_runtime.h>
 #include <numeric>
 #include <vector>
@@ -511,7 +512,27 @@ int main() {
         std::fprintf(stderr, "No CUDA device available\n");
         return 1;
     }
-    CUDA_OK(cudaSetDevice(dev_count > 1 ? 1 : 0)); // run on clean GPU 1 when available
+    const int dev_id = (dev_count > 1) ? 1 : 0;
+    CUDA_OK(cudaSetDevice(dev_id)); // run on clean GPU 1 when available
+    cudaDeviceProp prop{};
+    CUDA_OK(cudaGetDeviceProperties(&prop, dev_id));
+    std::time_t now = std::time(nullptr);
+    std::tm utc_tm{};
+    gmtime_r(&now, &utc_tm);
+    char ts[32] = {};
+    std::strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &utc_tm);
+#ifdef SILEX_GIT_COMMIT
+    const char* git_commit = SILEX_GIT_COMMIT;
+#else
+    const char* git_commit = "unknown";
+#endif
+#ifdef SILEX_GIT_DIRTY
+    const int git_dirty = SILEX_GIT_DIRTY;
+#else
+    const int git_dirty = 0;
+#endif
+    std::printf("# test_gpu_sampler_verify | git_commit=%s | git_dirty=%d | timestamp_utc=%s | gpu=%d (%s, sm_%d%d)\n",
+                git_commit, git_dirty, ts, dev_id, prop.name, prop.major, prop.minor);
     test_full_vocab_uniform_temp();
     test_sharded_2gpu_and_per_pos_inv_temp();
     test_q6k_soa_gpu_kernel_vs_cpu();

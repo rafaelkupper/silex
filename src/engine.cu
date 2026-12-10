@@ -273,7 +273,9 @@ bool Qwen4Engine::init(Qwen4Model* model, int max_seq, bool use_graphs, int max_
 
 bool Qwen4Engine::init_dflash2(const std::string& pack_path, std::string& err) {
     if (!model_) { err = "init_dflash2 called before init()"; return false; }
-    return dflash2_.load(pack_path, *model_, err);
+    if (!dflash2_.load(pack_path, *model_, err)) return false;
+    spec_policy_.configure(/*single_gpu=*/false, model_->is_q4_moe, dflash2_.draft_vocab_g0());
+    return true;
 }
 
 bool Qwen4Engine::init_loop_adapter(const std::string& safetensors_path, std::string& err) {
@@ -961,9 +963,11 @@ void Qwen4Engine::record_batch_rank(
                         s.b_idx_qk_out, lw.idx_q_norm, lw.idx_k_norm, s.b_idx_q_qs, s.b_idx_q_d,
                         idx_k_buf, &s.d_bpkt->pos, Qwen4Config::kRmsEps, Qwen4Config::kRopeBase);
                     if (commit_immediately) {
-                        // Commit chunk's completed 4-tok indexer blocks BEFORE scoring so prefill
-                        // (including Looped T=2 pass 1, which preserves k_tail via update_tail=false)
-                        // scores every non-local block identically to 1-tok decode!
+                        // Commit chunk's completed 4-tok indexer blocks BEFORE scoring so standard T=1 prefill
+                        // scores every non-local block bit-identically to 1-tok decode (verified in
+                        // test_gpu_sampler_verify.cu). During Looped T=2 pass 1 (commit_state_now=false),
+                        // update_tail=false preserves pre-chunk k_tail for pass 2 while scoring in-chunk
+                        // blocks from pass-1 keys (pass 2 then overwrites those blocks with pass-2 keys).
                         k_qsa_idx_commit_kpool<<<1, 128, 0, s.comp_s>>>(
                             idx_k_buf, s.idx_k_tail[qi], s.idx_k_pool_qs[qi], s.idx_k_pool_d[qi],
                             s.d_page_table, &s.d_bpkt->pos, 0, T, /*update_tail=*/commit_state_now);

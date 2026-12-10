@@ -20,12 +20,12 @@ import time
 import urllib.request
 
 
-def collect_provenance(base_url: str, model_id: str) -> dict:
-    commit = "unknown"
-    dirty = None
+def collect_provenance(base_url: str, model_id: str, seed: int | None) -> dict:
+    client_commit = "unknown"
+    client_dirty = None
     try:
-        commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
-        dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], stderr=subprocess.DEVNULL, text=True).strip())
+        client_commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+        client_dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], stderr=subprocess.DEVNULL, text=True).strip())
     except Exception:
         pass
     health = None
@@ -34,12 +34,21 @@ def collect_provenance(base_url: str, model_id: str) -> dict:
             health = json.loads(r.read().decode("utf-8"))
     except Exception:
         pass
+    daemon_commit = health.get("git_commit") if isinstance(health, dict) else None
+    daemon_dirty = health.get("git_dirty") if isinstance(health, dict) else None
+    daemon_config = health.get("config") if isinstance(health, dict) else None
+    daemon_env = health.get("silex_env") if isinstance(health, dict) else None
     return {
-        "git_commit": commit,
-        "git_dirty": dirty,
+        "daemon_git_commit": daemon_commit,
+        "daemon_git_dirty": daemon_dirty,
+        "daemon_config": daemon_config,
+        "daemon_silex_env": daemon_env,
+        "client_git_commit": client_commit,
+        "client_git_dirty": client_dirty,
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "model_id": model_id,
-        "silex_env": {k: v for k, v in sorted(os.environ.items()) if k.startswith("SILEX_")},
+        "seeded": seed is not None,
+        "seed": seed,
         "server_health": health,
     }
 
@@ -192,7 +201,7 @@ def main():
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--min-p", type=float, default=0.05)
-    ap.add_argument("--seed", type=int, default=42, help="Base seed for sampled runs (each repeat offsets by +1000)")
+    ap.add_argument("--seed", type=int, default=None, help="Optional base seed for deterministic sampled runs (default unset = production unseeded path)")
     ap.add_argument("--json-out", default="")
     args = ap.parse_args()
 
@@ -203,13 +212,13 @@ def main():
         run_batch(
             args.url, args.model, c, args.warmup_tokens, warmup=True,
             temperature=args.temperature, top_p=args.top_p, min_p=args.min_p,
-            seed_base=(args.seed if args.temperature > 0.0 else None),
+            seed_base=(args.seed if (args.seed is not None and args.temperature > 0.0) else None),
         )
         runs = [
             run_batch(
                 args.url, args.model, c, args.max_tokens, warmup=False,
                 temperature=args.temperature, top_p=args.top_p, min_p=args.min_p,
-                seed_base=(args.seed + r_idx * 1000 if args.temperature > 0.0 else None),
+                seed_base=(args.seed + r_idx * 1000 if (args.seed is not None and args.temperature > 0.0) else None),
             )
             for r_idx in range(args.repeats)
         ]
@@ -228,7 +237,7 @@ def main():
             sys.exit(1)
 
     if args.json_out:
-        payload_out = {"_meta": collect_provenance(args.url, args.model), **summary}
+        payload_out = {"_meta": collect_provenance(args.url, args.model, args.seed), **summary}
         with open(args.json_out, "w") as f:
             json.dump(payload_out, f, indent=2)
     print("\nSUMMARY (mean):", json.dumps({k: v["mean"] for k, v in summary.items()}, indent=2), flush=True)

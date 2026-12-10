@@ -66,6 +66,7 @@ public:
     void reset();
 
     bool is_loaded() const { return loaded_; }
+    int  draft_vocab_g0() const { return draft_vocab_g0_; }
 
     // Append `n` newly accepted target positions [pos0 .. pos0 + n - 1] with tapped features
     // d_taps_gpu0: [n, 5 * 2048] FP32 resident on GPU 0.

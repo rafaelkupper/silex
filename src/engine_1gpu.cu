@@ -1661,7 +1661,9 @@ bool Qwen4Engine1GPU::init_dflash2(const std::string& pack_path, std::string& er
     if (!model_) { err = "init_dflash2 called before init"; return false; }
     float h_mask[2048];
     model_->lookup_token_embd(dflash2_.mask_token_id, h_mask);
-    return dflash2_.load_1gpu(pack_path, dev_id_, h_mask, err);
+    if (!dflash2_.load_1gpu(pack_path, dev_id_, h_mask, err)) return false;
+    spec_policy_.configure(/*single_gpu=*/true, /*is_q4_moe=*/true, dflash2_.draft_vocab_g0());
+    return true;
 }
 
 void Qwen4Engine1GPU::destroy() {

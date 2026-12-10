@@ -306,6 +306,7 @@ public:
     int  max_slots() const { return max_slots_; }
     int  free_kv_pages() const { return static_cast<int>(free_pages_.size()); }
     bool has_dflash2() const { return dflash2_.is_loaded(); }
+    int  df2_vocab() const { return dflash2_.is_loaded() ? dflash2_.draft_vocab_g0() : 0; }
     bool has_loop() const { return loop_.is_loaded(); }
 
 private:

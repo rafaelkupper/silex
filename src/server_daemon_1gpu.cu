@@ -76,11 +76,15 @@ int main(int argc, char** argv) {
     size_t fb = 0, tb = 0;
     cudaSetDevice(gpu_id);
     cudaMemGetInfo(&fb, &tb);
+    const bool q6k_lm = (model.lm_head_q6k.qs != nullptr);
+    const bool q6k_hc = (model.layers[0].hc_attn_up_q6k.qs != nullptr);
+    const std::string prov = format_daemon_provenance_json(
+        /*is_2gpu=*/false, engine.df2_vocab(), 0, q6k_lm, q6k_hc);
     std::printf("READY {\"gpus\":1,\"gpu_id\":%d,\"quant\":\"UD-IQ4_XS\",\"max_seq\":%d,\"max_slots\":%d,"
-                "\"dflash2\":%s,\"loop\":false,\"cvec\":%s,\"free_mib\":%.1f}\n",
+                "\"dflash2\":%s,\"loop\":false,\"cvec\":%s,\"free_mib\":%.1f,%s}\n",
                 gpu_id, max_seq, engine.max_slots(),
                 df2_ok ? "true" : "false", model.has_cvec ? "true" : "false",
-                fb / 1048576.0);
+                fb / 1048576.0, prov.c_str());
     std::fflush(stdout);
 
     run_daemon_loop<Qwen4Engine1GPU, Engine1GPUTraits>(engine);

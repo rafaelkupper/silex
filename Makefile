@@ -4,8 +4,12 @@ CXX       ?= g++
 PYTHON    ?= python3
 ARCH      ?= sm_86
 
-CXXFLAGS  := -O3 -std=c++20 -Wall -Wextra -Isrc
-NVCCFLAGS := -O3 -std=c++20 -arch=$(ARCH) -Isrc --use_fast_math -Xcompiler -Wall,-Wextra
+GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+GIT_DIRTY  ?= $(shell git status --porcelain 2>/dev/null | grep -q . && echo 1 || echo 0)
+GIT_DEFS   := -DSILEX_GIT_COMMIT=\"$(GIT_COMMIT)\" -DSILEX_GIT_DIRTY=$(GIT_DIRTY)
+
+CXXFLAGS  := -O3 -std=c++20 -Wall -Wextra -Isrc $(GIT_DEFS)
+NVCCFLAGS := -O3 -std=c++20 -arch=$(ARCH) -Isrc --use_fast_math $(GIT_DEFS) -Xcompiler -Wall,-Wextra
 
 BUILD_DIR ?= build
 

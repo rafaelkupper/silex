@@ -692,7 +692,13 @@ void test_spec_policy_stopping_time_exactness() {
     int k2 = pol.choose_k(p_high, 7, /*greedy=*/false, /*adaptive=*/true);
     CHECK(k1 == 1 && k2 == 1, "stop-at-first-peak must ignore confidences after stopping boundary");
 
-    // 2. Verify online EMA calibration, deterministic-seed isolation, AND stale-arm exploration
+    // 2. Verify online EMA calibration, full-vs-sliced df2_vocab static_dr_ms prior,
+    //    deterministic-seed isolation, AND stale-arm exploration
+    SpecDraftPolicy pol_full(/*single_gpu=*/false, /*is_q4_moe=*/true, /*df2_vocab=*/0);
+    SpecDraftPolicy pol_slice(/*single_gpu=*/false, /*is_q4_moe=*/true, /*df2_vocab=*/65536);
+    CHECK_NEAR(pol_full.static_dr_ms(), 1.70f, 1e-4f, "full-vocab default static_dr_ms is 1.70ms");
+    CHECK_NEAR(pol_slice.static_dr_ms(), 1.15f, 1e-4f, "sliced-vocab (65536) static_dr_ms is 1.15ms");
+
     SpecDraftPolicy pol2(/*single_gpu=*/false, /*is_q4_moe=*/true);
     float p_mid[7] = {0.85f, 0.75f, 0.70f, 0.65f, 0.60f, 0.55f, 0.50f};
     int k_det_before = pol2.choose_k(p_mid, 7, /*greedy=*/false, /*adaptive=*/true, /*deterministic=*/true);
