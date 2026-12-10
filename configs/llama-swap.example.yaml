@@ -2,8 +2,8 @@
 # Replace /path/to/silex and /path/to/models/Qwen4-35B-A3B with your local directories.
 #
 # Three profiles:
-#   1. silex-iq4xs-2gpu: 2x RTX 3090 UD-IQ4_XS (EP=2/TP=2, 511 tok/s fresh code, 524-545 think,
-#                        652 HTTP code, 820 copy-edit, 843/1,019 tok/s @ B=8/16, 64K-256K paged int8 KV)
+#   1. silex-iq4xs-2gpu: 2x RTX 3090 UD-IQ4_XS (dynamic EP=2/TP=2, 412-418 tok/s sampled real coding @ 128K,
+#                        511 tok/s fresh code, 524-545 think, 843/1,019 tok/s @ B=8/16, 64K-256K paged int8 KV)
 #   2. silex-q8-2gpu:    2x RTX 3090 True Q8_0 (EP=2/TP=2, 420 tok/s fresh code, 462 M2B code,
 #                        755 copy-edit, 725/881 tok/s @ B=8/16, 256K paged int8 KV, deterministic seed)
 #   3. silex-iq4xs-1gpu: 1x RTX 3090 UD-IQ4_XS on GPU 1 (EP=1/TP=1, ZERO AllReduce, 380 tok/s
