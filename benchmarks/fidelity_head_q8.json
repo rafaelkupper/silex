@@ -1,0 +1,71 @@
+{
+  "trunk": "qwen4-35b-a3b-Q8_0-trunk40.gguf",
+  "mean_raw_t1_tok_s": 161.07,
+  "raw_t1_per_prompt": [
+    165.34,
+    167.31,
+    159.23,
+    164.64,
+    163.97,
+    150.69,
+    160.22,
+    159.48,
+    158.11,
+    161.69
+  ],
+  "comparisons": {
+    "sim-llamacpp-q8-nospec": {
+      "top1_hits": 44,
+      "top1_total": 48,
+      "top1_pct": 91.67,
+      "mean_kl": 0.071028,
+      "median_kl": 0.01937,
+      "max_kl": 0.546253,
+      "greedy_exact": 6,
+      "greedy_total": 10,
+      "mean_char_sim": 0.8347,
+      "per_prompt": {
+        "code_bsearch": {
+          "exact": false,
+          "char_sim": 0.9813
+        },
+        "code_lru": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "code_sql": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "math_vram": {
+          "exact": false,
+          "char_sim": 0.4325
+        },
+        "math_throughput": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "logic_engines": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "json_schema": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "prose_hybrid": {
+          "exact": false,
+          "char_sim": 0.5562
+        },
+        "prose_spec": {
+          "exact": false,
+          "char_sim": 0.3768
+        },
+        "factual_cuda": {
+          "exact": true,
+          "char_sim": 1.0
+        }
+      }
+    }
+  }
+}

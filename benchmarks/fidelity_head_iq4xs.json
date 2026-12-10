@@ -1,0 +1,124 @@
+{
+  "trunk": "qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf",
+  "mean_raw_t1_tok_s": 182.75,
+  "raw_t1_per_prompt": [
+    183.5,
+    185.62,
+    183.35,
+    184.53,
+    185.6,
+    173.9,
+    182.51,
+    184.3,
+    183.84,
+    180.38
+  ],
+  "comparisons": {
+    "sim-llamacpp-iq4xs-nospec": {
+      "top1_hits": 42,
+      "top1_total": 48,
+      "top1_pct": 87.5,
+      "mean_kl": 0.080653,
+      "median_kl": 0.041133,
+      "max_kl": 0.562735,
+      "greedy_exact": 7,
+      "greedy_total": 10,
+      "mean_char_sim": 0.8945,
+      "per_prompt": {
+        "code_bsearch": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "code_lru": {
+          "exact": false,
+          "char_sim": 0.8815
+        },
+        "code_sql": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "math_vram": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "math_throughput": {
+          "exact": false,
+          "char_sim": 0.6619
+        },
+        "logic_engines": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "json_schema": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "prose_hybrid": {
+          "exact": false,
+          "char_sim": 0.4012
+        },
+        "prose_spec": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "factual_cuda": {
+          "exact": true,
+          "char_sim": 1.0
+        }
+      }
+    },
+    "sim-llamacpp-q8-nospec": {
+      "top1_hits": 45,
+      "top1_total": 48,
+      "top1_pct": 93.75,
+      "mean_kl": 0.114544,
+      "median_kl": 0.042496,
+      "max_kl": 0.788837,
+      "greedy_exact": 4,
+      "greedy_total": 10,
+      "mean_char_sim": 0.7684,
+      "per_prompt": {
+        "code_bsearch": {
+          "exact": false,
+          "char_sim": 0.9813
+        },
+        "code_lru": {
+          "exact": false,
+          "char_sim": 0.8806
+        },
+        "code_sql": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "math_vram": {
+          "exact": false,
+          "char_sim": 0.3142
+        },
+        "math_throughput": {
+          "exact": false,
+          "char_sim": 0.6518
+        },
+        "logic_engines": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "json_schema": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "prose_hybrid": {
+          "exact": false,
+          "char_sim": 0.43
+        },
+        "prose_spec": {
+          "exact": false,
+          "char_sim": 0.4262
+        },
+        "factual_cuda": {
+          "exact": true,
+          "char_sim": 1.0
+        }
+      }
+    }
+  }
+}

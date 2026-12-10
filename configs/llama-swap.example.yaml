@@ -3,7 +3,7 @@
 #
 # Three profiles (Dec 10 5-run averages):
 #   1. silex-iq4xs-2gpu: 2x RTX 3090 UD-IQ4_XS (dynamic EP=2/TP=2 @ 128K/16, 522 tok/s fresh C++ code,
-#                        532 think, 500 sampled code, 411-418 sampled 4K coding, 815/958 greedy & 799/945 sampled B=8/16)
+#                        532 think, 500 sampled code, 411-423 sampled 4K coding, 815/958 greedy & 799/945 sampled B=8/16)
 #   2. silex-q8-2gpu:    2x RTX 3090 True Q8_0 (EP=2/TP=2 @ 64K/16, 432 tok/s fresh C++ code, 423 think,
 #                        343 sampled 4K coding, 657/832 greedy & 674/843 sampled B=8/16, deterministic seed)
 #   3. silex-iq4xs-1gpu: 1x RTX 3090 UD-IQ4_XS on GPU 1 (EP=1/TP=1 @ 64K/16, ZERO AllReduce, 392 tok/s fresh C++ code,
@@ -21,7 +21,7 @@ models:
       --tokenizer /path/to/models/Qwen4-35B-A3B/tokenizer.json
       --dflash2 /path/to/models/Qwen4-35B-A3B/dflash2-qwen4-35b-a3b-q8.pack
       --loop-adapter /path/to/models/Qwen4-35B-A3B/Qwen4-35B-A3B-Loop.safetensors
-      --max-seq 65536
+      --max-seq 131072
       --max-slots 16
       --model-id silex-iq4xs-2gpu
       --host 127.0.0.1

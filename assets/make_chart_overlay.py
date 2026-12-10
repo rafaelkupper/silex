@@ -133,7 +133,7 @@ def main():
            "2× RTX 3090 · Silex (SM86 CUDA Engine) · UD-IQ4_XS",
            font=f_h1, fill=MAG_DARK)
     d.text((tx, (hero_box[1] + 43) * S),
-           "522 tok/s code (5-run) · 532 think · 500 sampled · 658 copy-edit",
+           "522 C++ LRU (5-run) · 532 think · 423 real-code · 658 edit",
            font=f_h2, fill=TEXT_MAIN)
     d.text((tx, (hero_box[1] + 73) * S),
            "5-run avg @ 128K ctx · Beats 2×5080 Basalt (461) & 5090 Strata (419) · 0-KL exact",
@@ -150,7 +150,7 @@ def main():
            "392 code · 401 think · 314 sampled 4K",
            font=f_sub2, fill=TEXT_MAIN)
     d.text((gx, (teal_box[1] + 59) * S),
-           "Beats Strata 1×3090 (+22%) · GPU 0 idle",
+           "+21.7% on C++ LRU (8/9 greedy vs Strata) · GPU 0 idle",
            font=f_sub3, fill=TEXT_MUT)
 
     purp_box = (548, 424, 896, 514)

@@ -1,0 +1,160 @@
+{
+  "strata_code_cpp_512": {
+    "repeats": 5,
+    "mean_decode_tok_s": 522.35,
+    "min_decode_tok_s": 509.96,
+    "max_decode_tok_s": 553.02,
+    "mean_wall_tok_s": 491.73,
+    "runs": [
+      {
+        "name": "strata_code_cpp_512#1",
+        "mode": "spec",
+        "tokens": 512,
+        "decode_tok_s": 510.11,
+        "wall_tok_s": 479.28,
+        "draft_acc": 399,
+        "draft_prop": 773,
+        "verify_steps": 112,
+        "draft_ms": 108.81,
+        "verify_ms": 890.83,
+        "commit_ms": 2.6,
+        "seed": null
+      },
+      {
+        "name": "strata_code_cpp_512#2",
+        "mode": "spec",
+        "tokens": 512,
+        "decode_tok_s": 553.02,
+        "wall_tok_s": 519.2,
+        "draft_acc": 406,
+        "draft_prop": 710,
+        "verify_steps": 105,
+        "draft_ms": 103.42,
+        "verify_ms": 818.14,
+        "commit_ms": 2.66,
+        "seed": null
+      },
+      {
+        "name": "strata_code_cpp_512#3",
+        "mode": "spec",
+        "tokens": 512,
+        "decode_tok_s": 526.84,
+        "wall_tok_s": 496.37,
+        "draft_acc": 402,
+        "draft_prop": 751,
+        "verify_steps": 109,
+        "draft_ms": 106.7,
+        "verify_ms": 860.86,
+        "commit_ms": 2.74,
+        "seed": null
+      },
+      {
+        "name": "strata_code_cpp_512#4",
+        "mode": "spec",
+        "tokens": 512,
+        "decode_tok_s": 509.96,
+        "wall_tok_s": 481.01,
+        "draft_acc": 400,
+        "draft_prop": 774,
+        "verify_steps": 112,
+        "draft_ms": 108.16,
+        "verify_ms": 891.82,
+        "commit_ms": 2.51,
+        "seed": null
+      },
+      {
+        "name": "strata_code_cpp_512#5",
+        "mode": "spec",
+        "tokens": 512,
+        "decode_tok_s": 511.84,
+        "wall_tok_s": 482.78,
+        "draft_acc": 400,
+        "draft_prop": 779,
+        "verify_steps": 112,
+        "draft_ms": 110.34,
+        "verify_ms": 886.32,
+        "commit_ms": 2.21,
+        "seed": null
+      }
+    ]
+  },
+  "real_coding_med_samp_t1": {
+    "repeats": 5,
+    "mean_decode_tok_s": 422.62,
+    "min_decode_tok_s": 406.11,
+    "max_decode_tok_s": 445.94,
+    "mean_wall_tok_s": 419.59,
+    "runs": [
+      {
+        "name": "real_coding_med_samp_t1#1",
+        "mode": "spec",
+        "tokens": 4095,
+        "decode_tok_s": 406.11,
+        "wall_tok_s": 403.31,
+        "draft_acc": 2800,
+        "draft_prop": 4649,
+        "verify_steps": 1296,
+        "draft_ms": 1393.56,
+        "verify_ms": 8649.74,
+        "commit_ms": 27.76,
+        "seed": 42
+      },
+      {
+        "name": "real_coding_med_samp_t1#2",
+        "mode": "spec",
+        "tokens": 4095,
+        "decode_tok_s": 426.74,
+        "wall_tok_s": 423.63,
+        "draft_acc": 2902,
+        "draft_prop": 4694,
+        "verify_steps": 1193,
+        "draft_ms": 1284.08,
+        "verify_ms": 8274.96,
+        "commit_ms": 25.46,
+        "seed": 101
+      },
+      {
+        "name": "real_coding_med_samp_t1#3",
+        "mode": "spec",
+        "tokens": 4095,
+        "decode_tok_s": 416.46,
+        "wall_tok_s": 413.52,
+        "draft_acc": 2840,
+        "draft_prop": 4646,
+        "verify_steps": 1255,
+        "draft_ms": 1356.49,
+        "verify_ms": 8438.71,
+        "commit_ms": 26.05,
+        "seed": 202
+      },
+      {
+        "name": "real_coding_med_samp_t1#4",
+        "mode": "spec",
+        "tokens": 4095,
+        "decode_tok_s": 417.87,
+        "wall_tok_s": 414.88,
+        "draft_acc": 2888,
+        "draft_prop": 4839,
+        "verify_steps": 1207,
+        "draft_ms": 1304.33,
+        "verify_ms": 8455.27,
+        "commit_ms": 28.43,
+        "seed": 303
+      },
+      {
+        "name": "real_coding_med_samp_t1#5",
+        "mode": "spec",
+        "tokens": 4095,
+        "decode_tok_s": 445.94,
+        "wall_tok_s": 442.6,
+        "draft_acc": 2935,
+        "draft_prop": 4485,
+        "verify_steps": 1160,
+        "draft_ms": 1262.89,
+        "verify_ms": 7885.1,
+        "commit_ms": 23.65,
+        "seed": 404
+      }
+    ]
+  }
+}
