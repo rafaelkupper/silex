@@ -1,9 +1,100 @@
 [silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
-[silex] Loaded Q8_0 SOA TP=2/EP=2 (116/140 experts, 0 shared [116..116)) in 14.20 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
+[silex] Loaded Q8_0 SOA TP=2/EP=2 (116/140 experts, 0 shared [116..116)) in 68.60 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
 [silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
-[REAL-SPARSE-PARITY] TC_prefill vs 1tok_decode (last)   exact_ordered=146/512 | set_overlap=501/512
-[REAL-SPARSE-PARITY] post_prefill vs 1tok_decode (+1)   exact_ordered=235/512 | set_overlap=501/512
-[REAL-SPARSE-PARITY] ragged_B2 vs single_stream (+1)    exact_ordered=315/512 | set_overlap=510/512
-[REAL-SPARSE-PARITY] ragged_B2 deterministic repeat     exact_ordered=512/512 | set_overlap=512/512
-[REAL-SPARSE-PARITY] next_tok: pf_last=548 t1_last=548 | pf_next=62 t1_next=62 rag_next=62 rag_rep=62 (rag_ok=1)
-[PASS] REAL-ENGINE SPARSE PARITY CHECK PASSED!
+========================================================================
+[SPARSE-PARITY-HEADER] engine=2gpu quant=Q8_0 git_commit=18bfe12 git_dirty=0 utc=2026-12-10T22:27:33Z
+[SPARSE-PARITY-HEADER] gpu=0 (NVIDIA GeForce RTX 3090 sm_86) chunk_size=256 moe_hw16=1 strict_det_repeat=1 prompts=3
+========================================================================
+
+--- Prompt: real_cpp_2560 (len=2560, n_blocks_last=639, n_blocks_next=640) ---
+[SPARSE-KPOOL]  blocks=640 (boundary=20, chunk=256) | cos_mean=0.995612 cos_min=0.884975 (blk=565) | boundary_cos_min=0.887703 interior_cos_min=0.884975 | max_abs=2.0331
+[SPARSE-PARITY] TC_prefill vs 1tok_decode (last)  | exact=186/512 set=494/512 | max_d=0.8938 rms_d=0.1862 rms_rel=0.0243 (span=7.65) | disagree=36 max_margin=0.3850 (0.215x2d, 0.050xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] post_prefill vs 1tok_decode (+1)  | exact=264/512 set=502/512 | max_d=1.0884 rms_d=0.2347 rms_rel=0.0296 (span=7.92) | disagree=20 max_margin=0.4550 (0.209x2d, 0.057xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 vs single_stream (+1)   | exact=298/512 set=508/512 | max_d=0.2218 rms_d=0.0592 rms_rel=0.0075 (span=7.93) | disagree= 8 max_margin=0.0560 (0.126x2d, 0.007xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 deterministic repeat    | exact=512/512 set=512/512 | max_d=0.0000 rms_d=0.0000 rms_rel=0.0000 (span=7.93) | disagree= 0 max_margin=0.0000 (0.000x2d, 0.000xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-ROLLOUT] anchor: pf=760 t1=760 rag0=760 rag1=760 (MATCH) | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
+
+--- Prompt: real_prose_2563 (len=2563, n_blocks_last=640, n_blocks_next=640) ---
+[SPARSE-KPOOL]  blocks=640 (boundary=20, chunk=256) | cos_mean=0.994613 cos_min=0.898882 (blk=176) | boundary_cos_min=0.949574 interior_cos_min=0.898882 | max_abs=1.4485
+[SPARSE-PARITY] TC_prefill vs 1tok_decode (last)  | exact=148/512 set=498/512 | max_d=1.1138 rms_d=0.1970 rms_rel=0.0282 (span=6.99) | disagree=28 max_margin=0.7228 (0.324x2d, 0.103xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] post_prefill vs 1tok_decode (+1)  | exact=132/512 set=494/512 | max_d=1.3377 rms_d=0.2554 rms_rel=0.0311 (span=8.22) | disagree=36 max_margin=0.6382 (0.239x2d, 0.078xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 vs single_stream (+1)   | exact=268/512 set=508/512 | max_d=0.1272 rms_d=0.0370 rms_rel=0.0044 (span=8.33) | disagree= 8 max_margin=0.0641 (0.252x2d, 0.008xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 deterministic repeat    | exact=512/512 set=512/512 | max_d=0.0000 rms_d=0.0000 rms_rel=0.0000 (span=8.33) | disagree= 0 max_margin=0.0000 (0.000x2d, 0.000xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-ROLLOUT] anchor: pf=760 t1=760 rag0=760 rag1=760 (MATCH) | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
+
+--- Prompt: real_python_2601 (len=2601, n_blocks_last=650, n_blocks_next=650) ---
+[SPARSE-KPOOL]  blocks=650 (boundary=22, chunk=256) | cos_mean=0.996922 cos_min=0.912970 (blk=447) | boundary_cos_min=0.912970 interior_cos_min=0.950600 | max_abs=1.0437
+[SPARSE-PARITY] TC_prefill vs 1tok_decode (last)  | exact= 56/512 set=490/512 | max_d=0.8421 rms_d=0.2393 rms_rel=0.0383 (span=6.25) | disagree=44 max_margin=0.5155 (0.306x2d, 0.083xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] post_prefill vs 1tok_decode (+1)  | exact=112/512 set=491/512 | max_d=1.0778 rms_d=0.4064 rms_rel=0.0576 (span=7.06) | disagree=42 max_margin=0.7554 (0.350x2d, 0.107xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 vs single_stream (+1)   | exact=162/512 set=503/512 | max_d=0.2495 rms_d=0.0855 rms_rel=0.0123 (span=6.96) | disagree=18 max_margin=0.1559 (0.312x2d, 0.022xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 deterministic repeat    | exact=512/512 set=512/512 | max_d=0.0000 rms_d=0.0000 rms_rel=0.0000 (span=6.96) | disagree= 0 max_margin=0.0000 (0.000x2d, 0.000xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-ROLLOUT] anchor: pf=9764 t1=7 rag0=9764 rag1=9764 (DIFF) | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
+
+[PASS] REAL-ENGINE SPARSE PARITY SUITE PASSED (2gpu / Q8_0, 3 prompts)!
+
+[silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
+[silex] Loaded UD-IQ4_XS SOA TP=2/EP=2 (172/224 experts, 140 shared [32..172)) in 38.43 s | GPU0=13.20/19.25 GiB clean, GPU1=16.76/22.56 GiB clean
+[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
+========================================================================
+[SPARSE-PARITY-HEADER] engine=2gpu quant=UD-IQ4_XS git_commit=18bfe12 git_dirty=0 utc=2026-12-10T22:29:13Z
+[SPARSE-PARITY-HEADER] gpu=0 (NVIDIA GeForce RTX 3090 sm_86) chunk_size=256 moe_hw16=1 strict_det_repeat=0 prompts=3
+========================================================================
+
+--- Prompt: real_cpp_2560 (len=2560, n_blocks_last=639, n_blocks_next=640) ---
+[SPARSE-KPOOL]  blocks=640 (boundary=20, chunk=256) | cos_mean=0.996385 cos_min=0.916170 (blk=54) | boundary_cos_min=0.968284 interior_cos_min=0.916170 | max_abs=1.3294
+[SPARSE-PARITY] TC_prefill vs 1tok_decode (last)  | exact=111/512 set=488/512 | max_d=1.0258 rms_d=0.4844 rms_rel=0.0647 (span=7.49) | disagree=48 max_margin=0.7168 (0.349x2d, 0.096xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] post_prefill vs 1tok_decode (+1)  | exact=124/512 set=494/512 | max_d=1.3930 rms_d=0.4233 rms_rel=0.0533 (span=7.94) | disagree=36 max_margin=0.4291 (0.154x2d, 0.054xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 vs single_stream (+1)   | exact=317/512 set=509/512 | max_d=0.2250 rms_d=0.0728 rms_rel=0.0093 (span=7.84) | disagree= 6 max_margin=0.0633 (0.141x2d, 0.008xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 deterministic repeat    | exact=512/512 set=512/512 | max_d=0.0000 rms_d=0.0000 rms_rel=0.0000 (span=7.84) | disagree= 0 max_margin=0.0000 (0.000x2d, 0.000xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-ROLLOUT] anchor: pf=760 t1=760 rag0=760 rag1=760 (MATCH) | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
+
+--- Prompt: real_prose_2563 (len=2563, n_blocks_last=640, n_blocks_next=640) ---
+[SPARSE-KPOOL]  blocks=640 (boundary=20, chunk=256) | cos_mean=0.994986 cos_min=0.842251 (blk=92) | boundary_cos_min=0.955170 interior_cos_min=0.842251 | max_abs=1.9729
+[SPARSE-PARITY] TC_prefill vs 1tok_decode (last)  | exact=129/512 set=498/512 | max_d=0.9877 rms_d=0.2111 rms_rel=0.0282 (span=7.48) | disagree=28 max_margin=0.3085 (0.156x2d, 0.041xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] post_prefill vs 1tok_decode (+1)  | exact=188/512 set=503/512 | max_d=1.5694 rms_d=0.1950 rms_rel=0.0235 (span=8.28) | disagree=18 max_margin=0.3617 (0.115x2d, 0.044xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 vs single_stream (+1)   | exact=374/512 set=508/512 | max_d=0.2369 rms_d=0.0775 rms_rel=0.0094 (span=8.27) | disagree= 8 max_margin=0.0788 (0.166x2d, 0.010xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 deterministic repeat    | exact=281/512 set=510/512 | max_d=0.1494 rms_d=0.0495 rms_rel=0.0060 (span=8.27) | disagree= 4 max_margin=0.0784 (0.262x2d, 0.009xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-ROLLOUT] anchor: pf=760 t1=760 rag0=760 rag1=760 (MATCH) | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
+
+--- Prompt: real_python_2601 (len=2601, n_blocks_last=650, n_blocks_next=650) ---
+[SPARSE-KPOOL]  blocks=650 (boundary=22, chunk=256) | cos_mean=0.996477 cos_min=0.893637 (blk=447) | boundary_cos_min=0.893637 interior_cos_min=0.936711 | max_abs=1.6079
+[SPARSE-PARITY] TC_prefill vs 1tok_decode (last)  | exact=155/512 set=486/512 | max_d=0.9387 rms_d=0.2665 rms_rel=0.0386 (span=6.91) | disagree=52 max_margin=0.4916 (0.262x2d, 0.071xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] post_prefill vs 1tok_decode (+1)  | exact=228/512 set=494/512 | max_d=1.0130 rms_d=0.2074 rms_rel=0.0265 (span=7.82) | disagree=36 max_margin=0.4873 (0.241x2d, 0.062xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 vs single_stream (+1)   | exact=182/512 set=501/512 | max_d=0.4847 rms_d=0.2348 rms_rel=0.0294 (span=7.98) | disagree=22 max_margin=0.1690 (0.174x2d, 0.021xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 deterministic repeat    | exact=512/512 set=512/512 | max_d=0.0000 rms_d=0.0000 rms_rel=0.0000 (span=7.98) | disagree= 0 max_margin=0.0000 (0.000x2d, 0.000xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-ROLLOUT] anchor: pf=760 t1=760 rag0=760 rag1=760 (MATCH) | greedy_8tok_prefix: pf_vs_t1=2/8 rag_vs_pf=2/8 rag_rep=8/8 (rag_ok=1)
+
+[PASS] REAL-ENGINE SPARSE PARITY SUITE PASSED (2gpu / UD-IQ4_XS, 3 prompts)!
+
+[silex-1gpu] Loaded UD-IQ4_XS EP=1/TP=1 on GPU1 in 14.14 s | weights=19.79 GiB, free=3.28 GiB | q6k_lm=1 q6k_hc=0
+[silex-1gpu] Captured CUDA Graphs on GPU1 (T=1 + T=2..8 greedy/stoch + T=16 verify + commit[1..8], 40L, ZERO AllReduce!)
+========================================================================
+[SPARSE-PARITY-HEADER] engine=1gpu quant=UD-IQ4_XS git_commit=18bfe12 git_dirty=0 utc=2026-12-10T22:30:24Z
+[SPARSE-PARITY-HEADER] gpu=1 (NVIDIA GeForce RTX 3090 sm_86) chunk_size=64 moe_hw16=1 strict_det_repeat=0 prompts=3
+========================================================================
+
+--- Prompt: real_cpp_2560 (len=2560, n_blocks_last=639, n_blocks_next=640) ---
+[SPARSE-KPOOL]  blocks=640 (boundary=80, chunk=64) | cos_mean=0.996144 cos_min=0.935396 (blk=526) | boundary_cos_min=0.939450 interior_cos_min=0.935396 | max_abs=1.2796
+[SPARSE-PARITY] TC_prefill vs 1tok_decode (last)  | exact=134/512 set=489/512 | max_d=0.7789 rms_d=0.2292 rms_rel=0.0310 (span=7.38) | disagree=46 max_margin=0.5223 (0.335x2d, 0.071xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] post_prefill vs 1tok_decode (+1)  | exact=166/512 set=499/512 | max_d=0.8828 rms_d=0.2040 rms_rel=0.0271 (span=7.52) | disagree=26 max_margin=0.4078 (0.231x2d, 0.054xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 vs single_stream (+1)   | exact=282/512 set=508/512 | max_d=0.1455 rms_d=0.0528 rms_rel=0.0070 (span=7.57) | disagree= 8 max_margin=0.0437 (0.150x2d, 0.006xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 deterministic repeat    | exact=512/512 set=512/512 | max_d=0.0000 rms_d=0.0000 rms_rel=0.0000 (span=7.57) | disagree= 0 max_margin=0.0000 (0.000x2d, 0.000xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-ROLLOUT] anchor: pf=760 t1=760 rag0=760 rag1=760 (MATCH) | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
+
+--- Prompt: real_prose_2563 (len=2563, n_blocks_last=640, n_blocks_next=640) ---
+[SPARSE-KPOOL]  blocks=640 (boundary=80, chunk=64) | cos_mean=0.995015 cos_min=0.895347 (blk=216) | boundary_cos_min=0.943596 interior_cos_min=0.895347 | max_abs=1.5367
+[SPARSE-PARITY] TC_prefill vs 1tok_decode (last)  | exact=155/512 set=489/512 | max_d=1.0150 rms_d=0.2663 rms_rel=0.0328 (span=8.11) | disagree=46 max_margin=0.3768 (0.186x2d, 0.046xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] post_prefill vs 1tok_decode (+1)  | exact=161/512 set=496/512 | max_d=1.4461 rms_d=0.2292 rms_rel=0.0290 (span=7.91) | disagree=32 max_margin=0.5076 (0.176x2d, 0.064xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 vs single_stream (+1)   | exact=153/512 set=503/512 | max_d=0.3358 rms_d=0.1006 rms_rel=0.0127 (span=7.95) | disagree=18 max_margin=0.1912 (0.285x2d, 0.024xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 deterministic repeat    | exact=133/512 set=500/512 | max_d=0.4563 rms_d=0.1296 rms_rel=0.0163 (span=7.95) | disagree=24 max_margin=0.1912 (0.209x2d, 0.024xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-ROLLOUT] anchor: pf=760 t1=760 rag0=760 rag1=760 (MATCH) | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
+
+--- Prompt: real_python_2601 (len=2601, n_blocks_last=650, n_blocks_next=650) ---
+[SPARSE-KPOOL]  blocks=650 (boundary=82, chunk=64) | cos_mean=0.997318 cos_min=0.928777 (blk=536) | boundary_cos_min=0.967844 interior_cos_min=0.928777 | max_abs=1.3339
+[SPARSE-PARITY] TC_prefill vs 1tok_decode (last)  | exact=118/512 set=489/512 | max_d=0.7429 rms_d=0.2290 rms_rel=0.0367 (span=6.24) | disagree=46 max_margin=0.5294 (0.356x2d, 0.085xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] post_prefill vs 1tok_decode (+1)  | exact=225/512 set=494/512 | max_d=1.0791 rms_d=0.4494 rms_rel=0.0597 (span=7.53) | disagree=36 max_margin=0.5387 (0.250x2d, 0.072xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 vs single_stream (+1)   | exact=211/512 set=506/512 | max_d=0.2397 rms_d=0.0922 rms_rel=0.0122 (span=7.54) | disagree=12 max_margin=0.0859 (0.179x2d, 0.011xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 deterministic repeat    | exact=512/512 set=512/512 | max_d=0.0000 rms_d=0.0000 rms_rel=0.0000 (span=7.54) | disagree= 0 max_margin=0.0000 (0.000x2d, 0.000xspan) | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-ROLLOUT] anchor: pf=760 t1=7 rag0=760 rag1=760 (DIFF) | greedy_8tok_prefix: pf_vs_t1=2/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
+
+[PASS] REAL-ENGINE SPARSE PARITY SUITE PASSED (1gpu / UD-IQ4_XS, 3 prompts)!
