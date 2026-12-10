@@ -10,14 +10,25 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/2×_RTX_3090_Fresh_Code-522_tok%2Fs-ff7a1a?style=for-the-badge" alt="522 tok/s fresh code (5-run avg)" />
-  <img src="https://img.shields.io/badge/1×_RTX_3090_Fresh_Code-392_tok%2Fs-ff7a1a?style=for-the-badge" alt="392 tok/s single 3090 (5-run avg)" />
-  <img src="https://img.shields.io/badge/16--Slot_Decode-958_tok%2Fs_@128K-ff7a1a?style=for-the-badge" alt="958 tok/s 16-slot decode @ 128K" />
-  <img src="https://img.shields.io/badge/Core_Engine-C%2B%2B20_%2F_CUDA_SM86-18181c?style=for-the-badge" alt="C++20 / CUDA SM86 Core Engine" />
+  <img src="https://img.shields.io/badge/Real_Coding_(0--KL)-411_tok%2Fs-ff7a1a?style=for-the-badge" alt="411 tok/s real coding (5-seed mean)" />
+  <img src="https://img.shields.io/badge/2×_3090_Peak_Code-522_tok%2Fs-ff7a1a?style=for-the-badge" alt="522 tok/s fresh code (5-run mean)" />
+  <img src="https://img.shields.io/badge/1×_3090_Peak_Code-392_tok%2Fs-ff7a1a?style=for-the-badge" alt="392 tok/s single 3090 (5-run mean)" />
+  <img src="https://img.shields.io/badge/16--Slot_Batch-958_tok%2Fs-ff7a1a?style=for-the-badge" alt="958 tok/s 16-slot decode" />
   <img src="https://img.shields.io/badge/License-MIT-18181c?style=for-the-badge" alt="MIT License" />
 </p>
 
-> **521.5 tok/s** 5-run mean (**554.3** peak, **491.1** wall) fresh C++ code, **500.1 tok/s** 5-seed sampled Python code (`T=0.6`, 0-KL), **411.3–418.4 tok/s** 5-seed mean (**437.1** peak, **408.4–415.3** wall, **0-KL exact**) sampled real-world thinking+coding (`medium`, `temp=0.6`, `4K` rollout @ `128K` ctx), and **958.0 / 945.4 tok/s** 5-run mean 16-concurrent greedy / sampled decode aggregate (**800.0 / 778.8** wall incl. all 16 prefills @ `128K` ctx) on **2× RTX 3090 over PCIe 3.0 PHB (no NVLink / no CUDA P2P)** · **391.5 tok/s** fresh C++ code (**409.9** peak), **314.1 tok/s** sampled 4K thinking+coding (**327.3** peak, 0-KL), and **652.3 / 645.6 tok/s** 16-concurrent greedy / sampled decode on **1× RTX 3090** (leaving the other GPU 100% idle) · **432.0 tok/s** fresh C++ code and **342.7 tok/s** sampled 4K thinking+coding on **2× RTX 3090 True Q8_0**. Full `qwen4exp` hybrid architecture with identical sparse top-512 QSA Lightning Indexer math across 1-GPU, 2-GPU, single-stream, and ragged continuous batching: 30 GDN + 10 Sparse QSA + 4-stream Hyper-Connections + Layer-1 PLE + 256-expert dynamic EP=2 MoE (`140` auto-replicated shared experts) + native `Q6_K` `lm_head` + `100%`-graphed `T=2..8` greedy/stochastic verify + calibrated `OPTK` + DFlash2 + Wide-64 Suffix + Looped `T=2` + `128K–256K` paged `int8` KV.
+### Headline Performance *(5-run averages, PCIe 3.0 PHB — no NVLink / no CUDA P2P)*
+
+| Profile | Real Coding *(4K, `medium`, `T=0.6`, 0-KL)* | Max Single-Stream *(C++ code / copy-edit)* | Max Batch *(16-slot greedy / `T=0.6`)* |
+|---|---:|---:|---:|
+| **`2× RTX 3090 · UD-IQ4_XS`** *(`128K` ctx)* | **`411 tok/s`** *(437 peak)* | **`522 tok/s`** *(554 pk · 658 edit)* | **`958` / `945 tok/s`** |
+| **`2× RTX 3090 · True Q8_0`** *(`64K` ctx)* | **`343 tok/s`** *(355 peak)* | **`432 tok/s`** *(438 steady · 592 edit)* | **`832` / `843 tok/s`** |
+| **`1× RTX 3090 · UD-IQ4_XS`** *(`64K` ctx, GPU 0 idle)* | **`314 tok/s`** *(327 peak)* | **`392 tok/s`** *(410 pk · 559 edit)* | **`652` / `646 tok/s`** |
+
+**Engine overview**
+- **Full `qwen4exp` hybrid architecture:** 30 GDN + 10 Sparse Top-512 QSA (identical Lightning Indexer math across 1-GPU, 2-GPU, single-stream, and ragged batching) + 4-stream Hyper-Connections + Layer-1 PLE + 256-expert MoE + Looped `T=2` adapter.
+- **Zero-KL speculative decoding:** `100%`-graphed `T=2..8` greedy & stochastic verify, exact certified Leviathan/Chen rejection sampling with full-vocab fallback, DFlash2 Q8 + calibrated continuous `OPTK` + Wide-64 Suffix drafting.
+- **Custom SM86 kernels & memory:** Native `Q6_K` `lm_head`, `512`-thread `IQ4_XS` MoE, dynamic EP=2 shared-expert replication (`140` shared experts), lock-free `6.1 µs` PCIe PHB doorbell AllReduce, and `128K–256K` paged `int8` KV cache.
 
 ### Live Demo — `2× RTX 3090` (`UD-IQ4_XS`, Real-Time Unedited Recording)
 
