@@ -175,8 +175,9 @@ public:
     void destroy();
     void reset_sequence();
 
-    int32_t step_token(int32_t token_id, bool compute_logits);
-    int32_t prefill_tokens(const int32_t* tokens, int n, const float* img_embs = nullptr, int n_img = 0);
+    int32_t step_token(int32_t token_id, bool compute_logits, float* out_logits_full = nullptr);
+    int32_t prefill_tokens(const int32_t* tokens, int n, const float* img_embs = nullptr, int n_img = 0,
+                           float* out_logits_full = nullptr);
 
     // Multi-slot continuous batching API (1..16 concurrent requests on 1x RTX 3090, ZERO AllReduce!)
     int  max_slots() const { return max_slots_; }
@@ -217,11 +218,9 @@ public:
     bool has_dflash2() const { return dflash2_.is_loaded(); }
     int  df2_vocab() const { return dflash2_.is_loaded() ? dflash2_.draft_vocab_g0() : 0; }
     const SpecDraftPolicy& spec_policy() const { return spec_policy_; }
-    void debug_read_last_qsa_sel_blocks(int idx, int32_t out_512[kIdxTopBlocks]) const;
-    void debug_read_last_qsa_scores(int score_row, int n_blocks, float* out_scores) const;
-    void debug_read_idx_k_pool(int qi, int n_blocks, float* out_k_f32) const;
 
 private:
+    friend struct SparseParityProbe;
     struct SpecOps;
     void record_batch(int T, bool commit_immediately, bool compute_logits,
                       bool need_sampling_stats, const int32_t* draft_ids_for_stats,
@@ -230,7 +229,8 @@ private:
                    bool compute_logits, bool need_sampling_stats,
                    const int32_t* draft_ids_for_stats, float inv_temp,
                    bool capture_taps, const float* img_embs = nullptr,
-                   int n_img = 0, int* img_cursor = nullptr);
+                   int n_img = 0, int* img_cursor = nullptr,
+                   bool force_write_logits = false);
     void commit_batch(int n_commit, bool sync = true);
     void capture_graphs();
     void bind_slot_as_active(int sid);

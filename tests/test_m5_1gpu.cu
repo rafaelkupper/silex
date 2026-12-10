@@ -1,11 +1,14 @@
 #include "engine_1gpu.hpp"
 #include "sparse_parity_common.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iostream>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -72,6 +75,32 @@ static std::vector<int32_t> load_ids_txt(const std::string& path) {
     return out;
 }
 
+static std::vector<int32_t> parse_csv_ids(const std::string& s) {
+    std::vector<int32_t> out;
+    std::stringstream ss(s);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        if (!tok.empty()) out.push_back(std::stoi(tok));
+    }
+    return out;
+}
+
+static void print_top_k_logprobs_1gpu(const std::vector<float>& logits, int K, std::vector<int32_t>& order) {
+    std::iota(order.begin(), order.end(), 0);
+    std::partial_sort(order.begin(), order.begin() + K, order.end(),
+                      [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
+    float max_l = logits[order[0]];
+    double z = 0.0;
+    for (float v : logits) z += std::exp(double(v - max_l));
+    double log_z = std::log(z) + double(max_l);
+    for (int k = 0; k < K; ++k) {
+        int32_t id = order[k];
+        std::printf(" %d:%.6f", id, double(logits[id]) - log_z);
+    }
+    std::printf("\n");
+    std::fflush(stdout);
+}
+
 int main(int argc, char** argv) {
     const char* mdir_env = std::getenv("MODELS_DIR");
     std::string mdir = mdir_env ? std::string(mdir_env) : std::string("./models/Qwen4-35B-A3B");
@@ -85,6 +114,7 @@ int main(int argc, char** argv) {
     int gen_len = 160;
     std::string prompt_file;
     bool sparse_parity = false;
+    bool stdin_fidelity = false;
     std::vector<NamedPrompt> sp_prompts;
 
     for (int i = 1; i < argc; ++i) {
@@ -100,6 +130,7 @@ int main(int argc, char** argv) {
         else if (a == "--gen-len") gen_len = std::atoi(next().c_str());
         else if (a == "--prompt-file") prompt_file = next();
         else if (a == "--sparse-parity") sparse_parity = true;
+        else if (a == "--stdin") stdin_fidelity = true;
         else if (a == "--sp-prompt") {
             std::string spec = next();
             auto colon = spec.find(':');
@@ -112,6 +143,70 @@ int main(int argc, char** argv) {
             }
             sp_prompts.push_back({name, std::move(toks)});
         }
+    }
+
+    if (stdin_fidelity) {
+        Qwen4Model1GPU model;
+        std::string err;
+        if (!model.load(iq4_path, ple_path, cvec_path, 1.0f, gpu_id, err)) {
+            std::fprintf(stderr, "Model load FAILED: %s\n", err.c_str());
+            return 2;
+        }
+        Qwen4Engine1GPU engine;
+        if (!engine.init(&model, 4096, /*use_graphs=*/true, /*max_slots=*/1)) {
+            std::fprintf(stderr, "Engine init FAILED\n");
+            return 3;
+        }
+        std::vector<float> logits(Qwen4Config::kVocab);
+        std::vector<int32_t> order(logits.size());
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (line.empty()) continue;
+            std::istringstream iss(line);
+            std::string op, id;
+            iss >> op >> id;
+            if (op == "TF") {
+                std::string csv;
+                iss >> csv;
+                auto prompt = parse_csv_ids(csv);
+                engine.reset_sequence();
+                for (size_t i = 0; i < prompt.size(); ++i) {
+                    bool need = (i + 1 == prompt.size());
+                    engine.step_token(prompt[i], need, need ? logits.data() : nullptr);
+                }
+                std::printf("TF %s", id.c_str());
+                print_top_k_logprobs_1gpu(logits, 20, order);
+            } else if (op == "GEN") {
+                int max_toks = 160;
+                int32_t eos_id = 248045;
+                std::string csv;
+                iss >> max_toks >> eos_id >> csv;
+                auto prompt = parse_csv_ids(csv);
+                engine.reset_sequence();
+                int32_t tok = -1;
+                for (size_t i = 0; i < prompt.size(); ++i) {
+                    bool need = (i + 1 == prompt.size());
+                    tok = engine.step_token(prompt[i], need, nullptr);
+                }
+                std::vector<int32_t> gen;
+                auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < max_toks; ++i) {
+                    if (tok == eos_id || tok == 248044 || tok == 248046) break;
+                    gen.push_back(tok);
+                    if (i + 1 == max_toks) break;
+                    tok = engine.step_token(tok, true, nullptr);
+                }
+                double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                double tps = (gen.size() > 1 && sec > 0) ? double(gen.size() - 1) / sec : 0.0;
+                std::printf("GEN %s %.2f ", id.c_str(), tps);
+                for (size_t i = 0; i < gen.size(); ++i) std::printf("%s%d", i ? "," : "", gen[i]);
+                std::printf("\n");
+                std::fflush(stdout);
+            }
+        }
+        engine.destroy();
+        model.destroy();
+        return 0;
     }
 
     if (sparse_parity) {
@@ -134,12 +229,12 @@ int main(int argc, char** argv) {
         }
         const bool strict_det = !silex_moe_hw16();
         int rc = run_sparse_parity_suite(
-            engine, "1gpu", "UD-IQ4_XS", gpu_id, Qwen4Engine1GPU::kMaxChunkT, strict_det, sp_prompts,
-            [&](const int32_t* toks, int n) -> int32_t {
-                return engine.prefill_tokens(toks, n);
+            engine, "1gpu", "UD-IQ4_XS", "chunk64_prefill", gpu_id, Qwen4Engine1GPU::kMaxChunkT, strict_det, sp_prompts,
+            [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
+                return engine.prefill_tokens(toks, n, nullptr, 0, out_logits);
             },
-            [&](int32_t tok, bool compute_logits) -> int32_t {
-                return engine.step_token(tok, compute_logits);
+            [&](int32_t tok, bool compute_logits, float* out_logits) -> int32_t {
+                return engine.step_token(tok, compute_logits, out_logits);
             });
         engine.destroy();
         model.destroy();

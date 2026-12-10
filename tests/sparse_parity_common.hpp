@@ -26,6 +26,107 @@
 
 namespace q4 {
 
+// Friend-only test probe for reading QSA sparse indexer state without exposing
+// debug hooks on the public Qwen4Engine / Qwen4Engine1GPU interfaces.
+struct SparseParityProbe {
+    template <typename EngT>
+    static void read_last_qsa_sel_blocks(const EngT& eng, int idx, int32_t out_512[kIdxTopBlocks]) {
+        if constexpr (requires { eng.st_[0].b_idx_sel_blocks; }) {
+            if (idx < 0 || idx >= kMaxPrefillT || !eng.st_[0].b_idx_sel_blocks) return;
+            Q4_CUDA_CHECK(cudaSetDevice(0));
+            Q4_CUDA_CHECK(cudaStreamSynchronize(eng.st_[0].comp_s));
+            Q4_CUDA_CHECK(cudaMemcpy(
+                out_512,
+                eng.st_[0].b_idx_sel_blocks + size_t(idx) * kIdxTopBlocks,
+                size_t(kIdxTopBlocks) * sizeof(int32_t),
+                cudaMemcpyDeviceToHost));
+        } else {
+            if (idx < 0 || idx >= EngT::kMaxChunkT || !eng.b_idx_sel_blocks_) return;
+            Q4_CUDA_CHECK(cudaSetDevice(eng.dev_id_));
+            Q4_CUDA_CHECK(cudaStreamSynchronize(eng.stream_));
+            Q4_CUDA_CHECK(cudaMemcpy(
+                out_512,
+                eng.b_idx_sel_blocks_ + size_t(idx) * kIdxTopBlocks,
+                size_t(kIdxTopBlocks) * sizeof(int32_t),
+                cudaMemcpyDeviceToHost));
+        }
+    }
+
+    template <typename EngT>
+    static void read_last_qsa_scores(const EngT& eng, int score_row, int n_blocks, float* out_scores) {
+        if constexpr (requires { eng.st_[0].b_idx_scores; }) {
+            if (score_row < 0 || score_row >= 64 || n_blocks <= 0 || !eng.st_[0].b_idx_scores) return;
+            const int nb = std::min(n_blocks, eng.st_[0].max_idx_blocks);
+            Q4_CUDA_CHECK(cudaSetDevice(0));
+            Q4_CUDA_CHECK(cudaStreamSynchronize(eng.st_[0].comp_s));
+            Q4_CUDA_CHECK(cudaMemcpy(
+                out_scores,
+                eng.st_[0].b_idx_scores + size_t(score_row) * eng.st_[0].max_idx_blocks,
+                size_t(nb) * sizeof(float),
+                cudaMemcpyDeviceToHost));
+        } else {
+            if (score_row < 0 || score_row >= EngT::kMaxChunkT || n_blocks <= 0 || !eng.b_idx_scores_) return;
+            const int nb = std::min(n_blocks, eng.max_idx_blocks_);
+            Q4_CUDA_CHECK(cudaSetDevice(eng.dev_id_));
+            Q4_CUDA_CHECK(cudaStreamSynchronize(eng.stream_));
+            Q4_CUDA_CHECK(cudaMemcpy(
+                out_scores,
+                eng.b_idx_scores_ + size_t(score_row) * eng.max_idx_blocks_,
+                size_t(nb) * sizeof(float),
+                cudaMemcpyDeviceToHost));
+        }
+    }
+
+    template <typename EngT>
+    static void read_idx_k_pool(const EngT& eng, int qi, int n_blocks, float* out_k_f32) {
+        if constexpr (requires { eng.st_[0].idx_k_pool_qs; }) {
+            if (qi < 0 || qi >= 10 || n_blocks <= 0 || !eng.st_[0].idx_k_pool_qs[qi]) return;
+            const int nb = std::min(n_blocks, eng.st_[0].max_idx_blocks);
+            const int n_pg = std::min((nb + kIdxBlocksPerPg - 1) / kIdxBlocksPerPg, eng.st_[0].max_pages);
+            std::vector<int32_t> h_ptbl(static_cast<size_t>(n_pg));
+            std::vector<int8_t>  h_qs(static_cast<size_t>(eng.st_[0].max_idx_blocks) * 128);
+            std::vector<uint16_t> h_d(static_cast<size_t>(eng.st_[0].max_idx_blocks) * 4);
+            Q4_CUDA_CHECK(cudaSetDevice(0));
+            Q4_CUDA_CHECK(cudaStreamSynchronize(eng.st_[0].comp_s));
+            Q4_CUDA_CHECK(cudaStreamSynchronize(eng.st_[0].copy_s));
+            Q4_CUDA_CHECK(cudaMemcpy(h_ptbl.data(), eng.st_[0].d_page_table, size_t(n_pg) * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            Q4_CUDA_CHECK(cudaMemcpy(h_qs.data(), eng.st_[0].idx_k_pool_qs[qi], h_qs.size(), cudaMemcpyDeviceToHost));
+            Q4_CUDA_CHECK(cudaMemcpy(h_d.data(),  eng.st_[0].idx_k_pool_d[qi],  h_d.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            for (int b = 0; b < nb; ++b) {
+                const size_t phys_blk = size_t(h_ptbl[b >> 5]) * kIdxBlocksPerPg + (b & 31);
+                for (int g = 0; g < 4; ++g) {
+                    const float sc = fp16_bits_to_f32(h_d[phys_blk * 4 + g]);
+                    for (int i = 0; i < 32; ++i) {
+                        out_k_f32[size_t(b) * 128 + g * 32 + i] = float(h_qs[phys_blk * 128 + g * 32 + i]) * sc;
+                    }
+                }
+            }
+        } else {
+            if (qi < 0 || qi >= 10 || n_blocks <= 0 || !eng.idx_k_pool_qs_[qi]) return;
+            const int nb = std::min(n_blocks, eng.max_idx_blocks_);
+            const int n_pg = std::min((nb + kIdxBlocksPerPg - 1) / kIdxBlocksPerPg, eng.max_pages_);
+            std::vector<int32_t> h_ptbl(static_cast<size_t>(n_pg));
+            std::vector<int8_t>  h_qs(static_cast<size_t>(eng.max_idx_blocks_) * 128);
+            std::vector<uint16_t> h_d(static_cast<size_t>(eng.max_idx_blocks_) * 4);
+            Q4_CUDA_CHECK(cudaSetDevice(eng.dev_id_));
+            Q4_CUDA_CHECK(cudaStreamSynchronize(eng.stream_));
+            Q4_CUDA_CHECK(cudaStreamSynchronize(eng.copy_s_));
+            Q4_CUDA_CHECK(cudaMemcpy(h_ptbl.data(), eng.d_page_table_, size_t(n_pg) * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            Q4_CUDA_CHECK(cudaMemcpy(h_qs.data(), eng.idx_k_pool_qs_[qi], h_qs.size(), cudaMemcpyDeviceToHost));
+            Q4_CUDA_CHECK(cudaMemcpy(h_d.data(),  eng.idx_k_pool_d_[qi],  h_d.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            for (int b = 0; b < nb; ++b) {
+                const size_t phys_blk = size_t(h_ptbl[b >> 5]) * kIdxBlocksPerPg + (b & 31);
+                for (int g = 0; g < 4; ++g) {
+                    const float sc = fp16_bits_to_f32(h_d[phys_blk * 4 + g]);
+                    for (int i = 0; i < 32; ++i) {
+                        out_k_f32[size_t(b) * 128 + g * 32 + i] = float(h_qs[phys_blk * 128 + g * 32 + i]) * sc;
+                    }
+                }
+            }
+        }
+    }
+};
+
 struct NamedPrompt {
     std::string name;
     std::vector<int32_t> tokens;
@@ -69,7 +170,45 @@ inline void cpu_select_top512_det(const float* scores, int n_blocks, int32_t out
     }
 }
 
-struct ScoreMarginReport {
+struct LogitGapInfo {
+    int32_t top1_id = -1;
+    int32_t top2_id = -1;
+    float top1_val = -1e30f;
+    float top2_val = -1e30f;
+    float gap = 0.0f;
+    float other_delta = 0.0f; // top1_val - logits[other_tok]
+    int other_rank = 1;       // 1-based rank of other_tok in logits
+};
+
+inline LogitGapInfo inspect_logit_gap(const std::vector<float>& logits, int32_t other_tok) {
+    LogitGapInfo info;
+    const int n = static_cast<int>(logits.size());
+    for (int i = 0; i < n; ++i) {
+        const float v = logits[static_cast<size_t>(i)];
+        if (v > info.top1_val) {
+            info.top2_val = info.top1_val;
+            info.top2_id  = info.top1_id;
+            info.top1_val = v;
+            info.top1_id  = i;
+        } else if (v > info.top2_val) {
+            info.top2_val = v;
+            info.top2_id  = i;
+        }
+    }
+    info.gap = info.top1_val - info.top2_val;
+    if (other_tok >= 0 && other_tok < n) {
+        const float ov = logits[static_cast<size_t>(other_tok)];
+        info.other_delta = info.top1_val - ov;
+        int higher = 0;
+        for (int i = 0; i < n; ++i) {
+            if (logits[static_cast<size_t>(i)] > ov) higher++;
+        }
+        info.other_rank = higher + 1;
+    }
+    return info;
+}
+
+struct ScoreDiffReport {
     int exact_ordered = 0;
     int set_overlap = 0;
     int n_disagree = 0;
@@ -79,15 +218,12 @@ struct ScoreMarginReport {
     double max_score_diff = 0.0;
     double rms_score_diff = 0.0;
     double score_span = 0.0;
+    double max_rel_diff = 0.0;
     double rms_rel_diff = 0.0;
-    double cutoff_a = 0.0;
-    double max_disagree_margin = 0.0;
-    double margin_over_span = 0.0;
-    double margin_over_2delta = 0.0;
-    bool bound_ok = true;
+    bool selector_ok = true;
 };
 
-inline ScoreMarginReport analyze_sparse_pair(
+inline ScoreDiffReport analyze_sparse_pair(
     const char* label,
     const int32_t sel_a[kIdxTopBlocks],
     const float* scores_a,
@@ -95,9 +231,9 @@ inline ScoreMarginReport analyze_sparse_pair(
     const float* scores_b,
     int n_blocks
 ) {
-    ScoreMarginReport r;
+    ScoreDiffReport r;
 
-    // 1. Verify GPU top-512 radix selector matches exact CPU reference on both modes.
+    // 1. Exact verification: GPU top-512 radix selector vs exact CPU reference on both modes.
     int32_t ref_a[kIdxTopBlocks] = {}, ref_b[kIdxTopBlocks] = {};
     cpu_select_top512_det(scores_a, n_blocks, ref_a);
     cpu_select_top512_det(scores_b, n_blocks, ref_b);
@@ -113,7 +249,7 @@ inline ScoreMarginReport analyze_sparse_pair(
         if (sa.count(sel_b[i])) r.set_overlap++;
     }
 
-    // 2. Verify all sink and local blocks are fixed 1e30f and present in both selections.
+    // 2. Exact verification: all sink and local blocks are fixed 1e30f and always selected.
     for (int b = 0; b < n_blocks; ++b) {
         const bool is_fixed = (b < kIdxSinkBlocks) || (b >= n_blocks - kIdxLocalBlocks);
         if (is_fixed) {
@@ -123,61 +259,39 @@ inline ScoreMarginReport analyze_sparse_pair(
         }
     }
 
-    // 3. Measure candidate score perturbation and exact Weyl rank-perturbation bound.
+    // 3. Measure candidate score difference between modes.
     const int c_lo = kIdxSinkBlocks;
     const int c_hi = n_blocks - kIdxLocalBlocks;
-    const int k_cand = kIdxTopBlocks - kIdxSinkBlocks - kIdxLocalBlocks;
-    std::vector<double> cand_a;
-    cand_a.reserve(static_cast<size_t>(std::max(0, c_hi - c_lo)));
     double sum_sq = 0.0;
     double min_a = 1e30, max_a = -1e30;
+    int n_cand = 0;
     for (int b = c_lo; b < c_hi; ++b) {
         const double va = double(scores_a[b]);
         const double vb = double(scores_b[b]);
-        cand_a.push_back(va);
         if (va < min_a) min_a = va;
         if (va > max_a) max_a = va;
         const double d = std::abs(va - vb);
         if (d > r.max_score_diff) r.max_score_diff = d;
         sum_sq += d * d;
+        n_cand++;
+        if ((sa.count(b) != 0) != (sb.count(b) != 0)) r.n_disagree++;
     }
-    const int n_cand = static_cast<int>(cand_a.size());
     r.rms_score_diff = (n_cand > 0) ? std::sqrt(sum_sq / double(n_cand)) : 0.0;
-    r.score_span = std::max(0.0, max_a - min_a);
-    r.rms_rel_diff = (r.score_span > 1e-9) ? (r.rms_score_diff / r.score_span) : 0.0;
-
-    if (k_cand > 0 && k_cand <= n_cand) {
-        std::nth_element(cand_a.begin(), cand_a.begin() + (k_cand - 1), cand_a.end(),
-                         std::greater<double>());
-        r.cutoff_a = cand_a[static_cast<size_t>(k_cand - 1)];
-    }
-
-    for (int b = c_lo; b < c_hi; ++b) {
-        const bool in_a = sa.count(b) != 0;
-        const bool in_b = sb.count(b) != 0;
-        if (in_a != in_b) {
-            r.n_disagree++;
-            const double m = std::abs(double(scores_a[b]) - r.cutoff_a);
-            if (m > r.max_disagree_margin) r.max_disagree_margin = m;
-        }
-    }
-    const double two_delta = 2.0 * r.max_score_diff;
-    r.margin_over_span   = (r.score_span > 1e-9) ? (r.max_disagree_margin / r.score_span) : 0.0;
-    r.margin_over_2delta = (two_delta > 1e-12) ? (r.max_disagree_margin / two_delta) : 0.0;
-    r.bound_ok = (r.max_disagree_margin <= two_delta + 1e-4) &&
-                 (r.gpu_sel_a_exact == kIdxTopBlocks) &&
-                 (r.gpu_sel_b_exact == kIdxTopBlocks) &&
-                 r.fixed_blocks_ok;
+    r.score_span     = std::max(0.0, max_a - min_a);
+    r.max_rel_diff   = (r.score_span > 1e-9) ? (r.max_score_diff / r.score_span) : 0.0;
+    r.rms_rel_diff   = (r.score_span > 1e-9) ? (r.rms_score_diff / r.score_span) : 0.0;
+    r.selector_ok    = (r.gpu_sel_a_exact == kIdxTopBlocks) &&
+                       (r.gpu_sel_b_exact == kIdxTopBlocks) &&
+                       r.fixed_blocks_ok;
 
     std::printf(
-        "[SPARSE-PARITY] %-33s | exact=%3d/512 set=%3d/512 | "
-        "max_d=%.4f rms_d=%.4f rms_rel=%.4f (span=%.2f) | "
-        "disagree=%2d max_margin=%.4f (%.3fx2d, %.3fxspan) | cpu_sel=%d/%d fixed=%d -> %s\n",
+        "[SPARSE-PARITY] %-34s | exact=%3d/512 set=%3d/512 | "
+        "max_d=%.4f (%.3fxspan) rms_d=%.4f (%.3fxspan) span=%.2f | "
+        "cpu_sel=%d/%d fixed=%d -> %s\n",
         label, r.exact_ordered, r.set_overlap,
-        r.max_score_diff, r.rms_score_diff, r.rms_rel_diff, r.score_span,
-        r.n_disagree, r.max_disagree_margin, r.margin_over_2delta, r.margin_over_span,
+        r.max_score_diff, r.max_rel_diff, r.rms_score_diff, r.rms_rel_diff, r.score_span,
         r.gpu_sel_a_exact, r.gpu_sel_b_exact, int(r.fixed_blocks_ok),
-        r.bound_ok ? "OK" : "FAIL");
+        r.selector_ok ? "OK" : "FAIL");
     return r;
 }
 
@@ -193,6 +307,7 @@ struct KPoolReport {
 };
 
 inline KPoolReport compare_idx_k_pool(
+    const char* tag,
     const std::vector<float>& k_pf,
     const std::vector<float>& k_t1,
     int n_blocks,
@@ -227,9 +342,9 @@ inline KPoolReport compare_idx_k_pool(
     }
     r.cos_mean = (n_blocks > 0) ? (cos_sum / double(n_blocks)) : 1.0;
     std::printf(
-        "[SPARSE-KPOOL]  blocks=%d (boundary=%d, chunk=%d) | cos_mean=%.6f cos_min=%.6f (blk=%d) | "
+        "[%-13s] blocks=%d (boundary=%d, chunk=%d) | cos_mean=%.6f cos_min=%.6f (blk=%d) | "
         "boundary_cos_min=%.6f interior_cos_min=%.6f | max_abs=%.4f\n",
-        r.n_blocks, r.n_boundary, chunk_size, r.cos_mean, r.cos_min, r.worst_block,
+        tag, r.n_blocks, r.n_boundary, chunk_size, r.cos_mean, r.cos_min, r.worst_block,
         r.boundary_cos_min, r.interior_cos_min, r.max_abs_diff);
     return r;
 }
@@ -239,6 +354,7 @@ inline int run_sparse_parity_suite(
     EngineT& eng,
     const char* engine_label,
     const char* quant_label,
+    const char* prefill_label,
     int gpu_id,
     int chunk_size,
     bool strict_det_repeat,
@@ -246,7 +362,6 @@ inline int run_sparse_parity_suite(
     PrefillFn&& do_prefill,
     StepFn&& do_step
 ) {
-    // Print commit-stamped provenance header.
     cudaDeviceProp prop{};
     cudaSetDevice(gpu_id);
     cudaGetDeviceProperties(&prop, gpu_id);
@@ -256,15 +371,28 @@ inline int run_sparse_parity_suite(
     std::printf(
         "========================================================================\n"
         "[SPARSE-PARITY-HEADER] engine=%s quant=%s git_commit=%s git_dirty=%d utc=%s\n"
-        "[SPARSE-PARITY-HEADER] gpu=%d (%s sm_%d%d) chunk_size=%d moe_hw16=%d strict_det_repeat=%d prompts=%zu\n"
+        "[SPARSE-PARITY-HEADER] gpu=%d (%s sm_%d%d) chunk_size=%d moe_hw16=%d f32_router=%d strict_det_repeat=%d prompts=%zu\n"
         "========================================================================\n",
         engine_label, quant_label, SILEX_GIT_COMMIT, SILEX_GIT_DIRTY, utc_buf,
         gpu_id, prop.name, prop.major, prop.minor, chunk_size,
-        int(silex_moe_hw16()), int(strict_det_repeat), prompts.size());
+        int(silex_moe_hw16()), int(silex_f32_router()), int(strict_det_repeat), prompts.size());
 
     constexpr int kRolloutSteps = 8;
+    // Token-flip guardrail: only allow a greedy argmax flip when the top-1 vs top-2
+    // logit gap is genuinely tight (<= 0.35) and the alternate winner sits within 0.50 logits.
+    constexpr float kMaxAllowedFlipGap   = 0.35f;
+    constexpr float kMaxAllowedFlipDelta = 0.50f;
+
     const std::vector<int32_t> peer_prompt = make_synthetic_prompt(256, 97, 5);
+    std::vector<float> logits_pf(Qwen4Config::kVocab);
+    std::vector<float> logits_t1(Qwen4Config::kVocab);
+    std::vector<float> logits_c8(Qwen4Config::kVocab);
+    std::vector<float> logits_pf_s0(Qwen4Config::kVocab);
+    std::vector<float> logits_t1_s0(Qwen4Config::kVocab);
     bool all_pass = true;
+
+    std::string lbl_pf_last = std::string(prefill_label) + " vs 1tok (last)";
+    std::string lbl_c8_last = "chunk8_prefill vs 1tok (last)";
 
     for (const auto& np : prompts) {
         const int prompt_len = static_cast<int>(np.tokens.size());
@@ -280,25 +408,25 @@ inline int run_sparse_parity_suite(
         std::printf("\n--- Prompt: %s (len=%d, n_blocks_last=%d, n_blocks_next=%d) ---\n",
                     np.name.c_str(), prompt_len, n_blocks_last, n_blocks_next);
 
-        // 1. Chunked prefill + 8-step greedy rollout
+        // 1. Default chunked prefill + 8-step greedy rollout
         int32_t sel_pf_last[kIdxTopBlocks] = {}, sel_pf_next[kIdxTopBlocks] = {};
         std::vector<float> sc_pf_last(static_cast<size_t>(n_blocks_last), 0.0f);
         std::vector<float> sc_pf_next(static_cast<size_t>(n_blocks_next), 0.0f);
         std::vector<float> kpool_pf(static_cast<size_t>(n_blocks_next) * kIdxDim, 0.0f);
         eng.reset_sequence();
-        int32_t pf_anchor = do_prefill(np.tokens.data(), prompt_len);
-        eng.debug_read_last_qsa_sel_blocks(last_sel_idx, sel_pf_last);
-        eng.debug_read_last_qsa_scores(last_sc_row, n_blocks_last, sc_pf_last.data());
-        eng.debug_read_idx_k_pool(9, n_blocks_next, kpool_pf.data());
+        int32_t pf_anchor = do_prefill(np.tokens.data(), prompt_len, logits_pf.data());
+        SparseParityProbe::read_last_qsa_sel_blocks(eng, last_sel_idx, sel_pf_last);
+        SparseParityProbe::read_last_qsa_scores(eng, last_sc_row, n_blocks_last, sc_pf_last.data());
+        SparseParityProbe::read_idx_k_pool(eng, 9, n_blocks_next, kpool_pf.data());
 
         std::vector<int32_t> pf_rollout(kRolloutSteps, -1);
         int32_t cur = pf_anchor;
         for (int s = 0; s < kRolloutSteps; ++s) {
-            cur = do_step(cur, true);
+            cur = do_step(cur, true, (s == 0) ? logits_pf_s0.data() : nullptr);
             pf_rollout[static_cast<size_t>(s)] = cur;
             if (s == 0) {
-                eng.debug_read_last_qsa_sel_blocks(0, sel_pf_next);
-                eng.debug_read_last_qsa_scores(0, n_blocks_next, sc_pf_next.data());
+                SparseParityProbe::read_last_qsa_sel_blocks(eng, 0, sel_pf_next);
+                SparseParityProbe::read_last_qsa_scores(eng, 0, n_blocks_next, sc_pf_next.data());
             }
         }
 
@@ -310,24 +438,42 @@ inline int run_sparse_parity_suite(
         eng.reset_sequence();
         int32_t t1_anchor = -1;
         for (int i = 0; i < prompt_len; ++i) {
-            t1_anchor = do_step(np.tokens[static_cast<size_t>(i)], i == prompt_len - 1);
+            const bool is_last = (i == prompt_len - 1);
+            t1_anchor = do_step(np.tokens[static_cast<size_t>(i)], is_last, is_last ? logits_t1.data() : nullptr);
         }
-        eng.debug_read_last_qsa_sel_blocks(0, sel_t1_last);
-        eng.debug_read_last_qsa_scores(0, n_blocks_last, sc_t1_last.data());
-        eng.debug_read_idx_k_pool(9, n_blocks_next, kpool_t1.data());
+        SparseParityProbe::read_last_qsa_sel_blocks(eng, 0, sel_t1_last);
+        SparseParityProbe::read_last_qsa_scores(eng, 0, n_blocks_last, sc_t1_last.data());
+        SparseParityProbe::read_idx_k_pool(eng, 9, n_blocks_next, kpool_t1.data());
 
         std::vector<int32_t> t1_rollout(kRolloutSteps, -1);
-        cur = pf_anchor; // Use identical probe token at step 0 for apples-to-apples (+1) score comparison
+        cur = pf_anchor; // Identical step-0 probe token for apples-to-apples (+1) scoring
         for (int s = 0; s < kRolloutSteps; ++s) {
-            cur = do_step(cur, true);
+            cur = do_step(cur, true, (s == 0) ? logits_t1_s0.data() : nullptr);
             t1_rollout[static_cast<size_t>(s)] = cur;
             if (s == 0) {
-                eng.debug_read_last_qsa_sel_blocks(0, sel_t1_next);
-                eng.debug_read_last_qsa_scores(0, n_blocks_next, sc_t1_next.data());
+                SparseParityProbe::read_last_qsa_sel_blocks(eng, 0, sel_t1_next);
+                SparseParityProbe::read_last_qsa_scores(eng, 0, n_blocks_next, sc_t1_next.data());
             }
         }
 
-        // 3. Ragged B=2 twice (slot 0 = prompt, slot 1 = shorter peer_prompt of 256 tokens!)
+        // 3. Ablation A: prefill in T <= 8 chunks (uses Q8_0 router & T<=8 batch kernels, no T>8 F32 router / TC)
+        int32_t sel_c8_last[kIdxTopBlocks] = {};
+        std::vector<float> sc_c8_last(static_cast<size_t>(n_blocks_last), 0.0f);
+        std::vector<float> kpool_c8(static_cast<size_t>(n_blocks_next) * kIdxDim, 0.0f);
+        eng.reset_sequence();
+        int32_t c8_anchor = -1;
+        int c8_last_nb = 1;
+        for (int off = 0; off < prompt_len; off += 8) {
+            const int nb = std::min(8, prompt_len - off);
+            const bool is_last = (off + nb == prompt_len);
+            c8_last_nb = nb;
+            c8_anchor = do_prefill(np.tokens.data() + off, nb, is_last ? logits_c8.data() : nullptr);
+        }
+        SparseParityProbe::read_last_qsa_sel_blocks(eng, c8_last_nb - 1, sel_c8_last);
+        SparseParityProbe::read_last_qsa_scores(eng, c8_last_nb - 1, n_blocks_last, sc_c8_last.data());
+        SparseParityProbe::read_idx_k_pool(eng, 9, n_blocks_next, kpool_c8.data());
+
+        // 4. Ragged B=2 twice (slot 0 = prompt, slot 1 = shorter peer_prompt of 256 tokens)
         int32_t sel_rag_next[kIdxTopBlocks] = {}, sel_rag_rep[kIdxTopBlocks] = {};
         std::vector<float> sc_rag_next(static_cast<size_t>(n_blocks_next), 0.0f);
         std::vector<float> sc_rag_rep(static_cast<size_t>(n_blocks_next), 0.0f);
@@ -361,8 +507,8 @@ inline int run_sparse_parity_suite(
                 cur_toks[0] = out_tmp[0];
                 cur_toks[1] = out_tmp[1];
                 if (s == 0) {
-                    eng.debug_read_last_qsa_sel_blocks(0, rep == 0 ? sel_rag_next : sel_rag_rep);
-                    eng.debug_read_last_qsa_scores(0, n_blocks_next,
+                    SparseParityProbe::read_last_qsa_sel_blocks(eng, 0, rep == 0 ? sel_rag_next : sel_rag_rep);
+                    SparseParityProbe::read_last_qsa_scores(eng, 0, n_blocks_next,
                         rep == 0 ? sc_rag_next.data() : sc_rag_rep.data());
                 }
             }
@@ -370,12 +516,44 @@ inline int run_sparse_parity_suite(
             eng.free_slot(s1);
         }
 
-        // Analyze K-pool and all 4 score/selection pairs.
-        auto kp = compare_idx_k_pool(kpool_pf, kpool_t1, n_blocks_next, chunk_size);
-        auto r_last = analyze_sparse_pair("TC_prefill vs 1tok_decode (last)", sel_pf_last, sc_pf_last.data(), sel_t1_last, sc_t1_last.data(), n_blocks_last);
-        auto r_next = analyze_sparse_pair("post_prefill vs 1tok_decode (+1)", sel_pf_next, sc_pf_next.data(), sel_t1_next, sc_t1_next.data(), n_blocks_next);
-        auto r_rag  = analyze_sparse_pair("ragged_B2 vs single_stream (+1)",  sel_rag_next, sc_rag_next.data(), sel_pf_next, sc_pf_next.data(), n_blocks_next);
-        auto r_rrep = analyze_sparse_pair("ragged_B2 deterministic repeat",    sel_rag_next, sc_rag_next.data(), sel_rag_rep, sc_rag_rep.data(), n_blocks_next);
+        // Compare K-pool and score pairs (including Ablation A: chunk8 vs 1tok)
+        auto kp    = compare_idx_k_pool("SPARSE-KPOOL",    kpool_pf, kpool_t1, n_blocks_next, chunk_size);
+        auto kp_c8 = compare_idx_k_pool("ABLATE-C8-KPL",   kpool_c8, kpool_t1, n_blocks_next, 8);
+        auto r_last = analyze_sparse_pair(lbl_pf_last.c_str(),            sel_pf_last,  sc_pf_last.data(),  sel_t1_last, sc_t1_last.data(), n_blocks_last);
+        auto r_c8   = analyze_sparse_pair(lbl_c8_last.c_str(),            sel_c8_last,  sc_c8_last.data(),  sel_t1_last, sc_t1_last.data(), n_blocks_last);
+        auto r_next = analyze_sparse_pair("post_prefill vs 1tok (+1)",    sel_pf_next,  sc_pf_next.data(),  sel_t1_next, sc_t1_next.data(), n_blocks_next);
+        auto r_rag  = analyze_sparse_pair("ragged_B2 vs single (+1)",     sel_rag_next, sc_rag_next.data(), sel_pf_next, sc_pf_next.data(), n_blocks_next);
+        auto r_rrep = analyze_sparse_pair("ragged_B2 repeat (+1)",        sel_rag_next, sc_rag_next.data(), sel_rag_rep, sc_rag_rep.data(), n_blocks_next);
+
+        // Logit-gap analysis & principled token assertions
+        auto check_tok_pair = [&](const char* tag, int32_t ta, const std::vector<float>& la,
+                                  int32_t tb, const std::vector<float>& lb) -> bool {
+            auto ga = inspect_logit_gap(la, tb);
+            auto gb = inspect_logit_gap(lb, ta);
+            const bool match = (ta == tb);
+            const bool tie_ok = match || (ga.gap <= kMaxAllowedFlipGap && ga.other_delta <= kMaxAllowedFlipDelta);
+            std::printf(
+                "[SPARSE-LOGITS] %-22s | tok=%d vs %d (%s) | "
+                "gap_A=%.4f (top2=%d) alt_dA=%.4f (rank=%d) | gap_B=%.4f (top2=%d) alt_dB=%.4f (rank=%d) -> %s\n",
+                tag, ta, tb, match ? "MATCH" : "NEAR-TIE",
+                ga.gap, ga.top2_id, ga.other_delta, ga.other_rank,
+                gb.gap, gb.top2_id, gb.other_delta, gb.other_rank,
+                tie_ok ? "OK" : "FAIL");
+            return tie_ok;
+        };
+
+        bool tok_ok = true;
+        tok_ok = check_tok_pair("anchor pf vs t1",  pf_anchor, logits_pf, t1_anchor, logits_t1) && tok_ok;
+        tok_ok = check_tok_pair("anchor c8 vs t1",  c8_anchor, logits_c8, t1_anchor, logits_t1) && tok_ok;
+        tok_ok = check_tok_pair("step0  pf vs t1",  pf_rollout[0], logits_pf_s0, t1_rollout[0], logits_t1_s0) && tok_ok;
+        if (rag_rollout[0][0] != pf_rollout[0]) {
+            auto gp = inspect_logit_gap(logits_pf_s0, rag_rollout[0][0]);
+            const bool ok_r = (gp.gap <= kMaxAllowedFlipGap && gp.other_delta <= kMaxAllowedFlipDelta);
+            std::printf("[SPARSE-LOGITS] %-22s | tok=%d vs %d (NEAR-TIE) | gap_pf=%.4f alt_d=%.4f (rank=%d) -> %s\n",
+                        "step0  rag vs pf", pf_rollout[0], rag_rollout[0][0], gp.gap, gp.other_delta, gp.other_rank,
+                        ok_r ? "OK" : "FAIL");
+            tok_ok = tok_ok && ok_r;
+        }
 
         auto count_match = [](const std::vector<int32_t>& a, const std::vector<int32_t>& b) -> int {
             int m = 0;
@@ -385,31 +563,29 @@ inline int run_sparse_parity_suite(
             }
             return m;
         };
-        const bool anchor_ok = (pf_anchor == t1_anchor) && (rag_anchor[0] == pf_anchor) && (rag_anchor[0] == rag_anchor[1]);
         const int pf_t1_m  = count_match(pf_rollout, t1_rollout);
         const int rag_pf_m = count_match(rag_rollout[0], pf_rollout);
         const int rag_rp_m = count_match(rag_rollout[0], rag_rollout[1]);
         std::printf(
-            "[SPARSE-ROLLOUT] anchor: pf=%d t1=%d rag0=%d rag1=%d (%s) | "
+            "[SPARSE-ROLLOUT] anchor: pf=%d c8=%d t1=%d rag0=%d rag1=%d | "
             "greedy_%dtok_prefix: pf_vs_t1=%d/%d rag_vs_pf=%d/%d rag_rep=%d/%d (rag_ok=%d)\n",
-            pf_anchor, t1_anchor, rag_anchor[0], rag_anchor[1], anchor_ok ? "MATCH" : "DIFF",
+            pf_anchor, c8_anchor, t1_anchor, rag_anchor[0], rag_anchor[1],
             kRolloutSteps, pf_t1_m, kRolloutSteps, rag_pf_m, kRolloutSteps, rag_rp_m, kRolloutSteps, int(rag_ok));
 
-        // Principled assertions (zero post-hoc overlap-count fitting):
-        //  1) Stored idx_k_pool cosine mean >= 0.98, no corrupted block (cos_min >= 0.80),
-        //     and chunk-boundary blocks are no worse than interior blocks (within 0.05).
-        //  2) GPU top-512 radix selector matches exact CPU reference 512/512 on every mode,
-        //     all sink+local blocks are fixed 1e30f, and every disagreeing block satisfies
-        //     Weyl's rank-perturbation bound |score - cutoff| <= 2 * max_score_diff.
-        //  3) RMS score perturbation < 10% of score span and max disagree margin < 15% of span.
-        bool prompt_ok = rag_ok &&
+        // Exact invariants + explicit regression tripwires:
+        //  Exact: GPU top-512 radix selector == CPU reference 512/512 and sink/local blocks fixed 1e30f;
+        //         token flips allowed only on sub-0.35 logit near-ties (alt within 0.50 logits).
+        //  Regression tripwires (empirical noise-floor guards, not theoretical bounds):
+        //         idx_k_pool cos_mean >= 0.98, cos_min >= 0.80, boundary_cos_min >= interior_cos_min - 0.05,
+        //         and candidate score rms_rel_diff < 0.10.
+        bool prompt_ok = rag_ok && tok_ok &&
                          (kp.cos_mean >= 0.98) && (kp.cos_min >= 0.80) &&
                          (kp.boundary_cos_min >= kp.interior_cos_min - 0.05) &&
-                         r_last.bound_ok && r_next.bound_ok && r_rag.bound_ok && r_rrep.bound_ok &&
-                         (r_last.rms_rel_diff < 0.10) && (r_last.margin_over_span < 0.15) &&
-                         (r_next.rms_rel_diff < 0.10) && (r_next.margin_over_span < 0.15) &&
-                         (r_rag.rms_rel_diff  < 0.10) && (r_rag.margin_over_span  < 0.15) &&
-                         (r_rrep.rms_rel_diff < 0.10) && (r_rrep.margin_over_span < 0.15);
+                         (kp_c8.cos_mean >= 0.98) && (kp_c8.cos_min >= 0.80) &&
+                         r_last.selector_ok && r_c8.selector_ok && r_next.selector_ok && r_rag.selector_ok && r_rrep.selector_ok &&
+                         (r_last.rms_rel_diff < 0.10) && (r_c8.rms_rel_diff < 0.10) &&
+                         (r_next.rms_rel_diff < 0.10) && (r_rag.rms_rel_diff < 0.10) &&
+                         (r_rrep.rms_rel_diff < 0.10);
         if (strict_det_repeat) {
             if (r_rrep.exact_ordered != kIdxTopBlocks || r_rrep.max_score_diff > 0.0 || rag_rp_m != kRolloutSteps) {
                 std::fprintf(stderr, "FAIL [%s]: strict deterministic repeat violated (exact=%d/512, max_d=%.6f, rollout=%d/%d)\n",

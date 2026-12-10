@@ -346,4 +346,12 @@ inline bool silex_moe_hw16() {
     return val;
 }
 
+inline bool silex_f32_router() {
+    static const bool val = []() {
+        const char* e = std::getenv("SILEX_F32_ROUTER");
+        return (e && *e) ? (std::atoi(e) != 0) : false;
+    }();
+    return val;
+}
+
 } // namespace q4

@@ -296,12 +296,10 @@ public:
     bool has_dflash2() const { return dflash2_.is_loaded(); }
     int  df2_vocab() const { return dflash2_.is_loaded() ? dflash2_.draft_vocab_g0() : 0; }
     const SpecDraftPolicy& spec_policy() const { return spec_policy_; }
-    void debug_read_last_qsa_sel_blocks(int idx, int32_t out_512[kIdxTopBlocks]) const;
-    void debug_read_last_qsa_scores(int score_row, int n_blocks, float* out_scores) const;
-    void debug_read_idx_k_pool(int qi, int n_blocks, float* out_k_f32) const;
     bool has_loop() const { return loop_.is_loaded(); }
 
 private:
+    friend struct SparseParityProbe;
     struct SpecOps;
     void record_step_rank(int r, bool include_lm_head);
     void record_batch_rank(int r, int T, bool commit_immediately, bool compute_logits,
@@ -315,7 +313,8 @@ private:
                            bool compute_logits, bool need_sampling_stats,
                            const int32_t* draft_ids_for_stats, float inv_temp,
                            bool capture_taps,
-                           const float* img_embs = nullptr, int n_img = 0, int* img_cursor = nullptr);
+                           const float* img_embs = nullptr, int n_img = 0, int* img_cursor = nullptr,
+                           bool force_write_logits = false);
 
     void bind_slot_as_active(int sid);
 

@@ -537,53 +537,6 @@ bool Qwen4Engine1GPU::init_dflash2(const std::string& pack_path, std::string& er
     return true;
 }
 
-void Qwen4Engine1GPU::debug_read_last_qsa_sel_blocks(int idx, int32_t out_512[kIdxTopBlocks]) const {
-    if (idx < 0 || idx >= kMaxChunkT || !b_idx_sel_blocks_) return;
-    Q4_CUDA_CHECK(cudaSetDevice(dev_id_));
-    Q4_CUDA_CHECK(cudaStreamSynchronize(stream_));
-    Q4_CUDA_CHECK(cudaMemcpy(
-        out_512,
-        b_idx_sel_blocks_ + size_t(idx) * kIdxTopBlocks,
-        size_t(kIdxTopBlocks) * sizeof(int32_t),
-        cudaMemcpyDeviceToHost));
-}
-
-void Qwen4Engine1GPU::debug_read_last_qsa_scores(int score_row, int n_blocks, float* out_scores) const {
-    if (score_row < 0 || score_row >= kMaxChunkT || n_blocks <= 0 || !b_idx_scores_) return;
-    const int nb = std::min(n_blocks, max_idx_blocks_);
-    Q4_CUDA_CHECK(cudaSetDevice(dev_id_));
-    Q4_CUDA_CHECK(cudaStreamSynchronize(stream_));
-    Q4_CUDA_CHECK(cudaMemcpy(
-        out_scores,
-        b_idx_scores_ + size_t(score_row) * max_idx_blocks_,
-        size_t(nb) * sizeof(float),
-        cudaMemcpyDeviceToHost));
-}
-
-void Qwen4Engine1GPU::debug_read_idx_k_pool(int qi, int n_blocks, float* out_k_f32) const {
-    if (qi < 0 || qi >= 10 || n_blocks <= 0 || !idx_k_pool_qs_[qi]) return;
-    const int nb = std::min(n_blocks, max_idx_blocks_);
-    const int n_pg = std::min((nb + kIdxBlocksPerPg - 1) / kIdxBlocksPerPg, max_pages_);
-    std::vector<int32_t> h_ptbl(static_cast<size_t>(n_pg));
-    std::vector<int8_t>  h_qs(static_cast<size_t>(max_idx_blocks_) * 128);
-    std::vector<uint16_t> h_d(static_cast<size_t>(max_idx_blocks_) * 4);
-    Q4_CUDA_CHECK(cudaSetDevice(dev_id_));
-    Q4_CUDA_CHECK(cudaStreamSynchronize(stream_));
-    Q4_CUDA_CHECK(cudaStreamSynchronize(copy_s_));
-    Q4_CUDA_CHECK(cudaMemcpy(h_ptbl.data(), d_page_table_, size_t(n_pg) * sizeof(int32_t), cudaMemcpyDeviceToHost));
-    Q4_CUDA_CHECK(cudaMemcpy(h_qs.data(), idx_k_pool_qs_[qi], h_qs.size(), cudaMemcpyDeviceToHost));
-    Q4_CUDA_CHECK(cudaMemcpy(h_d.data(),  idx_k_pool_d_[qi],  h_d.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-    for (int b = 0; b < nb; ++b) {
-        const size_t phys_blk = size_t(h_ptbl[b >> 5]) * kIdxBlocksPerPg + (b & 31);
-        for (int g = 0; g < 4; ++g) {
-            const float sc = fp16_bits_to_f32(h_d[phys_blk * 4 + g]);
-            for (int i = 0; i < 32; ++i) {
-                out_k_f32[size_t(b) * 128 + g * 32 + i] = float(h_qs[phys_blk * 128 + g * 32 + i]) * sc;
-            }
-        }
-    }
-}
-
 void Qwen4Engine1GPU::destroy() {
     dflash2_.destroy();
     cudaSetDevice(dev_id_);
@@ -895,8 +848,13 @@ void Qwen4Engine1GPU::record_batch(
 
         // Full EP=1 4-bit MoE (512-thread HW16 PRMT IQ4_XS + HW16 Q4_K SOA, Q8_0 dp4a router + parallel zero!)
         if (T == 1) {
-            k_gemm_q8_router_zero_exact<1><<<256, 128, 0, stream_>>>(
-                lw.ffn_gate_inp_q8, b_cur_qs_, b_cur_d_, b_moe_logits_, nullptr);
+            if (silex_f32_router()) {
+                k_gemm_f32_router_batch<<<dim3(256, 1), 128, 0, stream_>>>(
+                    lw.ffn_gate_inp, b_cur_, b_moe_logits_, 1);
+            } else {
+                k_gemm_q8_router_zero_exact<1><<<256, 128, 0, stream_>>>(
+                    lw.ffn_gate_inp_q8, b_cur_qs_, b_cur_d_, b_moe_logits_, nullptr);
+            }
             k_moe_router_topk8_batch<<<1, 32, 0, stream_>>>(
                 b_moe_logits_, b_moe_top_e_, b_moe_top_w_, b_moe_n_loc_, 0, 256);
             k_moe_gate_up_quant_iq4_xs_prmt_t1<<<dim3(16, 8), 256, 0, stream_>>>(
@@ -911,8 +869,16 @@ void Qwen4Engine1GPU::record_batch(
             float* zmo_buf = use_atomic ? b_moe_out_f_    : nullptr;
             if (!dispatch_tb(T, [&](auto TB_tag) {
                 constexpr int TB = decltype(TB_tag)::value;
-                k_gemm_q8_router_zero_exact<TB><<<256, 128, 0, stream_>>>(
-                    lw.ffn_gate_inp_q8, b_cur_qs_, b_cur_d_, b_moe_logits_, zmo_buf);
+                if (silex_f32_router()) {
+                    k_gemm_f32_router_batch<<<dim3(256, ny), 128, 0, stream_>>>(
+                        lw.ffn_gate_inp, b_cur_, b_moe_logits_, TB);
+                    if (zmo_buf != nullptr) {
+                        Q4_CUDA_CHECK(cudaMemsetAsync(zmo_buf, 0, size_t(TB) * Qwen4Config::kEmbd * sizeof(float), stream_));
+                    }
+                } else {
+                    k_gemm_q8_router_zero_exact<TB><<<256, 128, 0, stream_>>>(
+                        lw.ffn_gate_inp_q8, b_cur_qs_, b_cur_d_, b_moe_logits_, zmo_buf);
+                }
                 k_moe_topk8_and_group_t8<<<1, 256, 0, stream_>>>(
                     b_moe_logits_, TB, 0, 256, b_moe_top_e_, b_moe_top_w_, b_moe_n_loc_,
                     b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_, b_moe_s2p_,
@@ -1107,7 +1073,8 @@ void Qwen4Engine1GPU::run_batch(
     const int32_t* tokens, int T, bool commit_immediately,
     bool compute_logits, bool need_sampling_stats,
     const int32_t* draft_ids_for_stats, float inv_temp,
-    bool capture_taps, const float* img_embs, int n_img, int* img_cursor
+    bool capture_taps, const float* img_embs, int n_img, int* img_cursor,
+    bool force_write_logits
 ) {
     const int pos0 = pos_;
     h_pkt_->pos = pos0;
@@ -1142,8 +1109,8 @@ void Qwen4Engine1GPU::run_batch(
     Q4_CUDA_CHECK(cudaMemcpyAsync(d_pkt_->ple, h_pkt_->ple, size_t(T) * 2048 * sizeof(float), cudaMemcpyHostToDevice, stream_));
 
     const bool is_slot0 = (d_page_table_ == slot_page_tbl_[0]);
-    bool use_t1_g = use_graphs_ && is_slot0 && commit_immediately && compute_logits && !capture_taps && !need_sampling_stats && (T == 1);
-    bool use_v_g  = use_graphs_ && is_slot0 && !commit_immediately && compute_logits &&
+    bool use_t1_g = use_graphs_ && is_slot0 && commit_immediately && compute_logits && !capture_taps && !need_sampling_stats && !force_write_logits && (T == 1);
+    bool use_v_g  = use_graphs_ && is_slot0 && !commit_immediately && compute_logits && !force_write_logits &&
                     ((T >= 2 && T <= 8) || (!need_sampling_stats && T == 16));
 
     if (use_t1_g) {
@@ -1154,7 +1121,7 @@ void Qwen4Engine1GPU::run_batch(
                            : g_v16_;
         Q4_CUDA_CHECK(cudaGraphLaunch(vg, stream_));
     } else {
-        record_batch(T, commit_immediately, compute_logits, need_sampling_stats, draft_ids_for_stats, inv_temp, capture_taps);
+        record_batch(T, commit_immediately, compute_logits, need_sampling_stats, draft_ids_for_stats, inv_temp, capture_taps, force_write_logits);
     }
 
     Q4_CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -1221,18 +1188,32 @@ void Qwen4Engine1GPU::commit_batch(int n_commit, bool sync) {
     pending_T_ = 0;
 }
 
-int32_t Qwen4Engine1GPU::step_token(int32_t token_id, bool compute_logits) {
-    run_batch(&token_id, 1, /*commit_immediately=*/true, compute_logits, false, nullptr, 1.0f, false);
+int32_t Qwen4Engine1GPU::step_token(int32_t token_id, bool compute_logits, float* out_logits_full) {
+    const bool want_lg = compute_logits && (out_logits_full != nullptr);
+    run_batch(&token_id, 1, /*commit_immediately=*/true, compute_logits, false, nullptr, 1.0f, false,
+              nullptr, 0, nullptr, want_lg);
+    if (want_lg) {
+        Q4_CUDA_CHECK(cudaSetDevice(dev_id_));
+        Q4_CUDA_CHECK(cudaMemcpy(out_logits_full, b_lm_logits_,
+                                 size_t(Qwen4Config::kVocab) * sizeof(float), cudaMemcpyDeviceToHost));
+    }
     return compute_logits ? h_best_i_[0] : -1;
 }
 
-int32_t Qwen4Engine1GPU::prefill_tokens(const int32_t* tokens, int n, const float* img_embs, int n_img) {
+int32_t Qwen4Engine1GPU::prefill_tokens(const int32_t* tokens, int n, const float* img_embs, int n_img,
+                                        float* out_logits_full) {
     int img_cursor = 0;
     for (int off = 0; off < n; off += kMaxChunkT) {
         int nb = std::min(kMaxChunkT, n - off);
         bool is_last = (off + nb == n);
         bool need_taps = dflash2_.is_loaded() && (off + nb > n - DFlash2Drafter::kWindow);
-        run_batch(tokens + off, nb, true, is_last, false, nullptr, 1.0f, need_taps, img_embs, n_img, &img_cursor);
+        bool want_lg = is_last && (out_logits_full != nullptr);
+        run_batch(tokens + off, nb, true, is_last, false, nullptr, 1.0f, need_taps, img_embs, n_img, &img_cursor, want_lg);
+        if (want_lg) {
+            Q4_CUDA_CHECK(cudaSetDevice(dev_id_));
+            Q4_CUDA_CHECK(cudaMemcpy(out_logits_full, b_lm_logits_,
+                                     size_t(Qwen4Config::kVocab) * sizeof(float), cudaMemcpyDeviceToHost));
+        }
     }
     return h_best_i_[0];
 }
@@ -1645,8 +1626,13 @@ void Qwen4Engine1GPU::record_ragged(int B, bool need_sampling_stats, float inv_t
 
         hc_mix(lw.hc_ffn_norm, lw.hc_ffn_down_inj, 260, lw.hc_ffn_up_t, lw.hc_ffn_up_q6k);
 
-        k_gemm_q8_dp4a_t8<4, 2048><<<dim3(256 / 4, ny), 128, 0, stream_>>>(
-            lw.ffn_gate_inp_q8, b_cur_qs_, b_cur_d_, b_moe_logits_, 256, B);
+        if (silex_f32_router()) {
+            k_gemm_f32_router_batch<<<dim3(256, ny), 128, 0, stream_>>>(
+                lw.ffn_gate_inp, b_cur_, b_moe_logits_, B);
+        } else {
+            k_gemm_q8_dp4a_t8<4, 2048><<<dim3(256 / 4, ny), 128, 0, stream_>>>(
+                lw.ffn_gate_inp_q8, b_cur_qs_, b_cur_d_, b_moe_logits_, 256, B);
+        }
         if (B <= 8) {
             k_moe_topk8_and_group_t8<<<1, 256, 0, stream_>>>(
                 b_moe_logits_, B, 0, 256, b_moe_top_e_, b_moe_top_w_, b_moe_n_loc_,

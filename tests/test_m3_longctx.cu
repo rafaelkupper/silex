@@ -67,12 +67,12 @@ static int run_sparse_parity(int argc, char** argv) {
     const bool strict_det = is_q8 || !q4::silex_moe_hw16();
 
     int rc = q4::run_sparse_parity_suite(
-        eng, "2gpu", qlabel, /*gpu_id=*/0, /*chunk_size=*/q4::kMaxPrefillT, strict_det, prompts,
-        [&](const int32_t* toks, int n) -> int32_t {
-            return eng.prefill_tokens(toks, n, /*compute_last_logits=*/true).next_token;
+        eng, "2gpu", qlabel, "TC_prefill(256)", /*gpu_id=*/0, /*chunk_size=*/q4::kMaxPrefillT, strict_det, prompts,
+        [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
+            return eng.prefill_tokens(toks, n, /*compute_last_logits=*/true, out_logits).next_token;
         },
-        [&](int32_t tok, bool compute_logits) -> int32_t {
-            return eng.step_token(tok, compute_logits).next_token;
+        [&](int32_t tok, bool compute_logits, float* out_logits) -> int32_t {
+            return eng.step_token(tok, compute_logits, out_logits).next_token;
         });
 
     eng.destroy();

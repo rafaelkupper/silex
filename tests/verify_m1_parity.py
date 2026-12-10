@@ -129,15 +129,29 @@ def kl_div(p_lp, q_lp, eps=1e-6):
 
 
 def main():
-    ref_paths = [a for a in sys.argv[1:] if not a.startswith("--")]
+    ref_paths = []
     out_json = None
-    for i, a in enumerate(sys.argv[1:]):
-        if a == "--out-json" and i + 2 <= len(sys.argv) - 1:
-            out_json = sys.argv[i + 2]
-            if out_json in ref_paths:
-                ref_paths.remove(out_json)
+    engine_mode = "2gpu"
+    gpu_id = 1
+    git_commit_arg = None
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--out-json" and i + 1 < len(args):
+            out_json = args[i + 1]; i += 2
+        elif a == "--engine" and i + 1 < len(args):
+            engine_mode = args[i + 1]; i += 2
+        elif a == "--gpu-id" and i + 1 < len(args):
+            gpu_id = int(args[i + 1]); i += 2
+        elif a == "--git-commit" and i + 1 < len(args):
+            git_commit_arg = args[i + 1]; i += 2
+        elif not a.startswith("--"):
+            ref_paths.append(a); i += 1
+        else:
+            i += 1
     if not ref_paths:
-        print("Usage: verify_m1_parity.py <ref1.sim.json> [ref2.sim.json ...] [--out-json out.json]", file=sys.stderr)
+        print("Usage: verify_m1_parity.py <ref1.sim.json> [ref2.sim.json ...] [--engine 2gpu|1gpu] [--gpu-id 1] [--out-json out.json]", file=sys.stderr)
         sys.exit(2)
     refs = [json.load(open(p)) for p in ref_paths]
     tok, vmap = load_tok()
@@ -168,12 +182,23 @@ def main():
         lines.append(f"GEN {pid} 160 {IM_END} {','.join(map(str, ids))}")
 
     mdir = os.environ.get("MODELS_DIR", "./models/Qwen4-35B-A3B")
-    cmd = [
-        "./build/test_m1_parity",
-        os.environ.get("SILEX_TRUNK", f"{mdir}/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf"),
-        os.environ.get("SILEX_PLE", f"{mdir}/Qwen4-35B-A3B-PLE-Q8_0.gguf"),
-        "--stdin",
-    ]
+    trunk_path = os.environ.get("SILEX_TRUNK", f"{mdir}/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf")
+    ple_path   = os.environ.get("SILEX_PLE", f"{mdir}/Qwen4-35B-A3B-PLE-Q8_0.gguf")
+    if engine_mode == "1gpu":
+        cmd = [
+            "./build/test_m5_1gpu",
+            "--gpu-id", str(gpu_id),
+            "--trunk", trunk_path,
+            "--ple", ple_path,
+            "--stdin",
+        ]
+    else:
+        cmd = [
+            "./build/test_m1_parity",
+            trunk_path,
+            ple_path,
+            "--stdin",
+        ]
     p = subprocess.run(cmd, input="\n".join(lines) + "\n", capture_output=True, text=True, check=True)
     if p.stderr:
         print("STDERR:", p.stderr, file=sys.stderr)
@@ -182,7 +207,7 @@ def main():
     our_gen = {}
     gen_tps = []
     for line in p.stdout.splitlines():
-        if line.startswith("[silex]"):
+        if line.startswith("[silex"):
             print(line)
         elif line.startswith("TF "):
             parts = line.split()
@@ -204,18 +229,21 @@ def main():
             our_gen[pid] = tok.decode(gids).strip()
             gen_tps.append(tps)
 
-    git_commit = "unknown"
-    try:
-        git_commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
-    except Exception:
-        pass
+    git_commit = git_commit_arg or os.environ.get("GIT_COMMIT", "unknown")
+    if git_commit == "unknown":
+        try:
+            git_commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+        except Exception:
+            pass
     report = {
         "_meta": {
             "git_commit": git_commit,
+            "engine": engine_mode,
+            "gpu_id": gpu_id if engine_mode == "1gpu" else "0,1",
             "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "silex_env": {k: v for k, v in sorted(os.environ.items()) if k.startswith("SILEX_")},
         },
-        "trunk": os.path.basename(cmd[1]),
+        "trunk": os.path.basename(trunk_path),
         "mean_raw_t1_tok_s": round(sum(gen_tps) / len(gen_tps), 2) if gen_tps else 0.0,
         "raw_t1_per_prompt": [round(x, 2) for x in gen_tps],
         "comparisons": {},
