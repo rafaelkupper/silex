@@ -1842,7 +1842,7 @@ static __global__ void k_moe_topk8_and_group_t8(
     int      rank = 0,
     int      sh_lo = 256,
     int      sh_hi = 0,
-    int      g1_wt_pct = 108
+    int      g1_wt_pct = 100
 ) {
     __shared__ int32_t  s_gcnt[256];
     __shared__ uint8_t  s_owner[256];

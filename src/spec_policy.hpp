@@ -58,7 +58,9 @@ public:
 
     // Choose draft length k in [1 .. max_k] using p7[0..6].
     // Only p7[0..k-1] (or p7[0..k] at the stopping boundary) is inspected.
-    int choose_k(const float* p7, int max_k, bool greedy, bool adaptive = true) const {
+    // When deterministic=true (explicit caller seed), uses fixed wall-clock-independent
+    // timings so same-seed runs consume the RNG identically.
+    int choose_k(const float* p7, int max_k, bool greedy, bool adaptive = true, bool deterministic = false) const {
         int k_cap = std::min(7, max_k);
         if (!adaptive || k_cap < 7) return k_cap;
 
@@ -83,6 +85,8 @@ public:
         }
 
         // Strict stop-at-first-peak OPTK (0-KL exact filtration stopping time):
+        const float active_dr = deterministic ? static_dr_ms_ : dr_ms_;
+        const auto& active_vr = deterministic ? static_vr_ms_ : vr_ms_;
         const int min_k = std::clamp(cfg_.min_k, 1, k_cap);
         float surv = 1.0f;
         float etok = 1.0f;
@@ -93,7 +97,7 @@ public:
             surv *= (cfg_.gamma == 1.0f) ? pi : std::pow(pi, cfg_.gamma);
             etok += surv;
             if (kk >= min_k) {
-                const float denom = std::max(0.05f, dr_ms_ + vr_ms_[kk + 1]);
+                const float denom = std::max(0.05f, active_dr + active_vr[kk + 1]);
                 const float rate  = etok / denom;
                 if (prev_rate >= 0.0f && rate <= prev_rate) {
                     break; // stop immediately at first peak
@@ -105,8 +109,10 @@ public:
         return chosen_k;
     }
 
-    // Online EMA latency calibration (hardware-agnostic self-tuning).
+    // Online EMA latency calibration with periodic stale-arm decay (prevents lockout
+    // if an unvisited verify length T had a transient latency spike).
     void observe(int verify_T, float measured_dr_ms, float measured_vr_ms) {
+        step_count_++;
         if (measured_dr_ms > 0.05f && measured_dr_ms < 200.0f && cfg_.dr_ms_override <= 0.0f) {
             if (!dr_seen_) {
                 dr_ms_ = measured_dr_ms;
@@ -117,18 +123,37 @@ public:
             }
         }
         if (verify_T >= 2 && verify_T <= 8 && measured_vr_ms > 0.1f && measured_vr_ms < 500.0f && !cfg_.vr_ms_fixed) {
+            const float obs_scale = measured_vr_ms / std::max(0.1f, prior_ratio(verify_T));
             if (!any_vr_seen_) {
-                // Anchor the entire relative scaling curve to this GPU's actual latency on first sample!
-                const float scale = measured_vr_ms / std::max(0.1f, prior_ratio(verify_T));
-                for (int t = 1; t <= 8; ++t) vr_ms_[t] = scale * prior_ratio(t);
+                base_scale_ema_ = obs_scale;
+                for (int t = 1; t <= 8; ++t) vr_ms_[t] = base_scale_ema_ * prior_ratio(t);
                 any_vr_seen_ = true;
                 vr_seen_[verify_T] = true;
-            } else if (!vr_seen_[verify_T]) {
-                vr_ms_[verify_T] = 0.50f * vr_ms_[verify_T] + 0.50f * measured_vr_ms;
-                vr_seen_[verify_T] = true;
+                vr_last_seen_[verify_T] = step_count_;
             } else {
-                const float clamped = std::clamp(measured_vr_ms, vr_ms_[verify_T] * 0.4f, vr_ms_[verify_T] * 2.5f);
-                vr_ms_[verify_T] = 0.92f * vr_ms_[verify_T] + 0.08f * clamped;
+                const float clamped_scale = std::clamp(obs_scale, base_scale_ema_ * 0.5f, base_scale_ema_ * 2.0f);
+                base_scale_ema_ = 0.95f * base_scale_ema_ + 0.05f * clamped_scale;
+                if (!vr_seen_[verify_T]) {
+                    vr_ms_[verify_T] = 0.50f * vr_ms_[verify_T] + 0.50f * measured_vr_ms;
+                    vr_seen_[verify_T] = true;
+                } else {
+                    const float clamped = std::clamp(measured_vr_ms, vr_ms_[verify_T] * 0.4f, vr_ms_[verify_T] * 2.5f);
+                    vr_ms_[verify_T] = 0.92f * vr_ms_[verify_T] + 0.08f * clamped;
+                }
+                vr_last_seen_[verify_T] = step_count_;
+
+                // Periodic stale-arm exploration: gently pull unvisited high estimates back
+                // toward the hardware-anchored prior so no verify length T can starve forever.
+                if ((step_count_ & 31ULL) == 0ULL) {
+                    for (int t = 2; t <= 8; ++t) {
+                        if (step_count_ - vr_last_seen_[t] >= 64ULL) {
+                            const float anchored = base_scale_ema_ * prior_ratio(t);
+                            if (vr_ms_[t] > anchored) {
+                                vr_ms_[t] = 0.85f * vr_ms_[t] + 0.15f * anchored;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -141,11 +166,16 @@ private:
     bool is_q4_moe_  = true;
     Config cfg_{};
 
-    float dr_ms_ = 1.0f;
+    float static_dr_ms_ = 1.15f;
+    std::array<float, 9> static_vr_ms_{};
+    float dr_ms_ = 1.15f;
     std::array<float, 9> vr_ms_{};
+    float base_scale_ema_ = 5.5f;
     bool dr_seen_ = false;
     bool any_vr_seen_ = false;
+    uint64_t step_count_ = 0;
     std::array<bool, 9> vr_seen_{};
+    std::array<uint64_t, 9> vr_last_seen_{};
 
     // Dimensionless scaling ratios relative to T=1 verify latency (anchored on first step).
     float prior_ratio(int T) const {
@@ -158,16 +188,21 @@ private:
     void reset_timings() {
         dr_seen_ = false;
         any_vr_seen_ = false;
+        step_count_ = 0;
         vr_seen_.fill(false);
+        vr_last_seen_.fill(0);
 
         const float init_base_vr = is_q4_moe_ ? 5.5f : 7.5f;
-        dr_ms_ = (cfg_.dr_ms_override > 0.0f) ? cfg_.dr_ms_override : 1.15f;
+        base_scale_ema_ = init_base_vr;
+        static_dr_ms_ = (cfg_.dr_ms_override > 0.0f) ? cfg_.dr_ms_override : 1.15f;
+        dr_ms_ = static_dr_ms_;
         if (cfg_.vr_ms_fixed) {
-            vr_ms_ = cfg_.vr_ms_override;
+            static_vr_ms_ = cfg_.vr_ms_override;
         } else {
-            vr_ms_[0] = 0.0f;
-            for (int t = 1; t <= 8; ++t) vr_ms_[t] = init_base_vr * prior_ratio(t);
+            static_vr_ms_[0] = 0.0f;
+            for (int t = 1; t <= 8; ++t) static_vr_ms_[t] = init_base_vr * prior_ratio(t);
         }
+        vr_ms_ = static_vr_ms_;
     }
 
     void load_env_config() {

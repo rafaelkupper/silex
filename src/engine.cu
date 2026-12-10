@@ -960,14 +960,15 @@ void Qwen4Engine::record_batch_rank(
                     k_qsa_idx_prep_qk_batch<<<dim3(5, T), 128, 0, s.comp_s>>>(
                         s.b_idx_qk_out, lw.idx_q_norm, lw.idx_k_norm, s.b_idx_q_qs, s.b_idx_q_d,
                         idx_k_buf, &s.d_bpkt->pos, Qwen4Config::kRmsEps, Qwen4Config::kRopeBase);
-                    if (commit_state_now) {
+                    if (commit_immediately) {
                         // Commit chunk's completed 4-tok indexer blocks BEFORE scoring so prefill
-                        // scores every non-local block identically to 1-tok decode (zero chunk-alignment drift)!
+                        // (including Looped T=2 pass 1, which preserves k_tail via update_tail=false)
+                        // scores every non-local block identically to 1-tok decode!
                         k_qsa_idx_commit_kpool<<<1, 128, 0, s.comp_s>>>(
                             idx_k_buf, s.idx_k_tail[qi], s.idx_k_pool_qs[qi], s.idx_k_pool_d[qi],
-                            s.d_page_table, &s.d_bpkt->pos, 0, T);
+                            s.d_page_table, &s.d_bpkt->pos, 0, T, /*update_tail=*/commit_state_now);
                     }
-                    const int committed_add = commit_state_now ? T : 0;
+                    const int committed_add = commit_immediately ? T : 0;
                     for (int qoff = 0; qoff < T; qoff += 64) {
                         int nq = std::min(64, T - qoff);
                         k_qsa_idx_score_blocks<<<dim3((s.max_idx_blocks + 255) / 256, (nq + 7) / 8), 256, 0, s.comp_s>>>(
@@ -1685,7 +1686,7 @@ std::vector<int32_t> Qwen4Engine::generate_speculative(
                                  st_[0].b_lm_logits, st_[1].b_lm_logits, d7, p7,
                                  greedy ? nullptr : &sp, greedy ? nullptr : &rng, greedy ? nullptr : q7);
             has_draft_q = (!greedy && q7[0].n > 0);
-            int k = spec_policy_.choose_k(p7, max_k, greedy, adaptive_dflash);
+            int k = spec_policy_.choose_k(p7, max_k, greedy, adaptive_dflash, sp.explicit_seed);
             draft_toks.assign(d7, d7 + k);
             stats.dflash2_steps++;
             used_dflash2 = true;
@@ -1947,7 +1948,7 @@ std::vector<int32_t> Qwen4Engine::step_slot0_speculative(
                              st_[0].b_lm_logits, st_[1].b_lm_logits, d7, p7,
                              greedy ? nullptr : &sp, greedy ? nullptr : &rng, greedy ? nullptr : q7);
         has_draft_q = (!greedy && q7[0].n > 0);
-        int k = spec_policy_.choose_k(p7, max_k, greedy, /*adaptive=*/true);
+        int k = spec_policy_.choose_k(p7, max_k, greedy, /*adaptive=*/true, sp.explicit_seed);
         draft_toks.assign(d7, d7 + k);
         if (stats) stats->dflash2_steps++;
         used_dflash2 = true;
@@ -2163,11 +2164,15 @@ void Qwen4Engine::record_ragged_rank(int r, int B, bool need_sampling_stats, flo
         k_gemm_q8_dp4a_t8<4, 2048><<<dim3(256 / 4, ny), 128, 0, s.comp_s>>>(
             lw.ffn_gate_inp_q8, s.b_cur_qs, s.b_cur_d, s.b_moe_logits, 256, B);
         if (B <= 8) {
+            const int ep_g1_wt = []() {
+                const char* e = std::getenv("SILEX_EP_G1_WT");
+                return (e && *e) ? std::atoi(e) : 100;
+            }();
             k_moe_topk8_and_group_t8<<<1, 256, 0, s.comp_s>>>(
                 s.b_moe_logits, B, gm.exp_base, gm.exp_count,
                 s.b_moe_local_e, s.b_moe_local_w, s.b_moe_n_local,
                 s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_tok, s.b_moe_slot2pair,
-                nullptr, nullptr, r, gm.ep_sh_lo, gm.ep_sh_hi, 108);
+                nullptr, nullptr, r, gm.ep_sh_lo, gm.ep_sh_hi, ep_g1_wt);
         } else {
             k_moe_router_topk8_batch<<<B, 32, 0, s.comp_s>>>(
                 s.b_moe_logits, s.b_moe_local_e, s.b_moe_local_w, s.b_moe_n_local,

@@ -2394,7 +2394,7 @@ std::vector<int32_t> Qwen4Engine1GPU::generate_speculative(
                                       greedy ? nullptr : &sp, greedy ? nullptr : &rng, greedy ? nullptr : q7,
                                       model_->lm_head_q6k);
             has_draft_q = (!greedy && q7[0].n > 0);
-            int k = spec_policy_.choose_k(p7, max_k, greedy, /*adaptive=*/true);
+            int k = spec_policy_.choose_k(p7, max_k, greedy, /*adaptive=*/true, sp.explicit_seed);
             draft_toks.assign(d7, d7 + k);
             stats.dflash2_steps++;
             used_dflash2 = true;
@@ -2650,7 +2650,7 @@ std::vector<int32_t> Qwen4Engine1GPU::step_slot0_speculative(
                                   greedy ? nullptr : &sp, greedy ? nullptr : &rng, greedy ? nullptr : q7,
                                   model_->lm_head_q6k);
         has_draft_q = (!greedy && q7[0].n > 0);
-        int k = spec_policy_.choose_k(p7, max_k, greedy, /*adaptive=*/true);
+        int k = spec_policy_.choose_k(p7, max_k, greedy, /*adaptive=*/true, sp.explicit_seed);
         draft_toks.assign(d7, d7 + k);
         if (stats) stats->dflash2_steps++;
         used_dflash2 = true;

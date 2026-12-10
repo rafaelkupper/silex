@@ -9,11 +9,12 @@
 namespace q4 {
 
 struct SamplingParams {
-    float    temperature = 0.0f; // 0.0 => exact greedy argmax
-    float    top_p       = 1.0f;
-    float    min_p       = 0.0f;
-    int      top_k       = 0;    // 0 => disabled (capped at 256 in fast sharded path)
-    uint64_t seed        = 42;
+    float    temperature   = 0.0f; // 0.0 => exact greedy argmax
+    float    top_p         = 1.0f;
+    float    min_p         = 0.0f;
+    int      top_k         = 0;    // 0 => disabled (capped at 256 in fast sharded path)
+    uint64_t seed          = 42;
+    bool     explicit_seed = false; // true => deterministic draft-length timings (bit-reproducible on Q8_0)
 };
 
 // Deterministic fast PRNG (SplitMix64) -> uniform float in [0, 1)

@@ -364,7 +364,8 @@ static __global__ void k_qsa_idx_commit_kpool(
     const int32_t* __restrict__ page_tbl,   // [max_pages]
     const int32_t* __restrict__ pos0_ptr,   // if non-null reads *pos0_ptr (Graph safe!), else uses pos0_imm
     int pos0_imm,
-    int n_commit
+    int n_commit,
+    bool update_tail = true
 ) {
     const int d    = threadIdx.x; // 0..127
     const int wid  = d >> 5;      // 0..3
@@ -391,9 +392,11 @@ static __global__ void k_qsa_idx_commit_kpool(
                               k_pool_d + phys_blk * 4 + wid, lane);
         }
     }
-    k_tail[0 * 128 + d] = t0;
-    k_tail[1 * 128 + d] = t1;
-    k_tail[2 * 128 + d] = t2;
+    if (update_tail) {
+        k_tail[0 * 128 + d] = t0;
+        k_tail[1 * 128 + d] = t1;
+        k_tail[2 * 128 + d] = t2;
+    }
 }
 
 // Score ALL completed 4-token blocks b = 0 .. n_blocks-1 for up to 8 queries per CTA (8x less K-pool DRAM BW!)
