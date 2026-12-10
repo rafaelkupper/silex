@@ -409,10 +409,11 @@ static __global__ void k_qsa_idx_score_blocks(
     float* __restrict__ block_scores,       // [nq, max_blocks]
     int max_blocks,
     int nq,
-    int q_offset = 0
+    int q_offset = 0,
+    int committed_add = 0
 ) {
     const int pos0 = *pos0_ptr;
-    const int base_blocks = pos0 >> 2;
+    const int base_blocks = (pos0 + committed_add) >> 2;
     const int max_n_blocks = (pos0 + q_offset + nq - 1) >> 2;
     if (max_n_blocks <= kIdxTopBlocks) return; // Dense attention path for all queries!
     if (blockIdx.x * 256 >= max_n_blocks) return; // Skip out-of-range CTAs BEFORE loading 4 KB shared mem!

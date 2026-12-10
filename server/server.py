@@ -670,7 +670,10 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
             try:
                 body = json.loads(self.rfile.read(clen).decode("utf-8"))
             except Exception as e:
-                self._send_json(400, {"error": f"invalid JSON body: {e}"})
+                self._send_json(400, {"error": {"message": f"invalid JSON body: {e}", "type": "invalid_request_error"}})
+                return
+            if not isinstance(body, dict):
+                self._send_json(400, {"error": {"message": "request body must be a JSON object", "type": "invalid_request_error"}})
                 return
 
             messages = body.get("messages", [])
@@ -707,21 +710,65 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                 self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
                 return
 
-            stream   = bool(body.get("stream", False))
-            max_toks = int(body.get("max_tokens") or body.get("max_completion_tokens") or 32768)
-            temp     = float(body.get("temperature", 0.0))
-            top_p    = float(body.get("top_p", 0.95))
-            min_p    = float(body.get("min_p", 0.05 if temp > 0 else 0.0))
-            top_k    = int(body.get("top_k", 0) or 0)
-            seed     = resolve_seed(body)
+            stream = bool(body.get("stream", False))
+            try:
+                raw_max = body.get("max_tokens")
+                if raw_max is None:
+                    raw_max = body.get("max_completion_tokens")
+                if isinstance(raw_max, bool):
+                    raise ValueError("max_tokens must be an integer")
+                max_toks = int(raw_max) if raw_max is not None else 32768
+                if max_toks < 1:
+                    raise ValueError("max_tokens must be >= 1")
 
-            effort = str(body.get("reasoning_effort", "")).lower()
-            if not effort:
-                en_think = body.get("enable_thinking")
-                if en_think is None and isinstance(body.get("chat_template_kwargs"), dict):
-                    en_think = body["chat_template_kwargs"].get("enable_thinking")
-                effort = "medium" if en_think else "off"
-            loop_passes = int(body.get("loop_passes", 2 if effort != "off" else 1))
+                raw_temp = body.get("temperature", 0.0)
+                if isinstance(raw_temp, bool):
+                    raise ValueError("temperature must be a number")
+                temp = float(raw_temp)
+                if not (0.0 <= temp < 100.0):
+                    raise ValueError("temperature must be finite and >= 0")
+
+                raw_top_p = body.get("top_p", 0.95)
+                if isinstance(raw_top_p, bool):
+                    raise ValueError("top_p must be a number")
+                top_p = float(raw_top_p)
+                if not (0.0 < top_p <= 1.0):
+                    raise ValueError("top_p must be in (0, 1]")
+
+                raw_min_p = body.get("min_p", 0.05 if temp > 0 else 0.0)
+                if isinstance(raw_min_p, bool):
+                    raise ValueError("min_p must be a number")
+                min_p = float(raw_min_p)
+                if not (0.0 <= min_p <= 1.0):
+                    raise ValueError("min_p must be in [0, 1]")
+
+                raw_top_k = body.get("top_k", 0)
+                if isinstance(raw_top_k, bool):
+                    raise ValueError("top_k must be an integer")
+                top_k = int(raw_top_k or 0)
+                if top_k < 0:
+                    raise ValueError("top_k must be >= 0")
+
+                if isinstance(body.get("seed"), bool):
+                    raise ValueError("seed must be an integer")
+                seed = resolve_seed(body)
+
+                effort = str(body.get("reasoning_effort", "")).lower()
+                if not effort:
+                    en_think = body.get("enable_thinking")
+                    if en_think is None and isinstance(body.get("chat_template_kwargs"), dict):
+                        en_think = body["chat_template_kwargs"].get("enable_thinking")
+                    effort = "medium" if en_think else "off"
+
+                raw_lp = body.get("loop_passes", 2 if effort != "off" else 1)
+                if isinstance(raw_lp, bool):
+                    raise ValueError("loop_passes must be an integer")
+                loop_passes = int(raw_lp)
+                if loop_passes < 1:
+                    raise ValueError("loop_passes must be >= 1")
+            except (TypeError, ValueError) as e:
+                self._send_json(400, {"error": {"message": f"invalid request parameter: {e}", "type": "invalid_request_error"}})
+                return
 
             cleanup_path: Path | None = None
             try:

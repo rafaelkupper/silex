@@ -967,7 +967,7 @@ bool DFlash2Drafter::load(const std::string& pack_path, const Qwen4Model& target
     if (!load_impl(pack_path, /*dev_id=*/0, /*single_gpu=*/false, h_mask, err)) return false;
 
     const char* env_v = std::getenv("SILEX_DF2_VOCAB");
-    int req_v = (env_v && *env_v) ? std::atoi(env_v) : 65536;
+    int req_v = (env_v && *env_v) ? std::atoi(env_v) : 0; // 0 = full 248,320 vocab by default (set 65536 for English/code profile)
     if (req_v > 0) {
         draft_vocab_g0_ = std::min(req_v, target_model.gpu[0].lm_rows);
     } else {
@@ -979,7 +979,7 @@ bool DFlash2Drafter::load(const std::string& pack_path, const Qwen4Model& target
 bool DFlash2Drafter::load_1gpu(const std::string& pack_path, int dev_id, const float* mask_emb_f32, std::string& err) {
     if (!load_impl(pack_path, dev_id, /*single_gpu=*/true, mask_emb_f32, err)) return false;
     const char* env_v = std::getenv("SILEX_DF2_VOCAB");
-    int req_v = (env_v && *env_v) ? std::atoi(env_v) : 65536;
+    int req_v = (env_v && *env_v) ? std::atoi(env_v) : 0; // 0 = full 248,320 vocab by default (set 65536 for English/code profile)
     draft_vocab_g0_ = (req_v > 0) ? std::min(req_v, Qwen4Config::kVocab) : 0;
     return true;
 }

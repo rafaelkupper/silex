@@ -8,6 +8,7 @@
 #include "quant_host.hpp"
 #include "quant_soa.cuh"
 #include "sampler.hpp"
+#include "spec_policy.hpp"
 #include "suffix_drafter.hpp"
 #include <cstdint>
 #include <functional>
@@ -272,6 +273,7 @@ private:
 
     DFlash2Drafter dflash2_;
     SuffixDrafter  suffix_;
+    SpecDraftPolicy spec_policy_;
     float*         d_taps_ = nullptr; // [64, 5 * 2048]
 
     // Packets

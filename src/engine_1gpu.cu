@@ -1096,6 +1096,7 @@ bool Qwen4Model1GPU::load(
     add_raw(t_oh_n->data, t_oh_n->nbytes, &out_hc_norm);
     add_q8_tensor(t_oh_d, 256, 8192, &out_hc_down);
     if (is_q6k_hc && t_oh_u->type == GgmlType::Q6_K) {
+        if (!check_gguf_q6k_rows(t_oh_u, 0, 8192, 256, err)) return false;
         add_q6k(8192, 256, &out_hc_up_q6k, [t_oh_u](uint8_t* qs, uint2* qh, uint32_t* d2) {
             const BlockQ6_K* src = reinterpret_cast<const BlockQ6_K*>(t_oh_u->data);
             for (int dim = 0; dim < 2048; ++dim) {
@@ -1122,6 +1123,7 @@ bool Qwen4Model1GPU::load(
         });
     }
     if (is_q6k_lm) {
+        if (!check_gguf_q6k_rows(t_out, 0, Qwen4Config::kVocab, 2048, err)) return false;
         add_q6k(Qwen4Config::kVocab, 2048, &lm_head_q6k, [t_out](uint8_t* qs, uint2* qh, uint32_t* d2) {
             const BlockQ6_K* src = reinterpret_cast<const BlockQ6_K*>(t_out->data);
             std::thread workers[8];
@@ -1158,6 +1160,7 @@ bool Qwen4Model1GPU::load(
                 convert_gguf_rows_to_soa_q8(ti, 0, 4,   8192, qs + 256ULL * 8192, d + 256ULL * 256);
             });
             if (is_q6k_hc && tu->type == GgmlType::Q6_K) {
+                if (!check_gguf_q6k_rows(tu, 0, 8192, 256, err)) return false;
                 add_q6k(8192, 256, up_q6k_d, [tu](uint8_t* qs, uint2* qh, uint32_t* d2) {
                     const BlockQ6_K* src = reinterpret_cast<const BlockQ6_K*>(tu->data);
                     for (int dim = 0; dim < 2048; ++dim) {
@@ -1496,6 +1499,7 @@ void Qwen4Model1GPU::lookup_ple_embd(int32_t tok_cur, int32_t tok_prev1, int32_t
 
 bool Qwen4Engine1GPU::init(Qwen4Model1GPU* model, int max_seq, bool use_graphs, int max_slots) {
     model_ = model;
+    spec_policy_.configure(/*single_gpu=*/true, /*is_q4_moe=*/true);
     dev_id_ = model->dev_id;
     max_seq_ = max_seq;
     max_pages_ = (max_seq + kKvPageSize - 1) / kKvPageSize;
@@ -1903,12 +1907,18 @@ void Qwen4Engine1GPU::record_batch(
                     k_qsa_idx_prep_qk_batch<<<dim3(5, T), 128, 0, stream_>>>(
                         b_idx_qk_out_, lw.idx_q_norm, lw.idx_k_norm, b_idx_q_qs_, b_idx_q_d_,
                         idx_k_buf, &d_pkt_->pos, Qwen4Config::kRmsEps, Qwen4Config::kRopeBase);
+                    if (commit_immediately) {
+                        k_qsa_idx_commit_kpool<<<1, 128, 0, stream_>>>(
+                            idx_k_buf, idx_k_tail_[qi], idx_k_pool_qs_[qi], idx_k_pool_d_[qi],
+                            d_page_table_, &d_pkt_->pos, 0, T);
+                    }
+                    const int committed_add = commit_immediately ? T : 0;
                     for (int qoff = 0; qoff < T; qoff += 64) {
                         int nq = std::min(64, T - qoff);
                         k_qsa_idx_score_blocks<<<dim3((max_idx_blocks_ + 255) / 256, (nq + 7) / 8), 256, 0, stream_>>>(
                             b_idx_q_qs_ + size_t(qoff) * 512, b_idx_q_d_ + size_t(qoff) * 16,
                             idx_k_pool_qs_[qi], idx_k_pool_d_[qi], d_page_table_, &d_pkt_->pos,
-                            b_idx_scores_, max_idx_blocks_, nq, qoff);
+                            b_idx_scores_, max_idx_blocks_, nq, qoff, committed_add);
                         k_qsa_idx_select_top512<<<nq, 512, 0, stream_>>>(
                             b_idx_scores_, &d_pkt_->pos, b_idx_sel_blocks_ + size_t(qoff) * kIdxTopBlocks,
                             max_idx_blocks_, qoff);
@@ -1930,7 +1940,7 @@ void Qwen4Engine1GPU::record_batch(
                 k_qsa_flash_reduce_gated_quant_tp1<kQsaSplitK><<<dim3(16, T), 256, 0, stream_>>>(
                     b_qsa_split_acc_, b_qsa_split_m_, b_qsa_split_l_, b_qsa_gate_, b_attn_in_qs_, b_attn_in_d_);
             }
-            if (commit_immediately && max_seq_ > 2048) {
+            if (commit_immediately && max_seq_ > 2048 && T <= 8) {
                 k_qsa_idx_commit_kpool<<<1, 128, 0, stream_>>>(
                     idx_k_buf, idx_k_tail_[qi], idx_k_pool_qs_[qi], idx_k_pool_d_[qi],
                     d_page_table_, &d_pkt_->pos, 0, T);
@@ -2013,7 +2023,7 @@ void Qwen4Engine1GPU::record_batch(
             k_shexp_gu_f32_exact<TB><<<128, 128, 0, stream_>>>(
                 lw.ffn_gate_up_shexp, lw.ffn_gate_inp_shexp, b_cur_, b_cur_qs_, b_cur_d_,
                 b_qsa_qkv_, b_shexp_gate_s_);
-            k_shexp_down_direct_f32_exact<TB><<<256, 128, 0, stream_>>>(
+            k_shexp_down_q8_dp4a<TB><<<256, 128, 0, stream_>>>(
                 lw.ffn_down_shexp, b_qsa_qkv_, b_shexp_gate_s_, b_shexp_out_f_);
         })) {
             k_shexp_batch_gate_up_quant_dp4a<<<dim3(16, T), 256, 0, stream_>>>(
@@ -2369,8 +2379,9 @@ std::vector<int32_t> Qwen4Engine1GPU::generate_speculative(
 
         auto dr0 = std::chrono::steady_clock::now();
         std::vector<int32_t> draft_toks;
+        bool used_dflash2 = false;
         if (use_suffix && max_k >= 2) {
-            draft_toks = suffix_.draft(max_k, (use_dflash2 && dflash2_.is_loaded()) ? 8 : 4);
+            draft_toks = suffix_.draft(max_k, spec_policy_.suffix_min_match(use_dflash2 && dflash2_.is_loaded()));
             if (!draft_toks.empty()) stats.suffix_steps++;
         }
         DraftDist q7[7];
@@ -2383,45 +2394,13 @@ std::vector<int32_t> Qwen4Engine1GPU::generate_speculative(
                                       greedy ? nullptr : &sp, greedy ? nullptr : &rng, greedy ? nullptr : q7,
                                       model_->lm_head_q6k);
             has_draft_q = (!greedy && q7[0].n > 0);
-            int k = std::min(7, max_k);
-            if (k == 7) {
-                static int   env_optk  = []() { const char* e = std::getenv("SILEX_OPTK");  return (e && *e) ? std::atoi(e) : -1; }();
-                static float env_gamma = []() { const char* e = std::getenv("SILEX_GAMMA"); return (e && *e) ? std::strtof(e, nullptr) : 1.35f; }();
-                static int   env_mink  = []() { const char* e = std::getenv("SILEX_MINK");  return (e && *e) ? std::atoi(e) : 1; }();
-                static float env_th3   = []() { const char* e = std::getenv("SILEX_TH3");   return (e && *e) ? std::strtof(e, nullptr) : -1.0f; }();
-                static float env_th5   = []() { const char* e = std::getenv("SILEX_TH5");   return (e && *e) ? std::strtof(e, nullptr) : -1.0f; }();
-                const bool use_optk = (env_optk >= 0) ? (env_optk != 0) : (!greedy && env_th3 < 0.0f && env_th5 < 0.0f);
-                if (!use_optk) {
-                    float c3 = p7[0] * p7[1] * p7[2];
-                    float c5 = c3 * p7[3] * p7[4];
-                    const float th3 = (env_th3 >= 0.0f) ? env_th3 : 0.12f;
-                    const float th5 = (env_th5 >= 0.0f) ? env_th5 : 0.10f;
-                    if (c3 < th3)      k = 3;
-                    else if (c5 < th5) k = 5;
-                    else               k = 7;
-                } else {
-                    static constexpr float kVrMs1GPU[9] = {0.0f, 5.40f, 6.20f, 7.00f, 7.80f, 8.65f, 9.50f, 10.30f, 11.10f};
-                    static float dr_ms = []() { const char* e = std::getenv("SILEX_DR_MS"); return (e && *e) ? std::strtof(e, nullptr) : 1.15f; }();
-                    float best_rate = -1.0f;
-                    int best_k = 3;
-                    float surv = 1.0f;
-                    float etok = 1.0f;
-                    for (int kk = 1; kk <= 7; ++kk) {
-                        float pi = std::clamp(p7[kk - 1], 0.0f, 1.0f);
-                        surv *= (env_gamma == 1.0f) ? pi : std::pow(pi, env_gamma);
-                        etok += surv;
-                        if (kk >= env_mink) {
-                            float rate = etok / (dr_ms + kVrMs1GPU[kk + 1]);
-                            if (rate > best_rate) { best_rate = rate; best_k = kk; }
-                        }
-                    }
-                    k = best_k;
-                }
-            }
+            int k = spec_policy_.choose_k(p7, max_k, greedy, /*adaptive=*/true);
             draft_toks.assign(d7, d7 + k);
             stats.dflash2_steps++;
+            used_dflash2 = true;
         }
-        stats.draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dr0).count();
+        const double step_dr_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dr0).count();
+        stats.draft_ms += step_dr_ms;
 
         // Fast T=1 raw CUDA Graph path when no drafter is active!
         if (draft_toks.empty() && greedy) {
@@ -2465,7 +2444,9 @@ std::vector<int32_t> Qwen4Engine1GPU::generate_speculative(
             dec = SpeculativeSampler::verify_stochastic(pos_dists, draft_toks.data(), nullptr, T, sp, rng,
                                                         has_draft_q ? q7 : nullptr);
         }
-        stats.verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vr0).count();
+        const double step_vr_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vr0).count();
+        stats.verify_ms += step_vr_ms;
+        if (used_dflash2) spec_policy_.observe(T, static_cast<float>(step_dr_ms), static_cast<float>(step_vr_ms));
 
         auto cm0 = std::chrono::steady_clock::now();
         const bool will_continue = (static_cast<int>(gen.size()) + int(dec.accepted_tokens.size()) < max_new_tokens);
@@ -2652,8 +2633,9 @@ std::vector<int32_t> Qwen4Engine1GPU::step_slot0_speculative(
 
     auto dr0 = std::chrono::steady_clock::now();
     std::vector<int32_t> draft_toks;
+    bool used_dflash2 = false;
     if (use_suffix && max_k >= 2) {
-        draft_toks = suffix_.draft(max_k, (use_dflash2 && dflash2_.is_loaded()) ? 8 : 4);
+        draft_toks = suffix_.draft(max_k, spec_policy_.suffix_min_match(use_dflash2 && dflash2_.is_loaded()));
         if (!draft_toks.empty() && stats) stats->suffix_steps++;
     }
     DraftDist q7[7];
@@ -2668,45 +2650,13 @@ std::vector<int32_t> Qwen4Engine1GPU::step_slot0_speculative(
                                   greedy ? nullptr : &sp, greedy ? nullptr : &rng, greedy ? nullptr : q7,
                                   model_->lm_head_q6k);
         has_draft_q = (!greedy && q7[0].n > 0);
-        int k = std::min(7, max_k);
-        if (k == 7) {
-            static int   env_optk  = []() { const char* e = std::getenv("SILEX_OPTK");  return (e && *e) ? std::atoi(e) : -1; }();
-            static float env_gamma = []() { const char* e = std::getenv("SILEX_GAMMA"); return (e && *e) ? std::strtof(e, nullptr) : 1.35f; }();
-            static int   env_mink  = []() { const char* e = std::getenv("SILEX_MINK");  return (e && *e) ? std::atoi(e) : 1; }();
-            static float env_th3   = []() { const char* e = std::getenv("SILEX_TH3");   return (e && *e) ? std::strtof(e, nullptr) : -1.0f; }();
-            static float env_th5   = []() { const char* e = std::getenv("SILEX_TH5");   return (e && *e) ? std::strtof(e, nullptr) : -1.0f; }();
-            const bool use_optk = (env_optk >= 0) ? (env_optk != 0) : (!greedy && env_th3 < 0.0f && env_th5 < 0.0f);
-            if (!use_optk) {
-                float c3 = p7[0] * p7[1] * p7[2];
-                float c5 = c3 * p7[3] * p7[4];
-                const float th3 = (env_th3 >= 0.0f) ? env_th3 : 0.12f;
-                const float th5 = (env_th5 >= 0.0f) ? env_th5 : 0.10f;
-                if (c3 < th3)      k = 3;
-                else if (c5 < th5) k = 5;
-                else               k = 7;
-            } else {
-                static constexpr float kVrMs1GPU[9] = {0.0f, 5.40f, 6.20f, 7.00f, 7.80f, 8.80f, 9.80f, 10.80f, 11.80f};
-                static float dr_ms = []() { const char* e = std::getenv("SILEX_DR_MS"); return (e && *e) ? std::strtof(e, nullptr) : 1.25f; }();
-                float best_rate = -1.0f;
-                int best_k = 3;
-                float surv = 1.0f;
-                float etok = 1.0f;
-                for (int kk = 1; kk <= 7; ++kk) {
-                    float pi = std::clamp(p7[kk - 1], 0.0f, 1.0f);
-                    surv *= (env_gamma == 1.0f) ? pi : std::pow(pi, env_gamma);
-                    etok += surv;
-                    if (kk >= env_mink) {
-                        float rate = etok / (dr_ms + kVrMs1GPU[kk + 1]);
-                        if (rate > best_rate) { best_rate = rate; best_k = kk; }
-                    }
-                }
-                k = best_k;
-            }
-        }
+        int k = spec_policy_.choose_k(p7, max_k, greedy, /*adaptive=*/true);
         draft_toks.assign(d7, d7 + k);
         if (stats) stats->dflash2_steps++;
+        used_dflash2 = true;
     }
-    if (stats) stats->draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dr0).count();
+    const double step_dr_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dr0).count();
+    if (stats) stats->draft_ms += step_dr_ms;
 
     if (draft_toks.empty() && greedy) {
         int32_t nt = step_token(anchor, true);
@@ -2752,7 +2702,9 @@ std::vector<int32_t> Qwen4Engine1GPU::step_slot0_speculative(
         dec = SpeculativeSampler::verify_stochastic(pos_dists, draft_toks.data(), nullptr, T, sp, rng,
                                                     has_draft_q ? q7 : nullptr);
     }
-    if (stats) stats->verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vr0).count();
+    const double step_vr_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vr0).count();
+    if (stats) stats->verify_ms += step_vr_ms;
+    if (used_dflash2) spec_policy_.observe(T, static_cast<float>(step_dr_ms), static_cast<float>(step_vr_ms));
 
     auto cm0 = std::chrono::steady_clock::now();
     const int n_commit = dec.n_draft_accepted + 1;
@@ -2919,7 +2871,7 @@ void Qwen4Engine1GPU::record_ragged(int B, bool need_sampling_stats, float inv_t
             k_shexp_gu_f32_exact<8><<<128, 128, 0, stream_>>>(
                 lw.ffn_gate_up_shexp, lw.ffn_gate_inp_shexp, b_cur_, b_cur_qs_, b_cur_d_,
                 b_qsa_qkv_, b_shexp_gate_s_);
-            k_shexp_down_direct_f32_exact<8><<<256, 128, 0, stream_>>>(
+            k_shexp_down_q8_dp4a<8><<<256, 128, 0, stream_>>>(
                 lw.ffn_down_shexp, b_qsa_qkv_, b_shexp_gate_s_, b_shexp_out_f_);
         } else {
             k_shexp_batch_gate_up_quant_dp4a<<<dim3(16, B), 256, 0, stream_>>>(

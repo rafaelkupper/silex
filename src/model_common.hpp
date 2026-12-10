@@ -140,6 +140,38 @@ inline bool unpack_gguf_rows_to_soa_q8_checked(
     return true;
 }
 
+// Strict bounds + type check for direct Q6_K SOA packing (prevents OOB reads on corrupt GGUF).
+inline bool check_gguf_q6k_rows(
+    const GgufTensor* t,
+    size_t start_row,
+    size_t n_rows,
+    int cols,
+    std::string& err
+) {
+    if (!t || !t->data) {
+        err = "check_gguf_q6k_rows: null tensor";
+        return false;
+    }
+    if (t->type != GgmlType::Q6_K) {
+        err = "check_gguf_q6k_rows: tensor '" + t->name + "' is not Q6_K";
+        return false;
+    }
+    if (cols <= 0 || (cols % 256) != 0) {
+        err = "check_gguf_q6k_rows: cols=" + std::to_string(cols) +
+              " not positive multiple of 256 for '" + t->name + "'";
+        return false;
+    }
+    const uint64_t row_bytes = uint64_t(cols / 256) * uint64_t(sizeof(BlockQ6_K));
+    const uint64_t end_row   = uint64_t(start_row) + uint64_t(n_rows);
+    if (end_row < uint64_t(start_row) || row_bytes == 0 || end_row > t->nbytes / row_bytes) {
+        err = "check_gguf_q6k_rows: tensor '" + t->name + "' too small (" +
+              std::to_string(t->nbytes) + " bytes) for Q6_K rows [" + std::to_string(start_row) +
+              ", " + std::to_string(end_row) + ") x " + std::to_string(cols);
+        return false;
+    }
+    return true;
+}
+
 // Lookup a GGUF tensor and optionally validate its inner dimensions (ne0, ne1).
 inline const GgufTensor* require_gguf_tensor(
     const GgufFile& f,

@@ -42,6 +42,7 @@ struct DaemonActiveReq {
     int max_tokens = 256;
     int prompt_tokens = 0;
     int generated = 0;
+    int reserved_total_pages = 0;
     int loop_passes = 1;
     int32_t eos_id = 248046;
     int32_t anchor = -1;
@@ -278,12 +279,21 @@ void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = st
                 continue;
             }
 
-            // KV page admission reservation: if active requests are running and free KV pages cannot
-            // cover this request's prompt + decode headroom, defer in pending instead of causing OOM!
-            const int prompt_pages  = (prompt_len + Traits::kMaxVerifyT + 64 + 127) / 128;
-            const int headroom_toks = std::min(std::max(1, pr.max_tokens), 512);
-            const int reserve_pages = std::max(prompt_pages, (prompt_len + headroom_toks + 127) / 128);
-            if (!active.empty() && engine.free_kv_pages() < reserve_pages) {
+            // KV page admission reservation: account for BOTH this request's full max_tokens budget
+            // AND the remaining unallocated reservation of all currently active requests so concurrent
+            // high-max_tokens requests (e.g. default max_tokens=32768) cannot overcommit and OOM mid-decode!
+            const int prompt_pages    = (prompt_len + Traits::kMaxVerifyT + 64 + 127) / 128;
+            const int effective_max   = std::clamp(pr.max_tokens, 1, std::max(1, engine.max_seq() - prompt_len));
+            const int full_req_pages  = std::max(prompt_pages, (prompt_len + effective_max + Traits::kMaxVerifyT + 127) / 128);
+            int active_reserved_rem = 0;
+            for (const auto& a : active) {
+                const int alloc_p = (a.prompt_tokens + a.generated + 127) / 128;
+                if (a.reserved_total_pages > alloc_p) {
+                    active_reserved_rem += (a.reserved_total_pages - alloc_p);
+                }
+            }
+            const int avail_unreserved = engine.free_kv_pages() - active_reserved_rem;
+            if (!active.empty() && avail_unreserved < full_req_pages) {
                 std::lock_guard<std::mutex> lk(q_mtx);
                 pending.push_front(std::move(pr));
                 break;
@@ -306,6 +316,7 @@ void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = st
             ar.sid = sid;
             ar.max_tokens = std::max(1, pr.max_tokens);
             ar.prompt_tokens = prompt_len;
+            ar.reserved_total_pages = std::min(full_req_pages, (engine.max_seq() + 127) / 128);
             ar.loop_passes = (pr.loop_passes >= 2 && Traits::has_loop(engine)) ? 2 : 1;
             ar.eos_id = pr.eos_id;
             ar.sp = pr.sp;

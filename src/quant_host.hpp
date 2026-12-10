@@ -286,4 +286,104 @@ inline void quantize_f32_row_to_q8_soa(
     }
 }
 
+// Pure-host Q6_K -> SM86 SOA packer (identical layout to MatQ6_K_SOA):
+//   dst_qs:      [K / 2] bytes (nibble-interleaved low 4 bits per 32-element sub-block)
+//   dst_qh_pair: [K / 32 * 2] uint32_t (packed uint2 {qhx, qhy} high 2 bits per sub-block)
+//   dst_d2:      [K / 32] uint32_t (packed half2 {d*sc0, d*sc1} per 32-element sub-block)
+inline void pack_q6_k_row_soa_host(
+    const BlockQ6_K* src,
+    int K,
+    uint8_t* dst_qs,
+    uint32_t* dst_qh_pair,
+    uint32_t* dst_d2
+) {
+    const int nb = K / 256;
+    for (int b = 0; b < nb; ++b) {
+        const auto& blk = src[b];
+        const float d = fp16_bits_to_f32(blk.d);
+        int8_t q_all[256];
+        float  s_all[16];
+        for (int n = 0; n < 2; ++n) {
+            const uint8_t* ql = blk.ql + n * 64;
+            const uint8_t* qh = blk.qh + n * 32;
+            const int8_t*  sc = blk.scales + n * 8;
+            for (int i = 0; i < 8; ++i) s_all[n * 8 + i] = d * float(sc[i]);
+            for (int l = 0; l < 32; ++l) {
+                q_all[n * 128 + l +  0] = int8_t(((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32);
+                q_all[n * 128 + l + 32] = int8_t(((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32);
+                q_all[n * 128 + l + 64] = int8_t(((ql[l +  0] >> 4)  | (((qh[l] >> 4) & 3) << 4)) - 32);
+                q_all[n * 128 + l + 96] = int8_t(((ql[l + 32] >> 4)  | (((qh[l] >> 6) & 3) << 4)) - 32);
+            }
+        }
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint16_t u0 = f32_to_fp16_bits_host(s_all[ib * 2 + 0]);
+            const uint16_t u1 = f32_to_fp16_bits_host(s_all[ib * 2 + 1]);
+            dst_d2[b * 8 + ib] = uint32_t(u0) | (uint32_t(u1) << 16);
+
+            const int8_t* q = q_all + ib * 32;
+            uint8_t* dq = dst_qs + (b * 8 + ib) * 16;
+            for (int j = 0; j < 16; ++j) {
+                dq[j] = uint8_t((uint8_t(q[j]) & 0xF) | ((uint8_t(q[j + 16]) & 0xF) << 4));
+            }
+            uint32_t qhx = 0, qhy = 0;
+            for (int byte = 0; byte < 4; ++byte) {
+                uint32_t mx = (((uint8_t(q[byte +  0]) >> 4) & 3u) << 4)
+                            | (((uint8_t(q[byte +  4]) >> 4) & 3u) << 6)
+                            | (((uint8_t(q[byte +  8]) >> 4) & 3u) << 0)
+                            | (((uint8_t(q[byte + 12]) >> 4) & 3u) << 2);
+                uint32_t my = (((uint8_t(q[byte + 16]) >> 4) & 3u) << 4)
+                            | (((uint8_t(q[byte + 20]) >> 4) & 3u) << 6)
+                            | (((uint8_t(q[byte + 24]) >> 4) & 3u) << 0)
+                            | (((uint8_t(q[byte + 28]) >> 4) & 3u) << 2);
+                qhx |= (mx << (byte * 8));
+                qhy |= (my << (byte * 8));
+            }
+            dst_qh_pair[(b * 8 + ib) * 2 + 0] = qhx;
+            dst_qh_pair[(b * 8 + ib) * 2 + 1] = qhy;
+        }
+    }
+}
+
+// Host reference unpacker mirroring the GPU k_gemm_q6_k_soa_exact bit unpack + q6_sext4.
+inline void dequant_q6_k_soa_row_host(
+    const uint8_t* src_qs,
+    const uint32_t* src_qh_pair,
+    const uint32_t* src_d2,
+    int K,
+    float* dst
+) {
+    auto sext4 = [](uint32_t w) -> uint32_t {
+        return w | ((w & 0x20202020u) * 6u);
+    };
+    const int nb32 = K / 32;
+    for (int ib = 0; ib < nb32; ++ib) {
+        const float s0 = fp16_bits_to_f32(uint16_t(src_d2[ib] & 0xFFFFu));
+        const float s1 = fp16_bits_to_f32(uint16_t(src_d2[ib] >> 16));
+        const uint32_t qhx = src_qh_pair[ib * 2 + 0];
+        const uint32_t qhy = src_qh_pair[ib * 2 + 1];
+        uint32_t w[4];
+        std::memcpy(w, src_qs + ib * 16, 16);
+
+        uint32_t lo_words[4] = {
+            sext4((w[0] & 0x0F0F0F0Fu) | (qhx & 0x30303030u)),
+            sext4((w[1] & 0x0F0F0F0Fu) | ((qhx >> 2) & 0x30303030u)),
+            sext4((w[2] & 0x0F0F0F0Fu) | ((qhx << 4) & 0x30303030u)),
+            sext4((w[3] & 0x0F0F0F0Fu) | ((qhx << 2) & 0x30303030u)),
+        };
+        uint32_t hi_words[4] = {
+            sext4(((w[0] >> 4) & 0x0F0F0F0Fu) | (qhy & 0x30303030u)),
+            sext4(((w[1] >> 4) & 0x0F0F0F0Fu) | ((qhy >> 2) & 0x30303030u)),
+            sext4(((w[2] >> 4) & 0x0F0F0F0Fu) | ((qhy << 4) & 0x30303030u)),
+            sext4(((w[3] >> 4) & 0x0F0F0F0Fu) | ((qhy << 2) & 0x30303030u)),
+        };
+        int8_t qlo[16], qhi[16];
+        std::memcpy(qlo, lo_words, 16);
+        std::memcpy(qhi, hi_words, 16);
+        for (int j = 0; j < 16; ++j) {
+            dst[ib * 32 + j]      = float(qlo[j]) * s0;
+            dst[ib * 32 + 16 + j] = float(qhi[j]) * s1;
+        }
+    }
+}
+
 } // namespace q4

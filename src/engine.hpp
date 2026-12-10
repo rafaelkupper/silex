@@ -10,6 +10,7 @@
 #include "loop_adapter.hpp"
 #include "model.hpp"
 #include "sampler.hpp"
+#include "spec_policy.hpp"
 #include "suffix_drafter.hpp"
 #include <cstdint>
 #include <string>
@@ -349,6 +350,7 @@ private:
     DFlash2Drafter dflash2_;
     float*         d_taps_gpu0_ = nullptr;
     SuffixDrafter  suffix_;
+    SpecDraftPolicy spec_policy_;
     LoopAdapter    loop_;
 
     // Pinned host staging

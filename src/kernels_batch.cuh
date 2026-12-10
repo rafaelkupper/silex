@@ -2761,7 +2761,7 @@ static __global__ void k_shexp_gu_f32_exact(
 // Shared-Memory Q8_1 DP4A Shared Expert Down (4x faster DP4A vs scalar FP32 FMA, matches T=256 prefill Q8_1!)
 // Launch: grid = 256, block = 128 (4 warps x 2 rows/warp = 8 rows/CTA -> 2048 rows!)
 template <int TB>
-static __global__ void k_shexp_down_direct_f32_exact(
+static __global__ void k_shexp_down_q8_dp4a(
     MatQ8_0 W_down,
     const float* __restrict__ mid_f32,     // [TB, 512]
     const float* __restrict__ scalar_gate, // [TB]

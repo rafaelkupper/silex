@@ -480,6 +480,7 @@ bool Qwen4Model::load(const std::string& trunk_path,
         ab[r].add_raw(t_oh_n->data, t_oh_n->nbytes, &gpu[r].out_hc_norm);
         ab[r].add_q8_tensor(t_oh_d, 0, 256, 8192, &gpu[r].out_hc_down);
         if (is_q6k_hc && t_oh_u->type == GgmlType::Q6_K) {
+            if (!check_gguf_q6k_rows(t_oh_u, 0, 8192, 256, err)) return false;
             ab[r].add_q6k_custom(8192, 256, &gpu[r].out_hc_up_q6k,
                 [t_oh_u](uint8_t* qs, uint2* qh, uint32_t* d2) {
                     const BlockQ6_K* src = reinterpret_cast<const BlockQ6_K*>(t_oh_u->data);
@@ -513,6 +514,7 @@ bool Qwen4Model::load(const std::string& trunk_path,
         if (is_q6k_lm) {
             const size_t r0 = size_t(gpu[r].lm_row_offset);
             const size_t nr = size_t(gpu[r].lm_rows);
+            if (!check_gguf_q6k_rows(t_out, r0, nr, 2048, err)) return false;
             ab[r].add_q6k_custom(nr, 2048, &gpu[r].lm_head_q6k,
                 [t_out, r0, nr](uint8_t* qs, uint2* qh, uint32_t* d2) {
                     const BlockQ6_K* src = reinterpret_cast<const BlockQ6_K*>(t_out->data);
@@ -557,6 +559,7 @@ bool Qwen4Model::load(const std::string& trunk_path,
                     });
                 // Transposed [4, 2048, 256] -> [2048, 4, 256]: native Q6_K SOA when Q6_K (zero requantization!)
                 if (is_q6k_hc && tu->type == GgmlType::Q6_K) {
+                    if (!check_gguf_q6k_rows(tu, 0, 8192, 256, err)) return false;
                     ab[r].add_q6k_custom(8192, 256, up_q6k_dst,
                         [tu](uint8_t* qs, uint2* qh, uint32_t* d2) {
                             const BlockQ6_K* src = reinterpret_cast<const BlockQ6_K*>(tu->data);

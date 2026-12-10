@@ -732,51 +732,8 @@ inline void pack_q6_k_row_soa(
     const BlockQ6_K* src, int K,
     uint8_t* dst_qs, uint2* dst_qh, uint32_t* dst_d2
 ) {
-    const int nb = K / 256;
-    for (int b = 0; b < nb; ++b) {
-        const auto& blk = src[b];
-        const float d = fp16_bits_to_f32(blk.d);
-        int8_t q_all[256];
-        float  s_all[16];
-        for (int n = 0; n < 2; ++n) {
-            const uint8_t* ql = blk.ql + n * 64;
-            const uint8_t* qh = blk.qh + n * 32;
-            const int8_t*  sc = blk.scales + n * 8;
-            for (int i = 0; i < 8; ++i) s_all[n * 8 + i] = d * float(sc[i]);
-            for (int l = 0; l < 32; ++l) {
-                q_all[n * 128 + l +  0] = int8_t(((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32);
-                q_all[n * 128 + l + 32] = int8_t(((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32);
-                q_all[n * 128 + l + 64] = int8_t(((ql[l +  0] >> 4)  | (((qh[l] >> 4) & 3) << 4)) - 32);
-                q_all[n * 128 + l + 96] = int8_t(((ql[l + 32] >> 4)  | (((qh[l] >> 6) & 3) << 4)) - 32);
-            }
-        }
-        for (int ib = 0; ib < 8; ++ib) {
-            __half h0 = __float2half(s_all[ib * 2 + 0]);
-            __half h1 = __float2half(s_all[ib * 2 + 1]);
-            uint16_t u0, u1;
-            std::memcpy(&u0, &h0, 2);
-            std::memcpy(&u1, &h1, 2);
-            dst_d2[b * 8 + ib] = uint32_t(u0) | (uint32_t(u1) << 16);
-
-            const int8_t* q = q_all + ib * 32;
-            uint8_t* dq = dst_qs + (b * 8 + ib) * 16;
-            for (int j = 0; j < 16; ++j) dq[j] = uint8_t((uint8_t(q[j]) & 0xF) | ((uint8_t(q[j + 16]) & 0xF) << 4));
-            uint32_t qhx = 0, qhy = 0;
-            for (int byte = 0; byte < 4; ++byte) {
-                uint32_t mx = (((uint8_t(q[byte +  0]) >> 4) & 3u) << 4)
-                            | (((uint8_t(q[byte +  4]) >> 4) & 3u) << 6)
-                            | (((uint8_t(q[byte +  8]) >> 4) & 3u) << 0)
-                            | (((uint8_t(q[byte + 12]) >> 4) & 3u) << 2);
-                uint32_t my = (((uint8_t(q[byte + 16]) >> 4) & 3u) << 4)
-                            | (((uint8_t(q[byte + 20]) >> 4) & 3u) << 6)
-                            | (((uint8_t(q[byte + 24]) >> 4) & 3u) << 0)
-                            | (((uint8_t(q[byte + 28]) >> 4) & 3u) << 2);
-                qhx |= (mx << (byte * 8));
-                qhy |= (my << (byte * 8));
-            }
-            dst_qh[b * 8 + ib] = make_uint2(qhx, qhy);
-        }
-    }
+    static_assert(sizeof(uint2) == 2 * sizeof(uint32_t), "uint2 must be 2x uint32_t");
+    pack_q6_k_row_soa_host(src, K, dst_qs, reinterpret_cast<uint32_t*>(dst_qh), dst_d2);
 }
 
 __device__ __forceinline__ int q6_sext4(uint32_t w) {
