@@ -1,0 +1,9 @@
+[silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
+[silex] Loaded Q8_0 SOA TP=2/EP=2 (116/140 experts, 0 shared [116..116)) in 14.20 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
+[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
+[REAL-SPARSE-PARITY] TC_prefill vs 1tok_decode (last)   exact_ordered=146/512 | set_overlap=501/512
+[REAL-SPARSE-PARITY] post_prefill vs 1tok_decode (+1)   exact_ordered=235/512 | set_overlap=501/512
+[REAL-SPARSE-PARITY] ragged_B2 vs single_stream (+1)    exact_ordered=315/512 | set_overlap=510/512
+[REAL-SPARSE-PARITY] ragged_B2 deterministic repeat     exact_ordered=512/512 | set_overlap=512/512
+[REAL-SPARSE-PARITY] next_tok: pf_last=548 t1_last=548 | pf_next=62 t1_next=62 rag_next=62 rag_rep=62 (rag_ok=1)
+[PASS] REAL-ENGINE SPARSE PARITY CHECK PASSED!

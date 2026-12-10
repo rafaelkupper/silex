@@ -26,7 +26,7 @@
 | **`1× RTX 3090 · UD-IQ4_XS`** *(`64K` ctx, GPU 0 idle)* | **`314 tok/s`** *(327 peak)* | **`392 tok/s`** *(410 pk · 559 edit)* | **`652` / `646 tok/s`** |
 
 **Engine overview**
-- **Full `qwen4exp` hybrid architecture:** 30 GDN + 10 Sparse Top-512 QSA (unified `<int TP>` kernels across 1-GPU & 2-GPU; deterministic Lightning Indexer verified `0 / 522,240` mismatches across decode/prefill/ragged kernels and `509/512` ragged-vs-solo / `501/512` TC-prefill-vs-1-tok-decode real 40-layer `Q8_0` overlap with identical greedy next tokens) + 4-stream Hyper-Connections + Layer-1 PLE + 256-expert MoE + Looped `T=2` adapter.
+- **Full `qwen4exp` hybrid architecture:** 30 GDN + 10 Sparse Top-512 QSA (unified `<int TP>` kernels across 1-GPU & 2-GPU; deterministic Lightning Indexer verified `0 / 522,240` mismatches across decode/prefill/ragged kernels and `510/512` ragged-vs-solo / `501/512` TC-prefill-vs-1-tok-decode real 40-layer `Q8_0` overlap with identical greedy next tokens) + 4-stream Hyper-Connections + Layer-1 PLE + 256-expert MoE + Looped `T=2` adapter.
 - **Exact speculative decoding (0-KL vs. Silex's own target distribution):** `100%`-graphed `T=2..8` greedy & stochastic verify, exact Leviathan/Chen rejection sampling with missing-mass shortlist certification + full-vocab fallback (host 250K–400K Monte Carlo & GPU FP64-reference verified), DFlash2 Q8 + strict stop-at-first-peak online-EMA `OPTK` + Wide-64 Suffix drafting. *(Engine-to-`llama.cpp` numerical fidelity is measured separately below.)*
 - **Custom SM86 kernels & memory:** Bounds-checked native `Q6_K` `lm_head`, `512`-thread `IQ4_XS` MoE, dynamic EP=2 shared-expert replication (`140` shared experts), lock-free `6.5 µs` PCIe PHB doorbell AllReduce, and `128K–256K` paged `int8` KV cache.
 
