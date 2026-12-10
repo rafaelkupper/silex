@@ -648,7 +648,24 @@ void Qwen4Engine1GPU::reset_sequence() {
     history_.clear();
     suffix_.reset();
     dflash2_.reset();
+    // Rebind slot 0 and restore identity page table + free page pool so single-stream
+    // APIs remain safe even after multi-slot alloc_slot()/prefill_slot()/free_slot().
+    for (int sid = 0; sid < max_slots_; ++sid) {
+        slots_[sid].active = false;
+        slots_[sid].pos = 0;
+        slots_[sid].history.clear();
+        slots_[sid].pages.clear();
+    }
+    free_pages_.resize(static_cast<size_t>(max_pages_));
+    std::vector<int32_t> ident_pages(static_cast<size_t>(max_pages_));
+    for (int p = 0; p < max_pages_; ++p) {
+        ident_pages[static_cast<size_t>(p)] = p;
+        free_pages_[static_cast<size_t>(p)] = max_pages_ - 1 - p;
+    }
+    bind_slot_as_active(0);
     Q4_CUDA_CHECK(cudaSetDevice(dev_id_));
+    Q4_CUDA_CHECK(cudaMemcpyAsync(slot_page_tbl_[0], ident_pages.data(),
+        static_cast<size_t>(max_pages_) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     Q4_CUDA_CHECK(cudaMemsetAsync(ple_hist_, 0, 9 * 8192 * sizeof(float), stream_));
     for (int g = 0; g < 30; ++g) {
         Q4_CUDA_CHECK(cudaMemsetAsync(gdn_conv_[g], 0, 3 * 8192 * sizeof(float), stream_));
