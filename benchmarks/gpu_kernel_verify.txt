@@ -1,3 +1,4 @@
+# test_gpu_sampler_verify | git_commit=a1219ef | git_dirty=0 | timestamp_utc=2026-12-10T20:26:43Z | gpu=1 (NVIDIA GeForce RTX 3090, sm_86)
 [PASS] test_full_vocab_uniform_temp (T=6, worst_se_rel=1.29e-07, certified=2)
 [PASS] test_sharded_2gpu_and_per_pos_inv_temp (T=4, worst_se_rel=1.04e-07)
 [PASS] test_q6k_soa_gpu_kernel_vs_cpu (N=32, K=2048, TB=4, soa_rel=5.77e-09, ggml_rel=1.58e-05, ggml_abs=5.575e-02)
