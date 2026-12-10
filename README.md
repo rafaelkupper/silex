@@ -1,8 +1,33 @@
-# Silex (`silex-sm86-3090`)
+<p align="center">
+  <img src="assets/silex-banner.png" alt="Silex — SM86 CUDA Inference Engine" width="100%" />
+</p>
 
-**Zero-dependency C++20 / CUDA SM86 inference engine for Qwen4-35B-A3B on RTX 3090** — no cuBLAS, no PyTorch, no NCCL.
+<h1 align="center">Silex</h1>
 
-Built from scratch for the `qwen4exp` hybrid architecture (40 layers: 30 Gated DeltaNet + 10 Sparse QSA + 4-stream Hyper-Connections + Layer-1 Per-Layer N-gram Embeddings + 256-expert top-8 MoE) on **Dual RTX 3090 over PCIe 3.0 PHB (no NVLink / no CUDA P2P)** and **Single RTX 3090 (`UD-IQ4_XS`)**.
+<p align="center">
+  <strong>Zero-dependency C++20 / CUDA SM86 inference engine for Qwen4-35B-A3B on RTX 3090</strong><br/>
+  No cuBLAS · No PyTorch · No NCCL · No NVLink
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/2×_RTX_3090_Fresh_Code-511_tok%2Fs-ff7a1a?style=for-the-badge" alt="511 tok/s fresh code" />
+  <img src="https://img.shields.io/badge/1×_RTX_3090_Fresh_Code-380_tok%2Fs-ff7a1a?style=for-the-badge" alt="380 tok/s single 3090" />
+  <img src="https://img.shields.io/badge/16--Slot_Aggregate-1%2C019_tok%2Fs-ff7a1a?style=for-the-badge" alt="1,019 tok/s 16-slot aggregate" />
+  <img src="https://img.shields.io/badge/CUDA_SM86-Zero_Dependencies-18181c?style=for-the-badge" alt="CUDA SM86 Zero Dependencies" />
+  <img src="https://img.shields.io/badge/License-MIT-18181c?style=for-the-badge" alt="MIT License" />
+</p>
+
+> **511 tok/s** fresh C++ code & **1,019 tok/s** 16-concurrent aggregate on **2× RTX 3090 over PCIe 3.0 PHB (no NVLink / no CUDA P2P)** · **380 tok/s** single-stream & **695 tok/s** 16-concurrent on **1× RTX 3090** (leaving GPU 0 100% idle) · Full `qwen4exp` hybrid architecture (30 GDN + 10 Sparse QSA + 4-stream Hyper-Connections + Layer-1 PLE + 256-expert MoE + DFlash2 + Looped `T=2` + `256K` paged `int8` KV).
+
+### Live Demo — `2× RTX 3090` (`UD-IQ4_XS`, Real-Time Unedited Recording)
+
+<video src="assets/silex-demo.mp4" controls muted autoplay loop playsinline width="100%"></video>
+
+*[Direct link: `assets/silex-demo.mp4`](assets/silex-demo.mp4) — Live streaming a thread-safe O(1) Python LRU cache + full pytest suite (`5,113` tokens in `12.88s`, peak `786 tok/s`, sustained `399.7 tok/s` across `5K` tokens, `87 ms` TTFT).*
+
+---
+
+## Decode Speed vs Hardware Cost
 
 ![Silex on Qwen4-35B-A3B Decode Speed vs Hardware Cost](assets/cost-vs-speed-silex-overlay.png)
 *Base chart by [@vinrambone](https://x.com/vinrambone); Silex overlay plotted on the identical 512-token fresh C++ coding benchmark (`strata_code_cpp_512`).*

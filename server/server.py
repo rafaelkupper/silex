@@ -442,14 +442,14 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                     if in_think:
                         pending_think.append(tid)
                         piece = tok.decode(pending_think)
-                        if "\ufffd" in piece and len(pending_think) < 4:
+                        if "\ufffd" in piece and len(pending_think) < 12:
                             continue
                         pending_think.clear()
                         delta = {"reasoning_content": piece}
                     else:
                         pending_content.append(tid)
                         piece = tok.decode(pending_content)
-                        if "\ufffd" in piece and len(pending_content) < 4:
+                        if "\ufffd" in piece and len(pending_content) < 12:
                             continue
                         pending_content.clear()
                         delta = {"content": piece}
