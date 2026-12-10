@@ -1,4 +1,5 @@
 #include "engine_1gpu.hpp"
+#include "sparse_parity_common.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -83,6 +84,8 @@ int main(int argc, char** argv) {
     int max_seq = 65536;
     int gen_len = 160;
     std::string prompt_file;
+    bool sparse_parity = false;
+    std::vector<NamedPrompt> sp_prompts;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -96,6 +99,51 @@ int main(int argc, char** argv) {
         else if (a == "--max-seq") max_seq = std::atoi(next().c_str());
         else if (a == "--gen-len") gen_len = std::atoi(next().c_str());
         else if (a == "--prompt-file") prompt_file = next();
+        else if (a == "--sparse-parity") sparse_parity = true;
+        else if (a == "--sp-prompt") {
+            std::string spec = next();
+            auto colon = spec.find(':');
+            std::string name = (colon != std::string::npos) ? spec.substr(0, colon) : spec;
+            std::string path = (colon != std::string::npos) ? spec.substr(colon + 1) : spec;
+            auto toks = read_i32_bin_file(path);
+            if (toks.empty()) {
+                std::fprintf(stderr, "Failed to read sparse parity prompt: %s\n", path.c_str());
+                return 2;
+            }
+            sp_prompts.push_back({name, std::move(toks)});
+        }
+    }
+
+    if (sparse_parity) {
+        if (sp_prompts.empty()) {
+            sp_prompts.push_back({"synthetic_2560", make_synthetic_prompt(2560)});
+        }
+        int max_plen = 0;
+        for (const auto& p : sp_prompts) max_plen = std::max(max_plen, static_cast<int>(p.tokens.size()));
+        const int sp_max_seq = std::max(8192, (max_plen + 512) * 2);
+        Qwen4Model1GPU model;
+        std::string err;
+        if (!model.load(iq4_path, ple_path, cvec_path, 1.0f, gpu_id, err)) {
+            std::fprintf(stderr, "Model load FAILED: %s\n", err.c_str());
+            return 1;
+        }
+        Qwen4Engine1GPU engine;
+        if (!engine.init(&model, sp_max_seq, /*use_graphs=*/true, /*max_slots=*/2)) {
+            std::fprintf(stderr, "Engine init FAILED\n");
+            return 1;
+        }
+        const bool strict_det = !silex_moe_hw16();
+        int rc = run_sparse_parity_suite(
+            engine, "1gpu", "UD-IQ4_XS", gpu_id, Qwen4Engine1GPU::kMaxChunkT, strict_det, sp_prompts,
+            [&](const int32_t* toks, int n) -> int32_t {
+                return engine.prefill_tokens(toks, n);
+            },
+            [&](int32_t tok, bool compute_logits) -> int32_t {
+                return engine.step_token(tok, compute_logits);
+            });
+        engine.destroy();
+        model.destroy();
+        return rc;
     }
 
     // Step 1 (optional): Verify bit-exact GGML dequant against Q8_0 trunk if --q8-ref is given

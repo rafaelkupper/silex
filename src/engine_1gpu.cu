@@ -537,6 +537,53 @@ bool Qwen4Engine1GPU::init_dflash2(const std::string& pack_path, std::string& er
     return true;
 }
 
+void Qwen4Engine1GPU::debug_read_last_qsa_sel_blocks(int idx, int32_t out_512[kIdxTopBlocks]) const {
+    if (idx < 0 || idx >= kMaxChunkT || !b_idx_sel_blocks_) return;
+    Q4_CUDA_CHECK(cudaSetDevice(dev_id_));
+    Q4_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    Q4_CUDA_CHECK(cudaMemcpy(
+        out_512,
+        b_idx_sel_blocks_ + size_t(idx) * kIdxTopBlocks,
+        size_t(kIdxTopBlocks) * sizeof(int32_t),
+        cudaMemcpyDeviceToHost));
+}
+
+void Qwen4Engine1GPU::debug_read_last_qsa_scores(int score_row, int n_blocks, float* out_scores) const {
+    if (score_row < 0 || score_row >= kMaxChunkT || n_blocks <= 0 || !b_idx_scores_) return;
+    const int nb = std::min(n_blocks, max_idx_blocks_);
+    Q4_CUDA_CHECK(cudaSetDevice(dev_id_));
+    Q4_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    Q4_CUDA_CHECK(cudaMemcpy(
+        out_scores,
+        b_idx_scores_ + size_t(score_row) * max_idx_blocks_,
+        size_t(nb) * sizeof(float),
+        cudaMemcpyDeviceToHost));
+}
+
+void Qwen4Engine1GPU::debug_read_idx_k_pool(int qi, int n_blocks, float* out_k_f32) const {
+    if (qi < 0 || qi >= 10 || n_blocks <= 0 || !idx_k_pool_qs_[qi]) return;
+    const int nb = std::min(n_blocks, max_idx_blocks_);
+    const int n_pg = std::min((nb + kIdxBlocksPerPg - 1) / kIdxBlocksPerPg, max_pages_);
+    std::vector<int32_t> h_ptbl(static_cast<size_t>(n_pg));
+    std::vector<int8_t>  h_qs(static_cast<size_t>(max_idx_blocks_) * 128);
+    std::vector<uint16_t> h_d(static_cast<size_t>(max_idx_blocks_) * 4);
+    Q4_CUDA_CHECK(cudaSetDevice(dev_id_));
+    Q4_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    Q4_CUDA_CHECK(cudaStreamSynchronize(copy_s_));
+    Q4_CUDA_CHECK(cudaMemcpy(h_ptbl.data(), d_page_table_, size_t(n_pg) * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    Q4_CUDA_CHECK(cudaMemcpy(h_qs.data(), idx_k_pool_qs_[qi], h_qs.size(), cudaMemcpyDeviceToHost));
+    Q4_CUDA_CHECK(cudaMemcpy(h_d.data(),  idx_k_pool_d_[qi],  h_d.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    for (int b = 0; b < nb; ++b) {
+        const size_t phys_blk = size_t(h_ptbl[b >> 5]) * kIdxBlocksPerPg + (b & 31);
+        for (int g = 0; g < 4; ++g) {
+            const float sc = fp16_bits_to_f32(h_d[phys_blk * 4 + g]);
+            for (int i = 0; i < 32; ++i) {
+                out_k_f32[size_t(b) * 128 + g * 32 + i] = float(h_qs[phys_blk * 128 + g * 32 + i]) * sc;
+            }
+        }
+    }
+}
+
 void Qwen4Engine1GPU::destroy() {
     dflash2_.destroy();
     cudaSetDevice(dev_id_);
@@ -1185,6 +1232,44 @@ void Qwen4Engine1GPU::ensure_shortlist_certified_1gpu(int pos_t, ShardedPosDist&
     std::sort(d.cands.begin(), d.cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
 }
 
+struct Qwen4Engine1GPU::SpecOps {
+    static constexpr int kMaxVerifyT = Qwen4Engine1GPU::kMaxVerifyT;
+    Qwen4Engine1GPU& e;
+    float anchor_emb[2048] = {};
+    bool dflash2_loaded() const { return e.dflash2_.is_loaded(); }
+    bool allow_t1_greedy_fallback(bool) const { return true; }
+    void draft_dflash2(int32_t anc, const SamplingParams* sp_opt, FastRng* rng_opt,
+                       int32_t d7[7], float p7[7], DraftDist* q7) {
+        e.model_->lookup_token_embd(anc, anchor_emb);
+        e.dflash2_.draft_block_1gpu(e.pos_, anc, anchor_emb, e.model_->lm_head_full,
+                                    e.stream_, e.b_lm_logits_, d7, p7, sp_opt, rng_opt, q7,
+                                    e.model_->lm_head_q6k);
+    }
+    int32_t step_t1_greedy(int32_t anc) { return e.step_token(anc, true); }
+    void verify_greedy(const int32_t* buf, int T, int32_t* out_argmax) {
+        e.run_batch(buf, T, false, true, false, nullptr, 1.0f, e.dflash2_.is_loaded());
+        for (int t = 0; t < T; ++t) out_argmax[t] = e.h_best_i_[t];
+    }
+    void verify_stochastic(const int32_t* buf, int T, const int32_t* draft_ids_stats,
+                           const SamplingParams& sp_in, std::vector<ShardedPosDist>& pos_dists) {
+        const float inv_t = 1.0f / std::max(sp_in.temperature, 1e-5f);
+        e.run_batch(buf, T, false, true, true, draft_ids_stats, inv_t, e.dflash2_.is_loaded());
+        pos_dists.resize(T);
+        for (int t = 0; t < T; ++t) {
+            auto& d = pos_dists[t];
+            d.global_max = e.h_samp_max_[t];
+            d.global_sum_exp = double(e.h_samp_se_[t]);
+            d.draft_logit = e.h_samp_dl_[t];
+            d.cands.resize(kSampleTopK);
+            for (int k = 0; k < kSampleTopK; ++k) {
+                d.cands[k] = {e.h_samp_tv_[t * kSampleTopK + k], e.h_samp_ti_[t * kSampleTopK + k]};
+            }
+            e.ensure_shortlist_certified_1gpu(t, d, &sp_in);
+        }
+    }
+    void commit(int n_commit, bool sync) { e.commit_batch(n_commit, sync); }
+};
+
 std::vector<int32_t> Qwen4Engine1GPU::generate_speculative(
     const std::vector<int32_t>& prompt, int max_new_tokens,
     const SamplingParams& sp, bool use_dflash2, bool use_suffix,
@@ -1238,43 +1323,7 @@ std::vector<int32_t> Qwen4Engine1GPU::generate_speculative(
     if (on_token) on_token(anchor);
 
     auto td0 = std::chrono::steady_clock::now();
-    struct Ops1GPU {
-        enum : int { kMaxVerifyT = Qwen4Engine1GPU::kMaxVerifyT };
-        Qwen4Engine1GPU& e;
-        float anchor_emb[2048];
-        bool dflash2_loaded() const { return e.dflash2_.is_loaded(); }
-        bool allow_t1_greedy_fallback(bool) const { return true; }
-        void draft_dflash2(int32_t anc, const SamplingParams* sp_opt, FastRng* rng_opt,
-                           int32_t d7[7], float p7[7], DraftDist* q7) {
-            e.model_->lookup_token_embd(anc, anchor_emb);
-            e.dflash2_.draft_block_1gpu(e.pos_, anc, anchor_emb, e.model_->lm_head_full,
-                                        e.stream_, e.b_lm_logits_, d7, p7, sp_opt, rng_opt, q7,
-                                        e.model_->lm_head_q6k);
-        }
-        int32_t step_t1_greedy(int32_t anc) { return e.step_token(anc, true); }
-        void verify_greedy(const int32_t* buf, int T, int32_t* out_argmax) {
-            e.run_batch(buf, T, false, true, false, nullptr, 1.0f, e.dflash2_.is_loaded());
-            for (int t = 0; t < T; ++t) out_argmax[t] = e.h_best_i_[t];
-        }
-        void verify_stochastic(const int32_t* buf, int T, const int32_t* draft_ids_stats,
-                               const SamplingParams& sp_in, std::vector<ShardedPosDist>& pos_dists) {
-            const float inv_t = 1.0f / std::max(sp_in.temperature, 1e-5f);
-            e.run_batch(buf, T, false, true, true, draft_ids_stats, inv_t, e.dflash2_.is_loaded());
-            pos_dists.resize(T);
-            for (int t = 0; t < T; ++t) {
-                auto& d = pos_dists[t];
-                d.global_max = e.h_samp_max_[t];
-                d.global_sum_exp = double(e.h_samp_se_[t]);
-                d.draft_logit = e.h_samp_dl_[t];
-                d.cands.resize(kSampleTopK);
-                for (int k = 0; k < kSampleTopK; ++k) {
-                    d.cands[k] = {e.h_samp_tv_[t * kSampleTopK + k], e.h_samp_ti_[t * kSampleTopK + k]};
-                }
-                e.ensure_shortlist_certified_1gpu(t, d, &sp_in);
-            }
-        }
-        void commit(int n_commit, bool sync) { e.commit_batch(n_commit, sync); }
-    } ops{*this, {}};
+    SpecOps ops{*this};
 
     while (static_cast<int>(gen.size()) < max_new_tokens && pos_ + kMaxVerifyT < max_seq_) {
         const int rem = max_new_tokens - static_cast<int>(gen.size());
@@ -1457,43 +1506,7 @@ std::vector<int32_t> Qwen4Engine1GPU::step_slot0_speculative(
     bind_slot_as_active(0);
     if (!ensure_slot_pages(0, pos_ + kMaxVerifyT + 16)) return {};
 
-    struct Ops1GPUSlot0 {
-        enum : int { kMaxVerifyT = Qwen4Engine1GPU::kMaxVerifyT };
-        Qwen4Engine1GPU& e;
-        float anchor_emb[2048];
-        bool dflash2_loaded() const { return e.dflash2_.is_loaded(); }
-        bool allow_t1_greedy_fallback(bool) const { return true; }
-        void draft_dflash2(int32_t anc, const SamplingParams* sp_opt, FastRng* rng_opt,
-                           int32_t d7[7], float p7[7], DraftDist* q7) {
-            e.model_->lookup_token_embd(anc, anchor_emb);
-            e.dflash2_.draft_block_1gpu(e.pos_, anc, anchor_emb, e.model_->lm_head_full,
-                                        e.stream_, e.b_lm_logits_, d7, p7, sp_opt, rng_opt, q7,
-                                        e.model_->lm_head_q6k);
-        }
-        int32_t step_t1_greedy(int32_t anc) { return e.step_token(anc, true); }
-        void verify_greedy(const int32_t* buf, int T, int32_t* out_argmax) {
-            e.run_batch(buf, T, false, true, false, nullptr, 1.0f, e.dflash2_.is_loaded());
-            for (int t = 0; t < T; ++t) out_argmax[t] = e.h_best_i_[t];
-        }
-        void verify_stochastic(const int32_t* buf, int T, const int32_t* draft_ids_stats,
-                               const SamplingParams& sp_in, std::vector<ShardedPosDist>& pos_dists) {
-            const float inv_t = 1.0f / std::max(sp_in.temperature, 1e-5f);
-            e.run_batch(buf, T, false, true, true, draft_ids_stats, inv_t, e.dflash2_.is_loaded());
-            pos_dists.resize(T);
-            for (int t = 0; t < T; ++t) {
-                auto& d = pos_dists[t];
-                d.global_max = e.h_samp_max_[t];
-                d.global_sum_exp = double(e.h_samp_se_[t]);
-                d.draft_logit = e.h_samp_dl_[t];
-                d.cands.resize(kSampleTopK);
-                for (int k = 0; k < kSampleTopK; ++k) {
-                    d.cands[k] = {e.h_samp_tv_[t * kSampleTopK + k], e.h_samp_ti_[t * kSampleTopK + k]};
-                }
-                e.ensure_shortlist_certified_1gpu(t, d, &sp_in);
-            }
-        }
-        void commit(int n_commit, bool sync) { e.commit_batch(n_commit, sync); }
-    } ops{*this, {}};
+    SpecOps ops{*this};
 
     SpecStepResult step = run_speculative_step(
         ops, suffix_, spec_policy_, anchor, max_k, sp, rng,

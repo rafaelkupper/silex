@@ -168,6 +168,7 @@ class Qwen4Engine1GPU {
 public:
     static constexpr int kMaxChunkT  = 64;
     static constexpr int kMaxVerifyT = 16;
+    static_assert(kMaxChunkT <= kMaxPrefillT, "1-GPU prefill chunk must fit GDN shared-memory decay table");
 
     bool init(Qwen4Model1GPU* model, int max_seq = 65536, bool use_graphs = true, int max_slots = 1);
     bool init_dflash2(const std::string& pack_path, std::string& err);
@@ -216,9 +217,12 @@ public:
     bool has_dflash2() const { return dflash2_.is_loaded(); }
     int  df2_vocab() const { return dflash2_.is_loaded() ? dflash2_.draft_vocab_g0() : 0; }
     const SpecDraftPolicy& spec_policy() const { return spec_policy_; }
+    void debug_read_last_qsa_sel_blocks(int idx, int32_t out_512[kIdxTopBlocks]) const;
+    void debug_read_last_qsa_scores(int score_row, int n_blocks, float* out_scores) const;
+    void debug_read_idx_k_pool(int qi, int n_blocks, float* out_k_f32) const;
 
 private:
-    void record_t1(bool include_lm_head);
+    struct SpecOps;
     void record_batch(int T, bool commit_immediately, bool compute_logits,
                       bool need_sampling_stats, const int32_t* draft_ids_for_stats,
                       float inv_temp, bool capture_taps, bool force_write_logits = false);

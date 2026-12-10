@@ -65,7 +65,7 @@ $(BUILD_DIR)/test_m1_parity: tests/test_m1_parity.cu $(CORE_SRCS) $(CORE_HDRS) |
 $(BUILD_DIR)/test_m2b_spec: tests/test_m2b_spec.cu $(CORE_SRCS) $(CORE_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -o $@ tests/test_m2b_spec.cu $(CORE_SRCS) -lpthread
 
-$(BUILD_DIR)/test_m3_longctx: tests/test_m3_longctx.cu $(CORE_SRCS) $(CORE_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_m3_longctx: tests/test_m3_longctx.cu tests/sparse_parity_common.hpp $(CORE_SRCS) $(CORE_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -o $@ tests/test_m3_longctx.cu $(CORE_SRCS) -lpthread
 
 $(BUILD_DIR)/silex-daemon: src/server_daemon.cu $(CORE_SRCS) $(CORE_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
@@ -80,7 +80,7 @@ CORE_1GPU_HDRS := src/engine_1gpu.hpp src/model_arena.cuh src/model_common.hpp s
 $(BUILD_DIR)/test_gpu_sampler_verify: tests/test_gpu_sampler_verify.cu src/kernels_batch.cuh src/kv_cache.cuh src/quant_host.hpp src/quant_soa.cuh src/sampler.hpp $(GIT_STAMP) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -o $@ tests/test_gpu_sampler_verify.cu
 
-$(BUILD_DIR)/test_m5_1gpu: tests/test_m5_1gpu.cu $(CORE_1GPU_SRCS) $(CORE_1GPU_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_m5_1gpu: tests/test_m5_1gpu.cu tests/sparse_parity_common.hpp $(CORE_1GPU_SRCS) $(CORE_1GPU_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -o $@ tests/test_m5_1gpu.cu $(CORE_1GPU_SRCS) -lpthread
 
 $(BUILD_DIR)/silex-1gpu-daemon: src/server_daemon_1gpu.cu $(CORE_1GPU_SRCS) $(CORE_1GPU_HDRS) $(GIT_STAMP) | $(BUILD_DIR)

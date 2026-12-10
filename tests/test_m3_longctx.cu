@@ -7,6 +7,7 @@
 //      generates up to max_toks greedily with DFlash2+Suffix, prints timings + generated IDs!)
 
 #include "engine.hpp"
+#include "sparse_parity_common.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -14,12 +15,40 @@
 #include <iostream>
 #include <sstream>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
-static int run_sparse_parity(const std::string& trunk, const std::string& ple, int prompt_len) {
-    if (prompt_len < 2304) prompt_len = 2560; // 10 chunks of 256 -> n_blocks = 640 > 512
-    const int max_seq = std::max(8192, (prompt_len + 512) * 2);
+static int run_sparse_parity(int argc, char** argv) {
+    // Usage: test_m3_longctx --sparse-parity <trunk.gguf> <ple.gguf> [--prompt-file name:path.bin ...] [--prompt-len 2560]
+    std::string trunk = argv[2];
+    std::string ple   = argv[3];
+    int default_len = 2560;
+    std::vector<q4::NamedPrompt> prompts;
+    for (int i = 4; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--prompt-file" && i + 1 < argc) {
+            std::string spec = argv[++i];
+            auto colon = spec.find(':');
+            std::string name = (colon != std::string::npos) ? spec.substr(0, colon) : spec;
+            std::string path = (colon != std::string::npos) ? spec.substr(colon + 1) : spec;
+            auto toks = q4::read_i32_bin_file(path);
+            if (toks.empty()) {
+                std::fprintf(stderr, "Failed to read prompt file: %s\n", path.c_str());
+                return 2;
+            }
+            prompts.push_back({name, std::move(toks)});
+        } else if (a == "--prompt-len" && i + 1 < argc) {
+            default_len = std::atoi(argv[++i]);
+        } else if (i == 4 && a.rfind("--", 0) != 0) {
+            default_len = std::atoi(a.c_str());
+        }
+    }
+    if (prompts.empty()) {
+        if (default_len < 2304) default_len = 2560;
+        prompts.push_back({"synthetic_2560", q4::make_synthetic_prompt(default_len)});
+    }
+    int max_plen = 0;
+    for (const auto& p : prompts) max_plen = std::max(max_plen, static_cast<int>(p.tokens.size()));
+    const int max_seq = std::max(8192, (max_plen + 512) * 2);
 
     q4::Qwen4Model model;
     std::string err;
@@ -33,104 +62,22 @@ static int run_sparse_parity(const std::string& trunk, const std::string& ple, i
         return 3;
     }
 
-    // Deterministic synthetic-vocab prompt across common ASCII/code token IDs [100..4095]
-    std::vector<int32_t> prompt(prompt_len);
-    for (int i = 0; i < prompt_len; ++i) {
-        prompt[i] = 100 + ((i * 131 + 17) % 3900);
-    }
-    const int32_t probe_tok = 777;
-    std::vector<int32_t> peer_prompt(256);
-    for (int i = 0; i < 256; ++i) peer_prompt[i] = 200 + ((i * 97 + 5) % 3000);
+    const bool is_q8 = (trunk.find("Q8_0") != std::string::npos);
+    const char* qlabel = is_q8 ? "Q8_0" : "UD-IQ4_XS";
+    const bool strict_det = is_q8 || !q4::silex_moe_hw16();
 
-    auto compare_blocks = [](const char* label, const int32_t* a, const int32_t* b) -> std::pair<int, int> {
-        int exact_pos = 0;
-        std::unordered_set<int32_t> sa(a, a + q4::kIdxTopBlocks);
-        int set_match = 0;
-        for (int i = 0; i < q4::kIdxTopBlocks; ++i) {
-            if (a[i] == b[i]) exact_pos++;
-            if (sa.count(b[i])) set_match++;
-        }
-        std::printf("[REAL-SPARSE-PARITY] %-34s exact_ordered=%d/512 | set_overlap=%d/512\n",
-                    label, exact_pos, set_match);
-        return {exact_pos, set_match};
-    };
-
-    // 1. 256-token Tensor-Core prefill -> inspect last chunk token (pos = prompt_len - 1),
-    //    then 1-tok decode at pos = prompt_len!
-    int32_t sel_pf_last[q4::kIdxTopBlocks] = {};
-    int32_t sel_pf_next[q4::kIdxTopBlocks] = {};
-    eng.reset_sequence();
-    auto pf_res = eng.prefill_tokens(prompt.data(), prompt_len, /*compute_last_logits=*/true);
-    const int last_chunk_idx = (prompt_len - 1) % 256;
-    eng.debug_read_last_qsa_sel_blocks(last_chunk_idx, sel_pf_last);
-    auto pf_step = eng.step_token(probe_tok, /*compute_logits=*/true);
-    eng.debug_read_last_qsa_sel_blocks(0, sel_pf_next);
-
-    // 2. Token-by-token 1-tok decode across the entire prompt -> inspect pos = prompt_len - 1 and prompt_len!
-    int32_t sel_t1_last[q4::kIdxTopBlocks] = {};
-    int32_t sel_t1_next[q4::kIdxTopBlocks] = {};
-    eng.reset_sequence();
-    q4::StepResult t1_last{};
-    for (int i = 0; i < prompt_len; ++i) {
-        t1_last = eng.step_token(prompt[i], /*compute_logits=*/(i == prompt_len - 1));
-    }
-    eng.debug_read_last_qsa_sel_blocks(0, sel_t1_last);
-    auto t1_step = eng.step_token(probe_tok, /*compute_logits=*/true);
-    eng.debug_read_last_qsa_sel_blocks(0, sel_t1_next);
-
-    // 3. Ragged B=2 twice on the exact same prefilled sequence (slot 0 = prompt, slot 1 = peer_prompt)
-    int32_t sel_rag_next[q4::kIdxTopBlocks] = {};
-    int32_t sel_rag_rep[q4::kIdxTopBlocks]  = {};
-    int32_t rag_out[2] = {-1, -1};
-    int32_t rag_rep[2] = {-1, -1};
-    bool rag_ok = true;
-    for (int rep = 0; rep < 2; ++rep) {
-        eng.reset_sequence();
-        int s0 = eng.alloc_slot(1);
-        int s1 = eng.alloc_slot(1);
-        q4::SamplingParams sp_g;
-        sp_g.temperature = 0.0f;
-        q4::FastRng rng0(42), rng1(43);
-        eng.prefill_slot(s0, prompt.data(), prompt_len, nullptr, 0, sp_g, rng0);
-        eng.prefill_slot(s1, peer_prompt.data(), static_cast<int>(peer_prompt.size()), nullptr, 0, sp_g, rng1);
-        int sids[2] = {s0, s1};
-        int32_t toks[2] = {probe_tok, 888};
-        q4::SamplingParams sps[2] = {sp_g, sp_g};
-        q4::FastRng rngs[2] = {rng0, rng1};
-        int32_t out_tmp[2] = {-1, -1};
-        rag_ok = rag_ok && eng.decode_slots_ragged(sids, toks, 2, sps, rngs, out_tmp);
-        eng.debug_read_last_qsa_sel_blocks(0, rep == 0 ? sel_rag_next : sel_rag_rep);
-        if (rep == 0) { rag_out[0] = out_tmp[0]; rag_out[1] = out_tmp[1]; }
-        else          { rag_rep[0] = out_tmp[0]; rag_rep[1] = out_tmp[1]; }
-        eng.free_slot(s0);
-        eng.free_slot(s1);
-    }
-
-    auto p_last = compare_blocks("TC_prefill vs 1tok_decode (last)", sel_pf_last, sel_t1_last);
-    auto p_next = compare_blocks("post_prefill vs 1tok_decode (+1)", sel_pf_next, sel_t1_next);
-    auto p_rag  = compare_blocks("ragged_B2 vs single_stream (+1)",  sel_rag_next, sel_pf_next);
-    auto p_rrep = compare_blocks("ragged_B2 deterministic repeat",    sel_rag_next, sel_rag_rep);
-    std::printf("[REAL-SPARSE-PARITY] next_tok: pf_last=%d t1_last=%d | pf_next=%d t1_next=%d rag_next=%d rag_rep=%d (rag_ok=%d)\n",
-                pf_res.next_token, t1_last.next_token, pf_step.next_token, t1_step.next_token, rag_out[0], rag_rep[0], int(rag_ok));
+    int rc = q4::run_sparse_parity_suite(
+        eng, "2gpu", qlabel, /*gpu_id=*/0, /*chunk_size=*/q4::kMaxPrefillT, strict_det, prompts,
+        [&](const int32_t* toks, int n) -> int32_t {
+            return eng.prefill_tokens(toks, n, /*compute_last_logits=*/true).next_token;
+        },
+        [&](int32_t tok, bool compute_logits) -> int32_t {
+            return eng.step_token(tok, compute_logits).next_token;
+        });
 
     eng.destroy();
     model.destroy();
-    if (!rag_ok) return 4;
-    if (p_rrep.first != q4::kIdxTopBlocks || rag_out[0] != rag_rep[0]) {
-        std::fprintf(stderr, "FAIL: ragged_B2 deterministic repeat differed (%d/512)\n", p_rrep.first);
-        return 5;
-    }
-    if (p_rag.second < 504 || p_last.second < 496 || p_next.second < 496) {
-        std::fprintf(stderr, "FAIL: real-engine cross-mode sparse overlap too low (rag=%d, last=%d, next=%d / 512)\n",
-                     p_rag.second, p_last.second, p_next.second);
-        return 6;
-    }
-    if (pf_res.next_token != t1_last.next_token || pf_step.next_token != t1_step.next_token || rag_out[0] != pf_step.next_token) {
-        std::fprintf(stderr, "FAIL: real-engine cross-mode greedy next_token diverged\n");
-        return 7;
-    }
-    std::printf("[PASS] REAL-ENGINE SPARSE PARITY CHECK PASSED!\n");
-    return 0;
+    return rc;
 }
 
 static std::vector<int32_t> read_bin_ids(const std::string& path) {
@@ -145,8 +92,7 @@ static std::vector<int32_t> read_bin_ids(const std::string& path) {
 
 int main(int argc, char** argv) {
     if (argc >= 4 && std::string(argv[1]) == "--sparse-parity") {
-        int prompt_len = (argc >= 5) ? std::atoi(argv[4]) : 2560;
-        return run_sparse_parity(argv[2], argv[3], prompt_len);
+        return run_sparse_parity(argc, argv);
     }
     if (argc < 6) {
         std::fprintf(stderr, "Usage: %s <trunk.gguf> <ple.gguf> <dflash2.pack> <max_seq> --stdin\n"

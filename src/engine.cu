@@ -295,6 +295,42 @@ void Qwen4Engine::debug_read_last_qsa_sel_blocks(int idx, int32_t out_512[kIdxTo
         cudaMemcpyDeviceToHost));
 }
 
+void Qwen4Engine::debug_read_last_qsa_scores(int score_row, int n_blocks, float* out_scores) const {
+    if (score_row < 0 || score_row >= 64 || n_blocks <= 0 || !st_[0].b_idx_scores) return;
+    const int nb = std::min(n_blocks, st_[0].max_idx_blocks);
+    Q4_CUDA_CHECK(cudaSetDevice(0));
+    Q4_CUDA_CHECK(cudaStreamSynchronize(st_[0].comp_s));
+    Q4_CUDA_CHECK(cudaMemcpy(
+        out_scores,
+        st_[0].b_idx_scores + size_t(score_row) * st_[0].max_idx_blocks,
+        size_t(nb) * sizeof(float),
+        cudaMemcpyDeviceToHost));
+}
+
+void Qwen4Engine::debug_read_idx_k_pool(int qi, int n_blocks, float* out_k_f32) const {
+    if (qi < 0 || qi >= 10 || n_blocks <= 0 || !st_[0].idx_k_pool_qs[qi]) return;
+    const int nb = std::min(n_blocks, st_[0].max_idx_blocks);
+    const int n_pg = std::min((nb + kIdxBlocksPerPg - 1) / kIdxBlocksPerPg, st_[0].max_pages);
+    std::vector<int32_t> h_ptbl(static_cast<size_t>(n_pg));
+    std::vector<int8_t>  h_qs(static_cast<size_t>(st_[0].max_idx_blocks) * 128);
+    std::vector<uint16_t> h_d(static_cast<size_t>(st_[0].max_idx_blocks) * 4);
+    Q4_CUDA_CHECK(cudaSetDevice(0));
+    Q4_CUDA_CHECK(cudaStreamSynchronize(st_[0].comp_s));
+    Q4_CUDA_CHECK(cudaStreamSynchronize(st_[0].copy_s));
+    Q4_CUDA_CHECK(cudaMemcpy(h_ptbl.data(), st_[0].d_page_table, size_t(n_pg) * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    Q4_CUDA_CHECK(cudaMemcpy(h_qs.data(), st_[0].idx_k_pool_qs[qi], h_qs.size(), cudaMemcpyDeviceToHost));
+    Q4_CUDA_CHECK(cudaMemcpy(h_d.data(),  st_[0].idx_k_pool_d[qi],  h_d.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    for (int b = 0; b < nb; ++b) {
+        const size_t phys_blk = size_t(h_ptbl[b >> 5]) * kIdxBlocksPerPg + (b & 31);
+        for (int g = 0; g < 4; ++g) {
+            const float sc = fp16_bits_to_f32(h_d[phys_blk * 4 + g]);
+            for (int i = 0; i < 32; ++i) {
+                out_k_f32[size_t(b) * 128 + g * 32 + i] = float(h_qs[phys_blk * 128 + g * 32 + i]) * sc;
+            }
+        }
+    }
+}
+
 void Qwen4Engine::destroy() {
     dflash2_.destroy();
     loop_.destroy();
@@ -1616,6 +1652,28 @@ void Qwen4Engine::commit_batch(int n_commit, bool sync) {
     pending_T_ = 0;
 }
 
+struct Qwen4Engine::SpecOps {
+    static constexpr int kMaxVerifyT = q4::kMaxVerifyT;
+    Qwen4Engine& e;
+    bool allow_t1_when_no_df2 = false;
+    bool dflash2_loaded() const { return e.dflash2_.is_loaded(); }
+    bool allow_t1_greedy_fallback(bool use_df2) const { return allow_t1_when_no_df2 && !use_df2; }
+    void draft_dflash2(int32_t anc, const SamplingParams* sp_opt, FastRng* rng_opt,
+                       int32_t d7[7], float p7[7], DraftDist* q7) {
+        e.dflash2_.draft_block(e.pos_, anc, *e.model_, e.st_[0].comp_s, e.st_[1].comp_s,
+                               e.st_[0].b_lm_logits, e.st_[1].b_lm_logits, d7, p7, sp_opt, rng_opt, q7);
+    }
+    int32_t step_t1_greedy(int32_t anc) { return e.step_token(anc, true).next_token; }
+    void verify_greedy(const int32_t* buf, int T, int32_t* out_argmax) {
+        e.verify_batch_greedy(buf, T, out_argmax, nullptr);
+    }
+    void verify_stochastic(const int32_t* buf, int T, const int32_t* draft_ids_stats,
+                           const SamplingParams& sp_in, std::vector<ShardedPosDist>& pos_dists) {
+        e.verify_batch_stochastic(buf, T, draft_ids_stats, sp_in.temperature, pos_dists, &sp_in);
+    }
+    void commit(int n_commit, bool sync) { e.commit_batch(n_commit, sync); }
+};
+
 std::vector<int32_t> Qwen4Engine::generate_speculative(
     const std::vector<int32_t>& prompt,
     int max_new_tokens,
@@ -1667,26 +1725,7 @@ std::vector<int32_t> Qwen4Engine::generate_speculative(
 
     // 2. Speculative Decode Loop (shared run_speculative_step driver!)
     auto td0 = std::chrono::steady_clock::now();
-    struct Ops2GPU {
-        enum : int { kMaxVerifyT = q4::kMaxVerifyT };
-        Qwen4Engine& e;
-        bool dflash2_loaded() const { return e.dflash2_.is_loaded(); }
-        bool allow_t1_greedy_fallback(bool) const { return false; }
-        void draft_dflash2(int32_t anc, const SamplingParams* sp_opt, FastRng* rng_opt,
-                           int32_t d7[7], float p7[7], DraftDist* q7) {
-            e.dflash2_.draft_block(e.pos_, anc, *e.model_, e.st_[0].comp_s, e.st_[1].comp_s,
-                                   e.st_[0].b_lm_logits, e.st_[1].b_lm_logits, d7, p7, sp_opt, rng_opt, q7);
-        }
-        int32_t step_t1_greedy(int32_t anc) { return e.step_token(anc, true).next_token; }
-        void verify_greedy(const int32_t* buf, int T, int32_t* out_argmax) {
-            e.verify_batch_greedy(buf, T, out_argmax, nullptr);
-        }
-        void verify_stochastic(const int32_t* buf, int T, const int32_t* draft_ids_stats,
-                               const SamplingParams& sp_in, std::vector<ShardedPosDist>& pos_dists) {
-            e.verify_batch_stochastic(buf, T, draft_ids_stats, sp_in.temperature, pos_dists, &sp_in);
-        }
-        void commit(int n_commit, bool sync) { e.commit_batch(n_commit, sync); }
-    } ops{*this};
+    SpecOps ops{*this, /*allow_t1_when_no_df2=*/false};
 
     while (static_cast<int>(gen.size()) < max_new_tokens && pos_ + kMaxVerifyT < max_seq_) {
         const int rem = max_new_tokens - static_cast<int>(gen.size());
@@ -1892,26 +1931,7 @@ std::vector<int32_t> Qwen4Engine::step_slot0_speculative(
         return {};
     }
 
-    struct Ops2GPUSlot0 {
-        enum : int { kMaxVerifyT = q4::kMaxVerifyT };
-        Qwen4Engine& e;
-        bool dflash2_loaded() const { return e.dflash2_.is_loaded(); }
-        bool allow_t1_greedy_fallback(bool use_df2) const { return !use_df2; }
-        void draft_dflash2(int32_t anc, const SamplingParams* sp_opt, FastRng* rng_opt,
-                           int32_t d7[7], float p7[7], DraftDist* q7) {
-            e.dflash2_.draft_block(e.pos_, anc, *e.model_, e.st_[0].comp_s, e.st_[1].comp_s,
-                                   e.st_[0].b_lm_logits, e.st_[1].b_lm_logits, d7, p7, sp_opt, rng_opt, q7);
-        }
-        int32_t step_t1_greedy(int32_t anc) { return e.step_token(anc, true).next_token; }
-        void verify_greedy(const int32_t* buf, int T, int32_t* out_argmax) {
-            e.verify_batch_greedy(buf, T, out_argmax, nullptr);
-        }
-        void verify_stochastic(const int32_t* buf, int T, const int32_t* draft_ids_stats,
-                               const SamplingParams& sp_in, std::vector<ShardedPosDist>& pos_dists) {
-            e.verify_batch_stochastic(buf, T, draft_ids_stats, sp_in.temperature, pos_dists, &sp_in);
-        }
-        void commit(int n_commit, bool sync) { e.commit_batch(n_commit, sync); }
-    } ops{*this};
+    SpecOps ops{*this, /*allow_t1_when_no_df2=*/true};
 
     SpecStepResult step = run_speculative_step(
         ops, suffix_, spec_policy_, anchor, max_k, sp, rng,

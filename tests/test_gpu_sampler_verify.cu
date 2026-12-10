@@ -491,9 +491,9 @@ void test_prefill_vs_decode_top512_selection() {
     run_mode(CHUNK, /*pre_commit=*/false, sel_prefill_old); // negative control (old bug)
 
     // Also verify the REAL ragged kernels (k_qsa_idx_score_blocks_ragged, k_qsa_idx_select_top512_ragged,
-    // k_qsa_idx_commit_kpool_ragged) at B=2 with non-trivial interleaved page tables:
-    //   slot 0 uses even pages [0, 2, 4, ...] with the exact SEQ sequence
-    //   slot 1 uses odd  pages [1, 3, 5, ...] with an independent sequence
+    // k_qsa_idx_commit_kpool_ragged) at B=2 with DIFFERENT positions AND interleaved page tables:
+    //   slot 0 uses even pages [0, 2, 4, ...] at sequence position `pos` (0..SEQ-1)
+    //   slot 1 uses odd  pages [1, 3, 5, ...] at a staggered independent position `peer_pos` (offset by 517)
     {
         const int rag_pages = MAX_PAGES * 2;
         const int rag_blks  = rag_pages * kIdxBlocksPerPg;
@@ -526,20 +526,25 @@ void test_prefill_vs_decode_top512_selection() {
         CUDA_OK(cudaMemcpy(dr_pt0, pt0.data(), MAX_PAGES * sizeof(int32_t), cudaMemcpyHostToDevice));
         CUDA_OK(cudaMemcpy(dr_pt1, pt1.data(), MAX_PAGES * sizeof(int32_t), cudaMemcpyHostToDevice));
 
+        // Pre-seed slot 1 with 517 tokens of its own sequence so slot 0 and slot 1 always run at
+        // DIFFERENT ragged positions (slot 0 at `pos`, slot 1 at `(pos + 517) % (SEQ - 1)` when wrapped,
+        // or monotonically `517 + pos` up to SEQ-1; here we start slot 1 at offset 0 while slot 0 starts
+        // at 0, and advance slot 1 only for pos >= 517 so slot 1 lags slot 0 by 517 tokens!).
         sel_ragged_b2.assign(size_t(SEQ) * kIdxTopBlocks, 0);
         for (int pos = 0; pos < SEQ; ++pos) {
-            const int peer_pos = (pos * 7 + 13) % SEQ;
+            const int peer_pos = (pos >= 517) ? (pos - 517) : 0;
+            const int peer_src = (peer_pos * 7 + 13) % SEQ;
             TestRaggedPkt hpkt{};
-            hpkt.slots[0] = {pos, dr_pt0, {dr_ktail0}};
-            hpkt.slots[1] = {pos, dr_pt1, {dr_ktail1}};
+            hpkt.slots[0] = {pos,      dr_pt0, {dr_ktail0}};
+            hpkt.slots[1] = {peer_pos, dr_pt1, {dr_ktail1}};
             CUDA_OK(cudaMemcpy(dr_pkt, &hpkt, sizeof(TestRaggedPkt), cudaMemcpyHostToDevice));
 
             CUDA_OK(cudaMemcpy(dr_q_qs,       h_q_qs.data()  + size_t(pos)      * 512, 512, cudaMemcpyHostToDevice));
-            CUDA_OK(cudaMemcpy(dr_q_qs + 512, h_q_qs.data()  + size_t(peer_pos) * 512, 512, cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(dr_q_qs + 512, h_q_qs.data()  + size_t(peer_src) * 512, 512, cudaMemcpyHostToDevice));
             CUDA_OK(cudaMemcpy(dr_q_d,        h_q_d.data()   + size_t(pos)      * 16,  16 * sizeof(float), cudaMemcpyHostToDevice));
-            CUDA_OK(cudaMemcpy(dr_q_d + 16,   h_q_d.data()   + size_t(peer_pos) * 16,  16 * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(dr_q_d + 16,   h_q_d.data()   + size_t(peer_src) * 16,  16 * sizeof(float), cudaMemcpyHostToDevice));
             CUDA_OK(cudaMemcpy(dr_k_f32,      h_k_f32.data() + size_t(pos)      * 128, 128 * sizeof(float), cudaMemcpyHostToDevice));
-            CUDA_OK(cudaMemcpy(dr_k_f32 + 128,h_k_f32.data() + size_t(peer_pos) * 128, 128 * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(dr_k_f32 + 128,h_k_f32.data() + size_t(peer_src) * 128, 128 * sizeof(float), cudaMemcpyHostToDevice));
 
             k_qsa_idx_score_blocks_ragged<<<dim3((rag_blks + 255) / 256, 2), 256>>>(
                 dr_q_qs, dr_q_d, dr_kpool_qs, dr_kpool_d, dr_pkt, dr_scores, rag_blks);
