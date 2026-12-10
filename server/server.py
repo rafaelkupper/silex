@@ -19,6 +19,7 @@ import os
 import queue
 import re
 import secrets
+import select
 import socket
 import socketserver
 import struct
@@ -59,10 +60,13 @@ class CpuVisionSidecar:
     def encode_source(self, source: str) -> tuple[Path, int]:
         if source.startswith("data:"):
             data = base64.b64decode(source.split(",", 1)[1])
-        elif os.path.isfile(source):
+        elif os.environ.get("SILEX_ALLOW_LOCAL_IMAGE_PATHS") == "1" and os.path.isfile(source):
             data = Path(source).read_bytes()
         else:
-            raise ValueError("Unsupported image_url source (use data: base64 or local path)")
+            raise ValueError(
+                "Unsupported image_url source (only data: base64 URIs are allowed by default; "
+                "set SILEX_ALLOW_LOCAL_IMAGE_PATHS=1 to allow local file paths)"
+            )
         key = hashlib.sha256(data).hexdigest()[:24]
         with self.lock:
             if key in self.cache and self.cache[key][0].exists():
@@ -134,9 +138,82 @@ def resolve_seed(body: dict) -> int:
 
 def error_http_status(msg: str) -> int:
     low = msg.lower()
-    if any(k in low for k in ("kv cache", "exhausted", "exited", "not running", "busy", "unavailable")):
+    if any(k in low for k in (
+        "invalid prompt", "invalid token", "exceeds max_seq",
+        "bad sve1", "n_embd mismatch", "truncated sve1", "not supported",
+    )):
+        return 400
+    if any(k in low for k in (
+        "kv cache", "exhausted", "exited", "not running", "busy", "unavailable", "no free slots",
+    )):
         return 503
     return 500
+
+
+def _client_disconnected(sock) -> bool:
+    """Non-blocking EOF check on a client TCP socket (detects disconnects during non-streaming or prefill)."""
+    if sock is None:
+        return False
+    try:
+        r, _, _ = select.select([sock], [], [], 0.0)
+        if not r:
+            return False
+        peek = sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+        return peek == b""
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
+
+
+def parse_stop_sequences(raw_stop) -> list[str]:
+    if raw_stop is None:
+        return []
+    if isinstance(raw_stop, str):
+        return [raw_stop] if raw_stop else []
+    if isinstance(raw_stop, list) and all(isinstance(s, str) for s in raw_stop):
+        return [s for s in raw_stop if s]
+    raise ValueError("stop must be a string or list of strings")
+
+
+class StopSequenceFilter:
+    """Incremental stop-sequence detector with minimal holdback buffer for SSE streaming."""
+
+    def __init__(self, stops: list[str]):
+        self.stops = [s for s in stops if s]
+        self._max_hold = max((len(s) - 1 for s in self.stops), default=0)
+        self._buf = ""
+        self.triggered = False
+
+    def feed(self, piece: str) -> tuple[str, bool]:
+        if not piece or not self.stops:
+            return piece, False
+        self._buf += piece
+        earliest = -1
+        for s in self.stops:
+            idx = self._buf.find(s)
+            if idx != -1 and (earliest == -1 or idx < earliest):
+                earliest = idx
+        if earliest != -1:
+            out = self._buf[:earliest]
+            self._buf = ""
+            self.triggered = True
+            return out, True
+        if self._max_hold == 0:
+            out = self._buf
+            self._buf = ""
+            return out, False
+        if len(self._buf) > self._max_hold:
+            emit_len = len(self._buf) - self._max_hold
+            out = self._buf[:emit_len]
+            self._buf = self._buf[emit_len:]
+            return out, False
+        return "", False
+
+    def flush(self) -> str:
+        out = self._buf
+        self._buf = ""
+        return out
 
 
 class EngineClient:
@@ -223,7 +300,7 @@ class EngineClient:
 
     def submit(self, prompt_ids: list[int], max_tokens: int, temp: float, top_p: float,
                min_p: float, seed: int, loop_passes: int, eos_id: int,
-               emb_path: str = "-") -> tuple[str, queue.Queue]:
+               emb_path: str = "-", top_k: int = 0) -> tuple[str, queue.Queue]:
         rid = uuid.uuid4().hex[:12]
         q: queue.Queue = queue.Queue()
         if not self.is_alive():
@@ -237,7 +314,7 @@ class EngineClient:
             f.write(struct.pack(f"<{len(prompt_ids)}i", *prompt_ids))
         cmd = (
             f"SUBMIT {rid} {max_tokens} {temp:.4f} {top_p:.4f} {min_p:.4f} "
-            f"{seed} {loop_passes} {eos_id} {tmp_ids} {emb_path}\n"
+            f"{seed} {loop_passes} {eos_id} {tmp_ids} {emb_path} {int(top_k)}\n"
         )
         try:
             with self.write_lock:
@@ -278,15 +355,21 @@ class EngineClient:
                 pass
 
 
-def format_tools_system(tools: list | None) -> str:
-    if not tools:
+def format_tools_system(tools: list | None, tool_choice=None) -> str:
+    if not tools or tool_choice == "none":
         return ""
     lines = [
         "\n\n# Tools\nYou may call one or more functions to assist with the user query.",
         "Return each tool call inside <tool_call></tool_call> tags as JSON: "
         '{"name": "<function-name>", "arguments": <args-json-object>}.\n',
-        "<tools>",
     ]
+    if tool_choice == "required":
+        lines.append("You MUST invoke at least one tool from the list below before answering.")
+    elif isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
+        fn_name = (tool_choice.get("function") or {}).get("name", "")
+        if fn_name:
+            lines.append(f'You MUST call the function "{fn_name}" inside <tool_call></tool_call>.')
+    lines.append("<tools>")
     for t in tools:
         lines.append(json.dumps(t, ensure_ascii=False))
     lines.append("</tools>")
@@ -458,7 +541,8 @@ def _format_assistant_tool_calls(tool_calls: list) -> str:
 
 def build_chat_prompt(tok, vmap, messages: list, tools: list | None, effort: str,
                       vision: CpuVisionSidecar | None,
-                      sve_tmp_dir: Path | None = None) -> tuple[list[int], str, Path | None]:
+                      sve_tmp_dir: Path | None = None,
+                      tool_choice=None) -> tuple[list[int], str, Path | None]:
     IM_START = vmap["<|im_start|>"]
     IM_END   = vmap["<|im_end|>"]
     THINK_O  = vmap["<think>"]
@@ -474,7 +558,7 @@ def build_chat_prompt(tok, vmap, messages: list, tools: list | None, effort: str
             c = m.get("content", "")
             if isinstance(c, str) and c:
                 sys_parts.append(c)
-    t_str = format_tools_system(tools)
+    t_str = format_tools_system(tools, tool_choice=tool_choice)
     if t_str:
         sys_parts.append(t_str)
 
@@ -591,11 +675,44 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
 
             messages = body.get("messages", [])
             tools    = body.get("tools")
+            tool_choice = body.get("tool_choice")
+            if tool_choice is not None:
+                valid_tc = (
+                    tool_choice in ("none", "auto", "required")
+                    or (isinstance(tool_choice, dict) and tool_choice.get("type") == "function"
+                        and isinstance(tool_choice.get("function"), dict)
+                        and isinstance(tool_choice["function"].get("name"), str))
+                )
+                if not valid_tc:
+                    self._send_json(400, {"error": {"message": f"invalid tool_choice: {tool_choice!r}", "type": "invalid_request_error"}})
+                    return
+                if tool_choice == "none":
+                    tools = None
+
+            resp_fmt = body.get("response_format")
+            if resp_fmt is not None:
+                rf_type = resp_fmt.get("type") if isinstance(resp_fmt, dict) else None
+                if rf_type != "text":
+                    self._send_json(400, {
+                        "error": {
+                            "message": f"response_format type {rf_type!r} is not supported by Silex (only 'text' is supported)",
+                            "type": "invalid_request_error",
+                        }
+                    })
+                    return
+
+            try:
+                stop_seqs = parse_stop_sequences(body.get("stop"))
+            except ValueError as e:
+                self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+                return
+
             stream   = bool(body.get("stream", False))
             max_toks = int(body.get("max_tokens") or body.get("max_completion_tokens") or 8192)
             temp     = float(body.get("temperature", 0.0))
             top_p    = float(body.get("top_p", 0.95))
             min_p    = float(body.get("min_p", 0.05 if temp > 0 else 0.0))
+            top_k    = int(body.get("top_k", 0) or 0)
             seed     = resolve_seed(body)
 
             effort = str(body.get("reasoning_effort", "")).lower()
@@ -608,24 +725,43 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
 
             cleanup_path: Path | None = None
             try:
-                prompt_ids, emb_path, cleanup_path = build_chat_prompt(tok, vmap, messages, tools, effort, vision)
+                prompt_ids, emb_path, cleanup_path = build_chat_prompt(
+                    tok, vmap, messages, tools, effort, vision, tool_choice=tool_choice
+                )
             except Exception as e:
-                self._send_json(400, {"error": str(e)})
+                self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
                 return
 
-            rid, q = engine.submit(prompt_ids, max_toks, temp, top_p, min_p, seed, loop_passes, IM_END, emb_path)
+            rid, q = engine.submit(
+                prompt_ids, max_toks, temp, top_p, min_p, seed, loop_passes, IM_END, emb_path, top_k=top_k
+            )
             cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
             created = int(time.time())
             in_think = (effort != "off")
+            stop_filter = StopSequenceFilter(stop_seqs)
+
+            def get_next_event():
+                """Poll queue while detecting client TCP disconnects during prefill or non-streaming."""
+                while True:
+                    try:
+                        return q.get(timeout=0.1)
+                    except queue.Empty:
+                        if _client_disconnected(self.connection):
+                            engine.cancel(rid)
+                            return ("client_closed", None)
 
             try:
                 if stream:
                     # Wait for the first daemon event BEFORE committing HTTP 200 headers so
-                    # immediate prefill/KV-exhaustion errors return a proper HTTP 503 JSON error.
-                    first_kind, first_payload = q.get()
+                    # immediate invalid-prompt / KV-exhaustion errors return proper HTTP 400 / 503.
+                    first_kind, first_payload = get_next_event()
+                    if first_kind == "client_closed":
+                        return
                     if first_kind == "err":
                         msg = str(first_payload)
-                        self._send_json(error_http_status(msg), {"error": {"message": msg, "type": "server_error"}})
+                        code = error_http_status(msg)
+                        etype = "invalid_request_error" if code == 400 else "server_error"
+                        self._send_json(code, {"error": {"message": msg, "type": etype}})
                         return
 
                     try:
@@ -650,6 +786,55 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                         self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
                         self.wfile.flush()
 
+                    def emit_content_piece(piece: str) -> bool:
+                        """Feed content piece through StopSequenceFilter + StreamToolCallParser. Returns True if stopped."""
+                        safe_piece, hit_stop = stop_filter.feed(piece)
+                        if safe_piece:
+                            c_out, t_deltas = tc_parser.feed(safe_piece)
+                            if c_out:
+                                emit_chunk({"content": c_out})
+                            for td in t_deltas:
+                                emit_chunk({"tool_calls": [td]})
+                        return hit_stop
+
+                    def finish_stream(meta: dict, stopped_by_seq: bool = False):
+                        if not stopped_by_seq:
+                            rem_stop = stop_filter.flush()
+                            if rem_stop:
+                                c_out, t_deltas = tc_parser.feed(rem_stop)
+                                if c_out:
+                                    emit_chunk({"content": c_out})
+                                for td in t_deltas:
+                                    emit_chunk({"tool_calls": [td]})
+                        tail_c, tail_t = tc_parser.flush()
+                        if tail_c:
+                            emit_chunk({"content": tail_c})
+                        for td in tail_t:
+                            emit_chunk({"tool_calls": [td]})
+
+                        finish = (
+                            "tool_calls" if tc_parser.emitted_count > 0
+                            else ("stop" if stopped_by_seq else ("length" if len(gen_ids) >= max_toks else "stop"))
+                        )
+                        pf_ms = float(meta.get("prefill_ms", 0.0) or 0.0)
+                        dec_ms = float(meta.get("decode_ms", 0.0) or 0.0)
+                        timings = {
+                            "prompt_n": len(prompt_ids),
+                            "prompt_per_second": round(1000.0 * len(prompt_ids) / pf_ms, 2) if pf_ms > 0 else 0.0,
+                            "predicted_n": len(gen_ids),
+                            "predicted_per_second": round(1000.0 * len(gen_ids) / dec_ms, 2) if dec_ms > 0 else 0.0,
+                        }
+                        emit_chunk({}, finish_reason=finish, extra={
+                            "usage": {
+                                "prompt_tokens": len(prompt_ids),
+                                "completion_tokens": len(gen_ids),
+                                "total_tokens": len(prompt_ids) + len(gen_ids),
+                            },
+                            "timings": timings,
+                        })
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+
                     gen_ids: list[int] = []
                     pending_think: list[int] = []
                     pending_content: list[int] = []
@@ -658,8 +843,10 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
 
                     try:
                         while True:
-                            kind, payload = event if event is not None else q.get()
+                            kind, payload = event if event is not None else get_next_event()
                             event = None
+                            if kind == "client_closed":
+                                break
                             if kind == "err":
                                 err_chunk = {"error": {"message": str(payload), "type": "server_error"}}
                                 self.wfile.write(f"data: {json.dumps(err_chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
@@ -672,44 +859,14 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                                     if rem:
                                         emit_chunk({"reasoning_content": rem})
                                     pending_think.clear()
+                                hit_stop = False
                                 if pending_content:
                                     rem = tok.decode(pending_content)
-                                    if rem:
-                                        c_out, t_deltas = tc_parser.feed(rem)
-                                        if c_out:
-                                            emit_chunk({"content": c_out})
-                                        for td in t_deltas:
-                                            emit_chunk({"tool_calls": [td]})
                                     pending_content.clear()
-                                tail_c, tail_t = tc_parser.flush()
-                                if tail_c:
-                                    emit_chunk({"content": tail_c})
-                                for td in tail_t:
-                                    emit_chunk({"tool_calls": [td]})
-
+                                    if rem:
+                                        hit_stop = emit_content_piece(rem)
                                 meta = payload if isinstance(payload, dict) else {}
-                                finish = (
-                                    "tool_calls" if tc_parser.emitted_count > 0
-                                    else ("length" if len(gen_ids) >= max_toks else "stop")
-                                )
-                                pf_ms = float(meta.get("prefill_ms", 0.0) or 0.0)
-                                dec_ms = float(meta.get("decode_ms", 0.0) or 0.0)
-                                timings = {
-                                    "prompt_n": len(prompt_ids),
-                                    "prompt_per_second": round(1000.0 * len(prompt_ids) / pf_ms, 2) if pf_ms > 0 else 0.0,
-                                    "predicted_n": len(gen_ids),
-                                    "predicted_per_second": round(1000.0 * len(gen_ids) / dec_ms, 2) if dec_ms > 0 else 0.0,
-                                }
-                                emit_chunk({}, finish_reason=finish, extra={
-                                    "usage": {
-                                        "prompt_tokens": len(prompt_ids),
-                                        "completion_tokens": len(gen_ids),
-                                        "total_tokens": len(prompt_ids) + len(gen_ids),
-                                    },
-                                    "timings": timings,
-                                })
-                                self.wfile.write(b"data: [DONE]\n\n")
-                                self.wfile.flush()
+                                finish_stream(meta, stopped_by_seq=hit_stop)
                                 break
 
                             tid = payload
@@ -738,26 +895,50 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                                 pending_content.clear()
                                 if not piece:
                                     continue
-                                c_out, t_deltas = tc_parser.feed(piece)
-                                if c_out:
-                                    emit_chunk({"content": c_out})
-                                for td in t_deltas:
-                                    emit_chunk({"tool_calls": [td]})
+                                if emit_content_piece(piece):
+                                    engine.cancel(rid)
+                                    finish_stream({}, stopped_by_seq=True)
+                                    break
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         engine.cancel(rid)
                 else:
                     think_ids, content_ids = [], []
+                    content_parts: list[str] = []
+                    pending_content: list[int] = []
                     meta = {}
+                    stopped_by_seq = False
+                    tok_count = 0
                     while True:
-                        kind, payload = q.get()
+                        kind, payload = get_next_event()
+                        if kind == "client_closed":
+                            return
                         if kind == "err":
                             msg = str(payload)
-                            self._send_json(error_http_status(msg), {"error": {"message": msg, "type": "server_error"}})
+                            code = error_http_status(msg)
+                            etype = "invalid_request_error" if code == 400 else "server_error"
+                            self._send_json(code, {"error": {"message": msg, "type": etype}})
                             return
                         if kind == "done":
+                            if pending_content:
+                                piece = tok.decode(pending_content)
+                                pending_content.clear()
+                                if piece:
+                                    safe_p, hit_stop = stop_filter.feed(piece)
+                                    if safe_p:
+                                        content_parts.append(safe_p)
+                                    if hit_stop:
+                                        stopped_by_seq = True
+                            if not stopped_by_seq:
+                                rem_stop = stop_filter.flush()
+                                if rem_stop:
+                                    content_parts.append(rem_stop)
                             meta = payload
                             break
                         tid = payload
+                        tok_count += 1
+                        if (tok_count & 15) == 0 and _client_disconnected(self.connection):
+                            engine.cancel(rid)
+                            return
                         if tid == THINK_C and in_think:
                             in_think = False
                             continue
@@ -765,9 +946,23 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                             think_ids.append(tid)
                         else:
                             content_ids.append(tid)
+                            if stop_seqs:
+                                pending_content.append(tid)
+                                piece = tok.decode(pending_content)
+                                if "\ufffd" in piece and len(pending_content) < 12:
+                                    continue
+                                pending_content.clear()
+                                if piece:
+                                    safe_p, hit_stop = stop_filter.feed(piece)
+                                    if safe_p:
+                                        content_parts.append(safe_p)
+                                    if hit_stop:
+                                        stopped_by_seq = True
+                                        engine.cancel(rid)
+                                        break
 
                     reasoning_text = tok.decode(think_ids).strip() if think_ids else ""
-                    raw_content = tok.decode(content_ids)
+                    raw_content = "".join(content_parts) if stop_seqs else tok.decode(content_ids)
                     content_text, tool_calls = parse_tool_calls(raw_content, allow_bare_json=bool(tools))
 
                     msg_obj: dict = {"role": "assistant", "content": content_text if content_text or not tool_calls else None}
@@ -776,7 +971,10 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                     if tool_calls:
                         msg_obj["tool_calls"] = tool_calls
 
-                    finish = "tool_calls" if tool_calls else ("length" if (len(think_ids) + len(content_ids)) >= max_toks else "stop")
+                    finish = (
+                        "tool_calls" if tool_calls
+                        else ("stop" if stopped_by_seq else ("length" if (len(think_ids) + len(content_ids)) >= max_toks else "stop"))
+                    )
                     resp = {
                         "id": cid, "object": "chat.completion", "created": created, "model": model_id,
                         "choices": [{"index": 0, "message": msg_obj, "finish_reason": finish}],
@@ -787,7 +985,10 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                         },
                         "timings": meta,
                     }
-                    self._send_json(200, resp)
+                    try:
+                        self._send_json(200, resp)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
             finally:
                 if cleanup_path is not None:
                     cleanup_path.unlink(missing_ok=True)
