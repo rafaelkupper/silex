@@ -884,7 +884,12 @@ void Qwen4Engine1GPU::record_batch(
                     b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_, b_moe_s2p_,
                     pw_buf, nullptr);
             })) {
-                k_gemm_f32_router_batch<<<dim3(256, ny), 128, 0, stream_>>>(lw.ffn_gate_inp, b_cur_, b_moe_logits_, T);
+                if (silex_f32_router()) {
+                    k_gemm_f32_router_batch<<<dim3(256, ny), 128, 0, stream_>>>(lw.ffn_gate_inp, b_cur_, b_moe_logits_, T);
+                } else {
+                    k_gemm_q8_dp4a_t8<4, 2048><<<dim3(256 / 4, ny), 128, 0, stream_>>>(
+                        lw.ffn_gate_inp_q8, b_cur_qs_, b_cur_d_, b_moe_logits_, 256, T);
+                }
                 k_moe_router_topk8_batch<<<T, 32, 0, stream_>>>(
                     b_moe_logits_, b_moe_top_e_, b_moe_top_w_, b_moe_n_loc_, 0, 256);
                 k_moe_group_experts_batch<<<1, 256, 0, stream_>>>(

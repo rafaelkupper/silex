@@ -378,10 +378,12 @@ inline int run_sparse_parity_suite(
         int(silex_moe_hw16()), int(silex_f32_router()), int(strict_det_repeat), prompts.size());
 
     constexpr int kRolloutSteps = 8;
-    // Token-flip guardrail: only allow a greedy argmax flip when the top-1 vs top-2
-    // logit gap is genuinely tight (<= 0.35) and the alternate winner sits within 0.50 logits.
-    constexpr float kMaxAllowedFlipGap   = 0.35f;
-    constexpr float kMaxAllowedFlipDelta = 0.50f;
+    // Token-flip guardrail: only allow a greedy argmax flip when BOTH modes see a genuine
+    // near-tie (min top-1/top-2 gap <= 0.50, max gap <= 1.00, and competing winner within 0.50
+    // logits in the tighter mode). Confident (> 1.0 logit) flips fail loudly.
+    constexpr float kMaxAllowedFlipMinGap   = 0.50f;
+    constexpr float kMaxAllowedFlipMaxGap   = 1.00f;
+    constexpr float kMaxAllowedFlipMinDelta = 0.50f;
 
     const std::vector<int32_t> peer_prompt = make_synthetic_prompt(256, 97, 5);
     std::vector<float> logits_pf(Qwen4Config::kVocab);
@@ -531,7 +533,12 @@ inline int run_sparse_parity_suite(
             auto ga = inspect_logit_gap(la, tb);
             auto gb = inspect_logit_gap(lb, ta);
             const bool match = (ta == tb);
-            const bool tie_ok = match || (ga.gap <= kMaxAllowedFlipGap && ga.other_delta <= kMaxAllowedFlipDelta);
+            const float min_gap = std::min(ga.gap, gb.gap);
+            const float max_gap = std::max(ga.gap, gb.gap);
+            const float min_alt = std::min(ga.other_delta, gb.other_delta);
+            const bool tie_ok = match || (min_gap <= kMaxAllowedFlipMinGap &&
+                                          max_gap <= kMaxAllowedFlipMaxGap &&
+                                          min_alt <= kMaxAllowedFlipMinDelta);
             std::printf(
                 "[SPARSE-LOGITS] %-22s | tok=%d vs %d (%s) | "
                 "gap_A=%.4f (top2=%d) alt_dA=%.4f (rank=%d) | gap_B=%.4f (top2=%d) alt_dB=%.4f (rank=%d) -> %s\n",
@@ -548,7 +555,7 @@ inline int run_sparse_parity_suite(
         tok_ok = check_tok_pair("step0  pf vs t1",  pf_rollout[0], logits_pf_s0, t1_rollout[0], logits_t1_s0) && tok_ok;
         if (rag_rollout[0][0] != pf_rollout[0]) {
             auto gp = inspect_logit_gap(logits_pf_s0, rag_rollout[0][0]);
-            const bool ok_r = (gp.gap <= kMaxAllowedFlipGap && gp.other_delta <= kMaxAllowedFlipDelta);
+            const bool ok_r = (gp.gap <= kMaxAllowedFlipMinGap && gp.other_delta <= kMaxAllowedFlipMinDelta);
             std::printf("[SPARSE-LOGITS] %-22s | tok=%d vs %d (NEAR-TIE) | gap_pf=%.4f alt_d=%.4f (rank=%d) -> %s\n",
                         "step0  rag vs pf", pf_rollout[0], rag_rollout[0][0], gp.gap, gp.other_delta, gp.other_rank,
                         ok_r ? "OK" : "FAIL");

@@ -1090,7 +1090,12 @@ void Qwen4Engine::record_batch_rank(
                 s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_tok, s.b_moe_slot2pair,
                 q4_pw, nullptr, r, gm.ep_sh_lo, gm.ep_sh_hi, ep_g1_wt);
         })) {
-            k_gemm_f32_router_batch<<<dim3(256, ny), 128, 0, s.comp_s>>>(lw.ffn_gate_inp, s.b_cur, s.b_moe_logits, T);
+            if (silex_f32_router()) {
+                k_gemm_f32_router_batch<<<dim3(256, ny), 128, 0, s.comp_s>>>(lw.ffn_gate_inp, s.b_cur, s.b_moe_logits, T);
+            } else {
+                k_gemm_q8_dp4a_t8<4, 2048><<<dim3(256 / 4, ny), 128, 0, s.comp_s>>>(
+                    lw.ffn_gate_inp_q8, s.b_cur_qs, s.b_cur_d, s.b_moe_logits, 256, T);
+            }
             k_moe_router_topk8_batch<<<T, 32, 0, s.comp_s>>>(
                 s.b_moe_logits, s.b_moe_local_e, s.b_moe_local_w, s.b_moe_n_local,
                 gm.exp_base, gm.exp_count, gm.exp_own_base, gm.exp_own_count);
