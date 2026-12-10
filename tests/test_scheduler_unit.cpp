@@ -1,0 +1,389 @@
+#include "daemon_common.hpp"
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+using namespace q4;
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond, msg)                                                              \
+    do {                                                                              \
+        if (!(cond)) {                                                                \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));    \
+            g_failures++;                                                             \
+            return;                                                                   \
+        }                                                                             \
+    } while (0)
+
+struct FakeStats {
+    int dflash2_steps  = 0;
+    int suffix_steps   = 0;
+    int draft_accepted = 0;
+    int draft_proposed = 0;
+};
+
+struct FakeSlot {
+    bool active = false;
+    int  pos = 0;
+    int  pages = 0;
+    int  fail_at_pos = -1;
+    std::vector<int32_t> history;
+};
+
+class FakeEngine {
+public:
+    int max_seq_val   = 1024;
+    int max_slots_val = 4;
+    int total_pages   = 8; // 8 * 128 = 1024 tokens
+    int free_pages    = 8;
+    bool dflash2_on   = true;
+    bool loop_on      = false;
+
+    std::vector<FakeSlot> slots;
+    int prefill_calls = 0;
+    int spec_calls = 0;
+    int ragged_calls = 0;
+    int resync_suffix_calls = 0;
+    int free_slot_calls = 0;
+    int last_top_k = -1;
+    bool last_spec_use_df2 = true;
+    int fail_slot1_at_pos = -1;
+    int slow_step_ms = 0;
+
+    explicit FakeEngine(int max_seq = 1024, int max_slots = 4, int pages = 8)
+        : max_seq_val(max_seq), max_slots_val(max_slots), total_pages(pages), free_pages(pages),
+          slots(max_slots) {}
+
+    int max_seq() const { return max_seq_val; }
+    int max_slots() const { return max_slots_val; }
+    int free_kv_pages() const { return free_pages; }
+    bool has_dflash2() const { return dflash2_on; }
+    bool has_loop() const { return loop_on; }
+    int slot_pos(int sid) const { return (sid >= 0 && sid < max_slots_val) ? slots[sid].pos : 0; }
+
+    int active_slot_count() const {
+        int c = 0;
+        for (const auto& s : slots) if (s.active) c++;
+        return c;
+    }
+
+    int alloc_slot(int /*loop_passes*/ = 1) {
+        for (int sid = 0; sid < max_slots_val; ++sid) {
+            if (!slots[sid].active) {
+                slots[sid] = FakeSlot{};
+                slots[sid].active = true;
+                if (sid == 1 && fail_slot1_at_pos >= 0) slots[sid].fail_at_pos = fail_slot1_at_pos;
+                return sid;
+            }
+        }
+        return -1;
+    }
+
+    void free_slot(int sid) {
+        if (sid < 0 || sid >= max_slots_val || !slots[sid].active) return;
+        free_pages += slots[sid].pages;
+        slots[sid] = FakeSlot{};
+        free_slot_calls++;
+    }
+
+    bool ensure_slot_pages(int sid, int needed_tokens) {
+        if (sid < 0 || sid >= max_slots_val || !slots[sid].active) return false;
+        if (slots[sid].fail_at_pos >= 0 && slots[sid].pos >= slots[sid].fail_at_pos) {
+            return false;
+        }
+        int needed = (std::max(1, needed_tokens) + 127) / 128;
+        if (slots[sid].pages >= needed) return true;
+        int add = needed - slots[sid].pages;
+        if (free_pages < add) return false;
+        free_pages -= add;
+        slots[sid].pages += add;
+        return true;
+    }
+
+    int32_t prefill_slot(
+        int sid, const int32_t* toks, int n,
+        const float* /*img*/, int /*n_img*/,
+        const SamplingParams& sp, FastRng& /*rng*/, bool& out_of_kv
+    ) {
+        prefill_calls++;
+        last_top_k = sp.top_k;
+        out_of_kv = false;
+        if (!ensure_slot_pages(sid, n + 80)) {
+            out_of_kv = true;
+            return -2;
+        }
+        slots[sid].pos = n;
+        slots[sid].history.assign(toks, toks + n);
+        return 100 + sid;
+    }
+
+    void resync_slot0_suffix(int32_t /*anchor*/) {
+        resync_suffix_calls++;
+    }
+
+    std::vector<int32_t> step_slot0_speculative(
+        int32_t anchor, int max_k,
+        const SamplingParams& /*sp*/, FastRng& /*rng*/,
+        bool use_dflash2, bool /*use_suffix*/,
+        FakeStats* stats
+    ) {
+        if (slow_step_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(slow_step_ms));
+        spec_calls++;
+        last_spec_use_df2 = use_dflash2;
+        if (!ensure_slot_pages(0, slots[0].pos + 16)) return {};
+        slots[0].history.push_back(anchor);
+        slots[0].pos += 1;
+        if (stats) {
+            if (use_dflash2) stats->dflash2_steps++;
+            else stats->suffix_steps++;
+        }
+        (void)max_k;
+        return {anchor + 1};
+    }
+
+    bool decode_slots_ragged(
+        const int* sids, const int32_t* toks, int B,
+        const SamplingParams* /*sps*/, FastRng* /*rngs*/,
+        int32_t* out_next_toks
+    ) {
+        if (slow_step_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(slow_step_ms));
+        ragged_calls++;
+        for (int i = 0; i < B; ++i) {
+            int sid = sids[i];
+            if (!ensure_slot_pages(sid, slots[sid].pos + 8)) {
+                out_next_toks[i] = -2;
+                return false;
+            }
+            slots[sid].history.push_back(toks[i]);
+            slots[sid].pos += 1;
+            out_next_toks[i] = toks[i] + 1;
+        }
+        return true;
+    }
+};
+
+struct FakeTraits {
+    using Stats = FakeStats;
+    static constexpr int kMaxVerifyT = 16;
+
+    static bool has_loop(FakeEngine& e) { return e.has_loop(); }
+    static int alloc_slot(FakeEngine& e, int lp) { return e.alloc_slot(lp); }
+    static int32_t prefill_slot(
+        FakeEngine& e, int sid, const int32_t* toks, int n,
+        const float* img, int n_img, const SamplingParams& sp, FastRng& rng, bool& out_of_kv
+    ) {
+        return e.prefill_slot(sid, toks, n, img, n_img, sp, rng, out_of_kv);
+    }
+};
+
+std::string write_prompt_file(const std::string& tag, const std::vector<int32_t>& ids) {
+    std::string path = "/tmp/silex_sched_" + tag + ".bin";
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(ids.data()), static_cast<std::streamsize>(ids.size() * 4));
+    return path;
+}
+
+std::string run_script_through_loop(FakeEngine& eng, const std::string& commands) {
+    std::istringstream in(commands);
+    FILE* out = std::tmpfile();
+    run_daemon_loop<FakeEngine, FakeTraits>(eng, in, out);
+    std::rewind(out);
+    std::string result;
+    char buf[4096];
+    size_t n = 0;
+    while ((n = std::fread(buf, 1, sizeof(buf), out)) > 0) {
+        result.append(buf, n);
+    }
+    std::fclose(out);
+    return result;
+}
+
+void test_submit_spec_and_top_k() {
+    FakeEngine eng(1024, 4, 8);
+    std::string p1 = write_prompt_file("t1", {1, 2, 3, 4});
+    std::string cmds =
+        "SUBMIT r1 4 0.6 0.95 0.05 42 1 248046 " + p1 + " - 40\n"
+        "QUIT\n";
+    std::string out = run_script_through_loop(eng, cmds);
+    CHECK(out.find("TOK r1 100\n") != std::string::npos, "first token emitted");
+    CHECK(out.find("DONE r1 ") != std::string::npos, "DONE emitted");
+    CHECK(out.find("\"mode\":\"spec\"") != std::string::npos, "single stream used spec mode");
+    CHECK(eng.last_top_k == 40, "top_k=40 parsed from SUBMIT");
+    CHECK(eng.active_slot_count() == 0 && eng.free_kv_pages() == 8, "all slots and KV pages reclaimed");
+    std::printf("[PASS] test_submit_spec_and_top_k\n");
+}
+
+void test_oversized_prompt_and_bad_token_id() {
+    FakeEngine eng(256, 4, 2); // max_seq = 256
+    std::vector<int32_t> big(200, 5); // 200 + 80 = 280 > 256 -> invalid prompt
+    std::string p_big = write_prompt_file("big", big);
+    std::string p_bad = write_prompt_file("badtok", {1, 2, 300000});
+    std::string p_neg = write_prompt_file("negtok", {1, -7, 3});
+
+    std::string cmds =
+        "SUBMIT rbig 8 0.0 1.0 0.0 42 1 248046 " + p_big + " -\n"
+        "SUBMIT rbad 8 0.0 1.0 0.0 42 1 248046 " + p_bad + " -\n"
+        "SUBMIT rneg 8 0.0 1.0 0.0 42 1 248046 " + p_neg + " -\n"
+        "QUIT\n";
+    std::string out = run_script_through_loop(eng, cmds);
+    CHECK(out.find("ERR rbig invalid prompt: exceeds max_seq") != std::string::npos, "oversized prompt rejected as invalid prompt");
+    CHECK(out.find("ERR rbad invalid prompt: token id out of range") != std::string::npos, "high OOB token id rejected");
+    CHECK(out.find("ERR rneg invalid prompt: token id out of range") != std::string::npos, "negative token id rejected");
+    CHECK(eng.prefill_calls == 0, "invalid prompts never enter prefill");
+    CHECK(eng.free_kv_pages() == 2, "KV pages untouched");
+    std::printf("[PASS] test_oversized_prompt_and_bad_token_id\n");
+}
+
+void test_kv_admission_backpressure_and_drain() {
+    // Pool has 4 pages (512 tokens). Req A needs 2 pages (prompt=130 -> 210 tok -> 2 pages);
+    // Req B has prompt=130 + max_tokens=256 -> reserve_pages = ceil((130+256)/128) = 4 pages > 2 free pages!
+    // So B MUST stay queued while A runs, then drain and succeed AFTER A finishes!
+    FakeEngine eng(512, 4, 4);
+    std::vector<int32_t> p130(130, 7);
+    std::string pa = write_prompt_file("bpa", p130);
+    std::string pb = write_prompt_file("bpb", p130);
+
+    std::string cmds =
+        "SUBMIT ra 5 0.0 1.0 0.0 42 1 248046 " + pa + " -\n"
+        "SUBMIT rb 256 0.0 1.0 0.0 42 1 248046 " + pb + " -\n"
+        "QUIT\n";
+    std::string out = run_script_through_loop(eng, cmds);
+    auto pos_done_a = out.find("DONE ra ");
+    auto pos_tok_b  = out.find("TOK rb ");
+    auto pos_done_b = out.find("DONE rb ");
+    CHECK(pos_done_a != std::string::npos, "ra completed");
+    CHECK(pos_tok_b  != std::string::npos, "rb admitted after ra drained");
+    CHECK(pos_done_b != std::string::npos, "rb completed cleanly without KV OOM");
+    CHECK(pos_done_a < pos_tok_b, "rb waited in pending until ra freed KV pages");
+    CHECK(out.find("ERR ") == std::string::npos, "zero errors under KV backpressure");
+    CHECK(eng.free_kv_pages() == 4 && eng.active_slot_count() == 0, "all KV pages reclaimed");
+    std::printf("[PASS] test_kv_admission_backpressure_and_drain\n");
+}
+
+void test_ragged_concurrent_and_suffix_recovery() {
+    FakeEngine eng(2048, 4, 16);
+    std::string pa = write_prompt_file("rga", {10, 11, 12});
+    std::string pb = write_prompt_file("rgb", {20, 21, 22});
+    // ra generates 6 tokens, rb generates 2 tokens -> both enter ragged, rb finishes first,
+    // then ra on slot 0 recovers to Wide-64 suffix speculation (use_dflash2=false, mode=spec_suffix)!
+    std::string cmds =
+        "SUBMIT ra 6 0.0 1.0 0.0 42 1 248046 " + pa + " -\n"
+        "SUBMIT rb 2 0.0 1.0 0.0 42 1 248046 " + pb + " -\n"
+        "QUIT\n";
+    std::string out = run_script_through_loop(eng, cmds);
+    CHECK(out.find("DONE rb ") != std::string::npos, "rb finished");
+    CHECK(out.find("DONE ra ") != std::string::npos, "ra finished");
+    CHECK(eng.ragged_calls >= 1, "concurrent requests ran in ragged batch");
+    CHECK(eng.resync_suffix_calls >= 1, "slot 0 resynced suffix drafter after ragged");
+    CHECK(eng.spec_calls >= 1 && !eng.last_spec_use_df2, "slot 0 recovered to suffix-only spec (not stale DFlash2)");
+    CHECK(out.find("\"mode\":\"spec_suffix\"") != std::string::npos, "ra reported spec_suffix mode");
+    CHECK(eng.active_slot_count() == 0 && eng.free_kv_pages() == 16, "all slots & pages freed");
+    std::printf("[PASS] test_ragged_concurrent_and_suffix_recovery\n");
+}
+
+void test_mid_decode_single_slot_oom_isolation() {
+    FakeEngine eng(2048, 4, 16);
+    eng.fail_slot1_at_pos = 5; // slot 1 will fail ensure_slot_pages mid-decode!
+    std::string pa = write_prompt_file("ooma", {10, 11, 12, 13});
+    std::string pb = write_prompt_file("oomb", {20, 21, 22, 23});
+
+    std::string cmds =
+        "SUBMIT ra 6 0.0 1.0 0.0 42 1 248046 " + pa + " -\n"
+        "SUBMIT rb 6 0.0 1.0 0.0 42 1 248046 " + pb + " -\n"
+        "QUIT\n";
+    std::string out = run_script_through_loop(eng, cmds);
+    CHECK(out.find("ERR rb KV cache pool exhausted during decode") != std::string::npos, "exhausted slot 1 fails cleanly with ERR");
+    CHECK(out.find("DONE ra ") != std::string::npos, "healthy peer slot 0 finishes with DONE");
+    CHECK(out.find("ERR ra ") == std::string::npos, "healthy peer slot 0 never receives ERR");
+    CHECK(eng.active_slot_count() == 0 && eng.free_kv_pages() == 16, "all pages reclaimed after single-slot OOM");
+    std::printf("[PASS] test_mid_decode_single_slot_oom_isolation\n");
+}
+
+void test_cancel_active_and_queued() {
+    // Use an OS pipe so we can send CANCEL while ra is actively decoding!
+    FakeEngine eng(2048, 1, 8); // max_slots = 1 so rb stays queued in pending while ra runs!
+    eng.slow_step_ms = 20;
+    std::string pa = write_prompt_file("cana", {1, 2, 3});
+    std::string pb = write_prompt_file("canb", {4, 5, 6});
+
+    int fds[2];
+    CHECK(pipe(fds) == 0, "pipe created");
+    FILE* out = std::tmpfile();
+
+    // Wrap read fd in a small streambuf-backed istream via fdopen + thread
+    std::thread writer([&]() {
+        auto send = [&](const std::string& s) {
+            ssize_t w = ::write(fds[1], s.data(), s.size());
+            (void)w;
+        };
+        send("SUBMIT ra 50 0.0 1.0 0.0 42 1 248046 " + pa + " -\n");
+        send("SUBMIT rb 50 0.0 1.0 0.0 42 1 248046 " + pb + " -\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(55));
+        send("CANCEL rb\n");
+        send("CANCEL ra\n");
+        send("QUIT\n");
+        ::close(fds[1]);
+    });
+
+    // Simple fd-backed streambuf
+    struct FdBuf : std::streambuf {
+        int fd;
+        char c;
+        explicit FdBuf(int f) : fd(f), c(0) {}
+        int_type underflow() override {
+            ssize_t n = ::read(fd, &c, 1);
+            if (n <= 0) return traits_type::eof();
+            setg(&c, &c, &c + 1);
+            return traits_type::to_int_type(c);
+        }
+    };
+    FdBuf fdbuf(fds[0]);
+    std::istream in(&fdbuf);
+
+    run_daemon_loop<FakeEngine, FakeTraits>(eng, in, out);
+    writer.join();
+    ::close(fds[0]);
+
+    std::rewind(out);
+    std::string res;
+    char buf[4096];
+    size_t n = 0;
+    while ((n = std::fread(buf, 1, sizeof(buf), out)) > 0) res.append(buf, n);
+    std::fclose(out);
+
+    CHECK(res.find("TOK ra ") != std::string::npos, "ra started before cancel");
+    CHECK(res.find("DONE ra ") == std::string::npos, "cancelled active ra did not run to completion");
+    CHECK(res.find("TOK rb ") == std::string::npos, "cancelled queued rb never started");
+    CHECK(eng.prefill_calls == 1, "only ra was prefilled (rb cancelled in queue)");
+    CHECK(eng.free_slot_calls >= 1 && eng.active_slot_count() == 0 && eng.free_kv_pages() == 8,
+          "cancelled active slot and KV pages freed cleanly");
+    std::printf("[PASS] test_cancel_active_and_queued\n");
+}
+
+} // namespace
+
+int main() {
+    test_submit_spec_and_top_k();
+    test_oversized_prompt_and_bad_token_id();
+    test_kv_admission_backpressure_and_drain();
+    test_ragged_concurrent_and_suffix_recovery();
+    test_mid_decode_single_slot_oom_isolation();
+    test_cancel_active_and_queued();
+    if (g_failures > 0) {
+        std::fprintf(stderr, "\nFAILED: %d check(s) failed\n", g_failures);
+        return 1;
+    }
+    std::printf("\nALL SCHEDULER C++ UNIT TESTS PASSED!\n");
+    return 0;
+}

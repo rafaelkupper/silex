@@ -133,6 +133,87 @@ void test_gguf_synthetic_and_corrupt() {
     CHECK(!bad_gf.open(bad_path, err), "bad GGUF magic must fail");
     std::remove(bad_path.c_str());
 
+    // Crafted GGUF with unreasonable tensor count must fail cleanly (no OOM)
+    const std::string huge_cnt_path = "/tmp/silex_unit_huge_cnt.gguf";
+    {
+        std::ofstream f(huge_cnt_path, std::ios::binary | std::ios::trunc);
+        f.write("GGUF", 4);
+        write_u32(f, 3);
+        write_u64(f, 1ULL << 50); // n_tensors
+        write_u64(f, 0);          // n_kv
+    }
+    CHECK(!bad_gf.open(huge_cnt_path, err), "huge n_tensors must fail");
+    std::remove(huge_cnt_path.c_str());
+
+    // Crafted GGUF with nd > 8 must fail cleanly
+    const std::string bad_nd_path = "/tmp/silex_unit_bad_nd.gguf";
+    {
+        std::ofstream f(bad_nd_path, std::ios::binary | std::ios::trunc);
+        f.write("GGUF", 4);
+        write_u32(f, 3);
+        write_u64(f, 1);
+        write_u64(f, 0);
+        write_str(f, "t");
+        write_u32(f, 9); // > kMaxGgufTensorDims (8)
+        for (int i = 0; i < 9; ++i) write_u64(f, 1);
+        write_u32(f, uint32_t(GgmlType::F32));
+        write_u64(f, 0);
+    }
+    CHECK(!bad_gf.open(bad_nd_path, err), "nd > 8 must fail");
+    std::remove(bad_nd_path.c_str());
+
+    // Crafted GGUF with dimension multiplication overflow must fail cleanly
+    const std::string ovf_dim_path = "/tmp/silex_unit_ovf_dim.gguf";
+    {
+        std::ofstream f(ovf_dim_path, std::ios::binary | std::ios::trunc);
+        f.write("GGUF", 4);
+        write_u32(f, 3);
+        write_u64(f, 1);
+        write_u64(f, 0);
+        write_str(f, "ovf");
+        write_u32(f, 2);
+        write_u64(f, 1ULL << 40);
+        write_u64(f, 1ULL << 40);
+        write_u32(f, uint32_t(GgmlType::F32));
+        write_u64(f, 0);
+    }
+    CHECK(!bad_gf.open(ovf_dim_path, err), "dim product overflow must fail");
+    std::remove(ovf_dim_path.c_str());
+
+    // Crafted GGUF with offset wraparound must fail cleanly
+    const std::string wrap_off_path = "/tmp/silex_unit_wrap_off.gguf";
+    {
+        std::ofstream f(wrap_off_path, std::ios::binary | std::ios::trunc);
+        f.write("GGUF", 4);
+        write_u32(f, 3);
+        write_u64(f, 1);
+        write_u64(f, 0);
+        write_str(f, "wrap");
+        write_u32(f, 1);
+        write_u64(f, 4);
+        write_u32(f, uint32_t(GgmlType::F32));
+        write_u64(f, UINT64_MAX - 8);
+        for (int i = 0; i < 64; ++i) f.put(0);
+    }
+    CHECK(!bad_gf.open(wrap_off_path, err), "offset wraparound must fail");
+    std::remove(wrap_off_path.c_str());
+
+    // Crafted GGUF with non-power-of-two general.alignment must fail cleanly
+    const std::string bad_align_path = "/tmp/silex_unit_bad_align.gguf";
+    {
+        std::ofstream f(bad_align_path, std::ios::binary | std::ios::trunc);
+        f.write("GGUF", 4);
+        write_u32(f, 3);
+        write_u64(f, 0);
+        write_u64(f, 1);
+        write_str(f, "general.alignment");
+        write_u32(f, 4);
+        write_u32(f, 3); // not power of 2
+        for (int i = 0; i < 32; ++i) f.put(0);
+    }
+    CHECK(!bad_gf.open(bad_align_path, err), "non-power-of-two alignment must fail");
+    std::remove(bad_align_path.c_str());
+
     std::printf("[PASS] test_gguf_synthetic_and_corrupt\n");
 }
 
@@ -194,6 +275,16 @@ void test_quant_dequant_and_unpack() {
     CHECK(!unpack_gguf_rows_to_soa_q8_checked(&bad_t, 0, 1, 32, dst_qs, dst_d, err),
           "unsupported GgmlType must return false");
     CHECK(err.find("Unsupported GgmlType") != std::string::npos, "error message explains unsupported type");
+
+    // 6. Undersized tensor nbytes must fail cleanly instead of reading OOB
+    GgufTensor short_t;
+    short_t.name = "short.weight";
+    short_t.type = GgmlType::Q8_0;
+    short_t.data = dummy;
+    short_t.nbytes = 16; // < 34 bytes needed for 1 row of 32 Q8_0
+    CHECK(!unpack_gguf_rows_to_soa_q8_checked(&short_t, 0, 1, 32, dst_qs, dst_d, err),
+          "undersized tensor nbytes must return false");
+    CHECK(err.find("too small") != std::string::npos, "error message explains tensor too small");
 
     std::printf("[PASS] test_quant_dequant_and_unpack\n");
 }

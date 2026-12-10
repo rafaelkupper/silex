@@ -138,104 +138,295 @@ class ServerUnitTests(unittest.TestCase):
         self.assertGreater(len(seeds), 10)
         self.assertTrue(all(s >= 1 for s in seeds))
 
-    def test_engine_client_http_503_cancel_and_daemon_exit(self):
-        mock_script = r"""
-import os, sys, time
+    def test_stop_sequence_filter_and_image_guard(self):
+        # 1. Incremental StopSequenceFilter across arbitrary chunk sizes
+        text = "alpha beta STOP_HERE gamma"
+        for step in (1, 2, 5, 11):
+            flt = server.StopSequenceFilter(["STOP_HERE", "END"])
+            out = []
+            hit = False
+            for i in range(0, len(text), step):
+                p, h = flt.feed(text[i : i + step])
+                if p:
+                    out.append(p)
+                if h:
+                    hit = True
+                    break
+            if not hit:
+                out.append(flt.flush())
+            self.assertTrue(hit)
+            self.assertEqual("".join(out), "alpha beta ")
+
+        # 2. Local image_url paths are blocked by default
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "secret.png"
+            f.write_bytes(b"not-a-real-png")
+            sidecar = object.__new__(server.CpuVisionSidecar)
+            with self.assertRaises(ValueError) as ctx:
+                sidecar.encode_source(str(f))
+            self.assertIn("data:", str(ctx.exception))
+
+    def test_engine_client_http_400_503_stop_cancel_and_daemon_exit(self):
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "daemon_events.log"
+            mock_script = r"""
+import os, sys, threading, time
+log_path = sys.argv[1]
+def log(msg):
+    with open(log_path, "a", encoding="utf-8") as lf:
+        lf.write(msg + "\n")
+        lf.flush()
+
 print('READY {"gpus":1,"max_slots":4}', flush=True)
-cancelled = []
+cancelled = set()
+lock = threading.Lock()
+
+def emit_slow(rid, text):
+    for ch in text:
+        time.sleep(0.03)
+        with lock:
+            if rid in cancelled:
+                return
+        print(f"TOK {rid} {10 + ord(ch)}", flush=True)
+    with lock:
+        if rid in cancelled:
+            return
+    print(f'DONE {rid} {{"prefill_ms":1.0,"decode_ms":2.0}}', flush=True)
+
 for raw in sys.stdin:
     line = raw.strip()
     if line == "QUIT":
         break
     if line.startswith("CANCEL "):
-        cancelled.append(line.split()[1])
+        rid = line.split()[1]
+        with lock:
+            cancelled.add(rid)
+        log(f"CANCEL {rid}")
         continue
     if line.startswith("SUBMIT "):
         parts = line.split()
         rid = parts[1]
         max_toks = int(parts[2])
         ids_path = parts[9]
+        top_k = int(parts[11]) if len(parts) > 11 else 0
+        log(f"SUBMIT {rid} max={max_toks} top_k={top_k}")
         try:
             os.unlink(ids_path)
         except OSError:
             pass
         if max_toks == 9991:
             print(f"ERR {rid} KV cache pool exhausted during prefill", flush=True)
+        elif max_toks == 9993:
+            print(f"ERR {rid} invalid prompt: exceeds max_seq (99999 tokens)", flush=True)
+        elif max_toks == 9994:
+            # Slow stream to test real client disconnect -> CANCEL!
+            threading.Thread(target=emit_slow, args=(rid, "ABCDEFGHIJKLMNOPQRSTUVWXYZ" * 4), daemon=True).start()
+        elif max_toks == 9995:
+            # Emit text containing a stop sequence slowly so stop triggers CANCEL!
+            threading.Thread(target=emit_slow, args=(rid, "hello###world###extra"), daemon=True).start()
         elif max_toks == 9992:
-            # Crash daemon abruptly while request is in flight!
             sys.exit(17)
         else:
-            # Emit "ok" bytes (10 + ord('o'), 10 + ord('k'))
             print(f"TOK {rid} {10 + ord('o')}", flush=True)
             print(f"TOK {rid} {10 + ord('k')}", flush=True)
             print(f'DONE {rid} {{"prefill_ms":1.0,"decode_ms":2.0}}', flush=True)
 """
-        engine = server.EngineClient([sys.executable, "-u", "-c", mock_script])
-        tok = FakeTokenizer()
-        httpd = server.ThreadedHTTPServer(("127.0.0.1", 0), server.make_handler(engine, tok, VMAP, "test-model", None))
-        port = httpd.server_address[1]
-        th = threading.Thread(target=httpd.serve_forever, daemon=True)
-        th.start()
-        try:
-            # 1. /health returns 200 while alive
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            conn.request("GET", "/health")
-            r = conn.getresponse()
-            self.assertEqual(r.status, 200)
-            r.read()
+            engine = server.EngineClient([sys.executable, "-u", "-c", mock_script, str(log_path)])
+            tok = FakeTokenizer()
+            httpd = server.ThreadedHTTPServer(("127.0.0.1", 0), server.make_handler(engine, tok, VMAP, "test-model", None))
+            port = httpd.server_address[1]
+            th = threading.Thread(target=httpd.serve_forever, daemon=True)
+            th.start()
 
-            # 2. Streaming KV exhaustion returns HTTP 503 (NOT empty 200!)
-            body = json.dumps({
-                "model": "test-model",
-                "messages": [{"role": "user", "content": "hi"}],
-                "max_tokens": 9991,
-                "stream": True,
-            })
-            conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
-            r = conn.getresponse()
-            data = json.loads(r.read().decode("utf-8"))
-            self.assertEqual(r.status, 503)
-            self.assertIn("KV cache", data["error"]["message"])
+            def read_log():
+                return log_path.read_text(encoding="utf-8") if log_path.exists() else ""
 
-            # 3. Normal streaming request succeeds with "ok"
-            body_ok = json.dumps({
-                "model": "test-model",
-                "messages": [{"role": "user", "content": "hi"}],
-                "max_tokens": 16,
-                "stream": True,
-            })
-            conn.request("POST", "/v1/chat/completions", body=body_ok, headers={"Content-Type": "application/json"})
-            r = conn.getresponse()
-            raw_sse = r.read().decode("utf-8")
-            self.assertEqual(r.status, 200)
-            self.assertIn('"content": "o"', raw_sse)
-            self.assertIn('"content": "k"', raw_sse)
-            self.assertIn("data: [DONE]", raw_sse)
+            def wait_for_cancel_count(expected: int, timeout: float = 2.0) -> int:
+                t0 = time.monotonic()
+                while time.monotonic() - t0 < timeout:
+                    cnt = sum(1 for ln in read_log().splitlines() if ln.startswith("CANCEL "))
+                    if cnt >= expected:
+                        return cnt
+                    time.sleep(0.02)
+                return sum(1 for ln in read_log().splitlines() if ln.startswith("CANCEL "))
 
-            # 4. Daemon crash wakes up pending request with HTTP 503 AND flips /health to 503!
-            body_crash = json.dumps({
-                "model": "test-model",
-                "messages": [{"role": "user", "content": "hi"}],
-                "max_tokens": 9992,
-                "stream": False,
-            })
-            conn.request("POST", "/v1/chat/completions", body=body_crash, headers={"Content-Type": "application/json"})
-            r = conn.getresponse()
-            err_body = json.loads(r.read().decode("utf-8"))
-            self.assertEqual(r.status, 503)
-            self.assertIn("exited", err_body["error"]["message"])
+            try:
+                # 1. /health returns 200 while alive
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/health")
+                r = conn.getresponse()
+                self.assertEqual(r.status, 200)
+                r.read()
 
-            # Give reader thread a moment to settle
-            time.sleep(0.05)
-            conn.request("GET", "/health")
-            r = conn.getresponse()
-            self.assertEqual(r.status, 503)
-            r.read()
-            conn.close()
-        finally:
-            httpd.shutdown()
-            httpd.server_close()
-            engine.close()
+                # 2. Unsupported response_format returns HTTP 400
+                conn.request(
+                    "POST", "/v1/chat/completions",
+                    body=json.dumps({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "response_format": {"type": "json_schema", "json_schema": {}},
+                    }),
+                    headers={"Content-Type": "application/json"},
+                )
+                r = conn.getresponse()
+                self.assertEqual(r.status, 400)
+                self.assertIn("not supported", r.read().decode("utf-8"))
+
+                # 3. Invalid prompt (exceeds max_seq) returns HTTP 400 (NOT 503!)
+                conn.request(
+                    "POST", "/v1/chat/completions",
+                    body=json.dumps({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 9993,
+                        "stream": True,
+                    }),
+                    headers={"Content-Type": "application/json"},
+                )
+                r = conn.getresponse()
+                self.assertEqual(r.status, 400)
+                self.assertIn("max_seq", r.read().decode("utf-8"))
+
+                # 4. Streaming KV exhaustion returns HTTP 503 (NOT empty 200!)
+                conn.request(
+                    "POST", "/v1/chat/completions",
+                    body=json.dumps({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 9991,
+                        "stream": True,
+                    }),
+                    headers={"Content-Type": "application/json"},
+                )
+                r = conn.getresponse()
+                data = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(r.status, 503)
+                self.assertIn("KV cache", data["error"]["message"])
+
+                # 5. Normal streaming request succeeds and forwards top_k=40
+                conn.request(
+                    "POST", "/v1/chat/completions",
+                    body=json.dumps({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 16,
+                        "top_k": 40,
+                        "response_format": {"type": "text"},
+                        "stream": True,
+                    }),
+                    headers={"Content-Type": "application/json"},
+                )
+                r = conn.getresponse()
+                raw_sse = r.read().decode("utf-8")
+                self.assertEqual(r.status, 200)
+                self.assertIn('"content": "o"', raw_sse)
+                self.assertIn('"content": "k"', raw_sse)
+                self.assertIn("data: [DONE]", raw_sse)
+                self.assertIn("top_k=40", read_log())
+
+                # 6. Stop sequence trims output AND sends CANCEL to daemon (streaming + non-streaming)
+                conn.request(
+                    "POST", "/v1/chat/completions",
+                    body=json.dumps({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 9995,
+                        "stop": "###",
+                        "stream": False,
+                    }),
+                    headers={"Content-Type": "application/json"},
+                )
+                r = conn.getresponse()
+                res_stop = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(r.status, 200)
+                self.assertEqual(res_stop["choices"][0]["message"]["content"], "hello")
+                self.assertEqual(res_stop["choices"][0]["finish_reason"], "stop")
+                self.assertGreaterEqual(wait_for_cancel_count(1), 1)
+
+                conn.request(
+                    "POST", "/v1/chat/completions",
+                    body=json.dumps({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 9995,
+                        "stop": ["###"],
+                        "stream": True,
+                    }),
+                    headers={"Content-Type": "application/json"},
+                )
+                r = conn.getresponse()
+                sse_stop = r.read().decode("utf-8")
+                self.assertEqual(r.status, 200)
+                pieces = []
+                for ln in sse_stop.splitlines():
+                    if ln.startswith("data: ") and ln != "data: [DONE]":
+                        ch = json.loads(ln[6:])["choices"][0]
+                        if ch["delta"].get("content"):
+                            pieces.append(ch["delta"]["content"])
+                self.assertEqual("".join(pieces), "hello")
+                self.assertGreaterEqual(wait_for_cancel_count(2), 2)
+
+                # 7. Real streaming disconnect actually delivers CANCEL to daemon!
+                c_stream = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c_stream.request(
+                    "POST", "/v1/chat/completions",
+                    body=json.dumps({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 9994,
+                        "stream": True,
+                    }),
+                    headers={"Content-Type": "application/json"},
+                )
+                rs = c_stream.getresponse()
+                self.assertEqual(rs.status, 200)
+                rs.readline()  # read first SSE chunk
+                rs.close()
+                c_stream.close()
+                self.assertGreaterEqual(wait_for_cancel_count(3), 3, "streaming disconnect must send CANCEL to daemon")
+
+                # 8. Real non-streaming disconnect actually delivers CANCEL to daemon!
+                c_nonstream = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c_nonstream.request(
+                    "POST", "/v1/chat/completions",
+                    body=json.dumps({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 9994,
+                        "stream": False,
+                    }),
+                    headers={"Content-Type": "application/json"},
+                )
+                time.sleep(0.12)  # let server submit to daemon and start receiving tokens
+                c_nonstream.close()
+                self.assertGreaterEqual(wait_for_cancel_count(4), 4, "non-streaming disconnect must send CANCEL to daemon")
+
+                # 9. Daemon crash wakes up pending request with HTTP 503 AND flips /health to 503!
+                conn.request(
+                    "POST", "/v1/chat/completions",
+                    body=json.dumps({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 9992,
+                        "stream": False,
+                    }),
+                    headers={"Content-Type": "application/json"},
+                )
+                r = conn.getresponse()
+                err_body = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(r.status, 503)
+                self.assertIn("exited", err_body["error"]["message"])
+
+                time.sleep(0.05)
+                conn.request("GET", "/health")
+                r = conn.getresponse()
+                self.assertEqual(r.status, 503)
+                r.read()
+                conn.close()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                engine.close()
 
 
 if __name__ == "__main__":

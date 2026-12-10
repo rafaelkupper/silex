@@ -37,8 +37,12 @@ CORE_HDRS := src/engine.hpp src/model.hpp src/model_common.hpp src/daemon_common
 $(BUILD_DIR)/test_host_unit: tests/test_host_unit.cpp src/gguf.cpp src/gguf.hpp src/quant_host.hpp src/model_common.hpp src/sampler.hpp src/suffix_drafter.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -o $@ tests/test_host_unit.cpp src/gguf.cpp
 
-test-cpu: $(BUILD_DIR)/test_host_unit
+$(BUILD_DIR)/test_scheduler_unit: tests/test_scheduler_unit.cpp src/daemon_common.hpp src/sampler.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -o $@ tests/test_scheduler_unit.cpp -lpthread
+
+test-cpu: $(BUILD_DIR)/test_host_unit $(BUILD_DIR)/test_scheduler_unit
 	$(BUILD_DIR)/test_host_unit
+	$(BUILD_DIR)/test_scheduler_unit
 	$(PYTHON) -m unittest discover -s tests -p 'test_*_unit.py' -v
 
 $(BUILD_DIR)/bench_pcie_allreduce: tests/bench_pcie_allreduce.cu src/comm_pcie.cuh | $(BUILD_DIR)
