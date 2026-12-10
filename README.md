@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Real_Coding_(0--KL)-423_tok%2Fs-ff7a1a?style=for-the-badge" alt="423 tok/s real coding (5-seed mean)" />
+  <img src="https://img.shields.io/badge/Real_Coding_(0--KL)-411--423_tok%2Fs-ff7a1a?style=for-the-badge" alt="411-423 tok/s real coding (5-seed mean)" />
   <img src="https://img.shields.io/badge/2×_3090_Peak_Code-522_tok%2Fs-ff7a1a?style=for-the-badge" alt="522 tok/s C++ LRU code (5-run mean)" />
   <img src="https://img.shields.io/badge/1×_3090_Peak_Code-392_tok%2Fs-ff7a1a?style=for-the-badge" alt="392 tok/s single 3090 (5-run mean)" />
   <img src="https://img.shields.io/badge/16--Slot_Batch-958_tok%2Fs-ff7a1a?style=for-the-badge" alt="958 tok/s 16-slot decode" />
@@ -21,7 +21,7 @@
 
 | Profile | Real Coding *(4K, `medium`, `T=0.6`, 0-KL)* | Max Single-Stream *(C++ LRU code / copy-edit)* | Max Batch *(16-slot greedy / `T=0.6`)* |
 |---|---:|---:|---:|
-| **`2× RTX 3090 · UD-IQ4_XS`** *(`128K` ctx)* | **`423 tok/s`** *(446 peak; 411 full-sweep)* | **`522 tok/s`** *(554 pk · 658 edit)* | **`958` / `945 tok/s`** |
+| **`2× RTX 3090 · UD-IQ4_XS`** *(`128K` ctx)* | **`411–423 tok/s`** *(411 full-sweep / 423 HEAD)* | **`522 tok/s`** *(554 pk · 658 edit)* | **`958` / `945 tok/s`** |
 | **`2× RTX 3090 · True Q8_0`** *(`64K` ctx)* | **`343 tok/s`** *(355 peak)* | **`432 tok/s`** *(438 steady · 592 edit)* | **`832` / `843 tok/s`** |
 | **`1× RTX 3090 · UD-IQ4_XS`** *(`64K` ctx, GPU 0 idle)* | **`314 tok/s`** *(327 peak)* | **`392 tok/s`** *(410 pk · 559 edit)* | **`652` / `646 tok/s`** |
 
@@ -99,7 +99,7 @@ Measured via [`tests/bench_aggregate.py`](tests/bench_aggregate.py) (`--repeats 
 | **`2× RTX 3090` `True Q8_0`** (`64K` / `16` slots) | **`360.4`** (`329.2` w) | **`656.7`** / `569.7` (`82.1`) | **`674.0`** / `578.6` (`84.2`) | **`831.5`** / `702.0` (`52.0`) | **`842.8`** / `701.7` (`52.7`) | `1.45 / 3.56 GiB` |
 | **`1× RTX 3090` `UD-IQ4_XS`** (`GPU 1`, `64K` / `16` slots) | **`405.7`** (`372.0` w) | **`584.7`** / `514.7` (`73.1`) | **`577.1`** / `506.9` (`72.1`) | **`652.3`** / `570.1` (`40.8`) | **`645.6`** / `561.2` (`40.4`) | `1.12 GiB` (`GPU 0` idle) |
 
-*Note on KV pool sizing, reservation & scheduling:* `--max-seq` sets the shared paged KV pool capacity across all concurrent slots (e.g., `131,072` tokens on `2× 3090 UD-IQ4_XS` shared across up to `16` slots). Prompts exceeding `max_seq` or containing invalid token IDs/non-numeric parameters fail fast with **HTTP `400`**; concurrent arrivals check both physically free KV pages and active requests' remaining `max_tokens` KV page reservations (`daemon_common.hpp`), staying queued in backpressure rather than overcommitting mid-decode. Note that prefill currently runs inline on the daemon loop before resuming decode steps, and any unrecoverable KV exhaustion fails cleanly with **HTTP `503`** rather than writing past page bounds.
+*Note on KV pool sizing, reservation & scheduling:* `--max-seq` sets the shared paged KV pool capacity across all concurrent slots (e.g., `131,072` tokens on `2× 3090 UD-IQ4_XS` shared across up to `16` slots). `server/server.py` defaults `max_tokens` to `4096` so 16 concurrent default requests fit cleanly under full KV reservation on `64K`+ pools (callers needing longer outputs pass `max_tokens` explicitly). Prompts exceeding `max_seq` or containing invalid token IDs/non-numeric parameters fail fast with **HTTP `400`**; concurrent arrivals check both physically free KV pages and active requests' remaining `max_tokens` KV reservations (`daemon_common.hpp`), with bounded head-of-line (HoL) bypass (up to 4 bypasses) so small requests behind a large queued request can still batch without starving the large request. Note that prefill currently runs inline on the daemon loop before resuming decode steps, and any unrecoverable KV exhaustion fails cleanly with **HTTP `503`** rather than writing past page bounds.
 
 ---
 
@@ -117,8 +117,8 @@ Re-measured on **HEAD** across **48 teacher-forced Top-20 logprob checkpoints** 
 
 *Known numerical trade-offs:*
 - **Native `Q6_K` `lm_head` & `Q8_1` DP4A Shared-Expert Down (`k_shexp_down_q8_dp4a`):** `MatQ6_K_SOA` rounds each `Q6_K` sub-block scale `d * sc` to FP16, and `k_shexp_down_q8_dp4a` quantizes shared-expert hidden activations to `int8` per 32-element block. On `UD-IQ4_XS`, this raises 48-ckpt Mean KL vs `llama.cpp UD-IQ4_XS` from `0.0653` to `0.0807` while improving greedy rollout exact matches to `7/10` (`0.8945` char sim); on `True Q8_0`, Mean KL vs `llama.cpp Q8_0` improved to `0.0710` (`6/10` exact).
-- **Fused `atomicAdd` `Q4_K` MoE Down (`UD-IQ4_XS` only):** Trades strict bit-repeatability across runs (~1-ULP FP32 accumulation-order variance on razor-thin logit ties) for `-0.156 ms/step`. `True Q8_0` uses deterministic reduction and passes exact `seed=42` repeatability.
-- **Stochastic Speculative Sampling (`temperature > 0`):** Performs exact `0-KL` (relative to Silex's own target logits) Leviathan/Chen rejection sampling (plus opt-in Sun et al. Block Verification via `SILEX_BLOCK_VERIFY=1`) over merged top-256 sharded logits with exact global `sum_exp` (GPU kernel verified against FP64 CPU to `1.29e-7` relative error in `tests/test_gpu_sampler_verify.cu`), exact missing-mass shortlist certification + automatic full-vocab D2H fallback, and strict stop-at-first-peak online-EMA `OPTK` (`T=2..8`, verified `TV = 0.00423` over 250K Monte Carlo trials).
+- **Fused `atomicAdd` `Q4_K` MoE Down (`UD-IQ4_XS` only):** Trades strict bit-repeatability across runs for `-0.156 ms/step`. Because FP32 `atomicAdd` order is non-deterministic, greedy `UD-IQ4_XS` rollouts typically diverge within 512 tokens across repeats (producing different verify-step counts on most prompts). `True Q8_0` uses deterministic reduction and deterministic static `OPTK` timings when an explicit `seed` is passed, giving bit-identical repeatability (`seed=42` exact).
+- **Stochastic Speculative Sampling (`temperature > 0`):** Performs exact `0-KL` (relative to Silex's own target logits) Leviathan/Chen rejection sampling (plus opt-in Sun et al. Block Verification via `SILEX_BLOCK_VERIFY=1`) over merged top-256 sharded logits with exact global `sum_exp` (GPU kernel verified against FP64 CPU to `1.29e-7` relative error in `tests/test_gpu_sampler_verify.cu`), exact missing-mass shortlist certification + automatic full-vocab D2H fallback, and strict stop-at-first-peak online-EMA `OPTK` with stale-arm exploration (`T=2..8`, verified `TV = 0.00423` over 250K Monte Carlo trials with biased-rule negative control; uses fixed timings when an explicit `seed` is passed for bit-reproducibility on `True Q8_0`).
 
 ---
 
@@ -218,7 +218,8 @@ All compiled-in defaults are hardware- and language-neutral. Optional tuning and
 
 | Variable | Default | Scope / Purpose |
 |---|---|---|
-| `SILEX_EP_G1_WT` | `100` | Relative GPU 1 cost weight (`100` = symmetric 50/50 split; e.g. `108` for `300 W` GPU 0 / `260 W` GPU 1) |
+| `SILEX_EP_G1_WT` | `100` | Relative GPU 1 cost weight across verify & ragged (`100` = symmetric 50/50 split; e.g. `108` for `300 W` GPU 0 / `260 W` GPU 1) |
+| `SILEX_EP_SHARED` | *auto* | Override count of EP=2 replicated shared experts on 2-GPU `UD-IQ4_XS` (default auto-fills free VRAM, `140` at `128K` ctx) |
 | `SILEX_DF2_VOCAB` | `0` | DFlash2 drafter vocab slice (`0` = full `248,320` vocab; `65536` = faster English/code drafting, auto-fallback on `anchor >= slice`) |
 | `SILEX_OPTK` | `-1` | Continuous stop-at-first-peak `OPTK` (`-1` = auto ON for sampled / `th3/th5` for greedy, `1` = on, `0` = off) |
 | `SILEX_GAMMA` / `SILEX_MINK` | `1.35` / `1` | `OPTK` survival decay exponent and minimum draft length |
@@ -255,7 +256,7 @@ All compiled-in defaults are hardware- and language-neutral. Optional tuning and
 | `server/server.py`, `server/tokenizer_loader.py` | OpenAI HTTP/SSE server (streaming tools, multi-turn tools, multi-image SVE1, `CANCEL`, `/health` 503) |
 | `configs/` | Portable `llama-swap.example.yaml` and optional machine/workload profile (`custom-profile.example.env`) |
 | `benchmarks/` | Committed raw JSON outputs for HEAD 48-ckpt fidelity (`fidelity_head_*.json`), HEAD spotcheck, and full 5-run Dec 10 sweeps (`dec10/`) |
-| `tests/` | Host unit tests (`test_host_unit.cpp`, `test_scheduler_unit.cpp`, `test_server_unit.py` — 22 tests via `make test-cpu`), GPU sampler kernel reference test (`test_gpu_sampler_verify.cu`), live GPU sparse-parity & hardening suite (`verify_gpu_hardening.py`), parity (`verify_m1_parity.py`), speculative (`run_m2b_suite.py`), `256K` needle (`run_m3_needle.py`), HTTP (`test_m4_suite.py`, `test_m5_http.py`), shootout (`bench_shootout.py`), and `B=1,8,16` aggregate (`bench_aggregate.py`) |
+| `tests/` | Host unit tests (`test_host_unit.cpp`, `test_scheduler_unit.cpp`, `test_server_unit.py` — 23 tests via `make test-cpu`, also run in `.github/workflows/ci.yml`), GPU kernel verification suite (`test_gpu_sampler_verify.cu`: FP64-ref logits top-K/sum-exp, GPU `k_gemm_q6_k_soa_exact`, and 256-tok prefill vs 1-tok decode bit-identical top-512 block selection), live GPU sparse-parity & hardening (`verify_gpu_hardening.py`), parity (`verify_m1_parity.py`), speculative (`run_m2b_suite.py`), `256K` needle (`run_m3_needle.py`), HTTP (`test_m4_suite.py`, `test_m5_http.py`), shootout (`bench_shootout.py`), and `B=1,8,16` aggregate (`bench_aggregate.py`) |
 
 ---
 
