@@ -308,6 +308,7 @@ public:
     bool has_dflash2() const { return dflash2_.is_loaded(); }
     int  df2_vocab() const { return dflash2_.is_loaded() ? dflash2_.draft_vocab_g0() : 0; }
     const SpecDraftPolicy& spec_policy() const { return spec_policy_; }
+    void debug_read_last_qsa_sel_blocks(int idx, int32_t out_512[kIdxTopBlocks]) const;
     bool has_loop() const { return loop_.is_loaded(); }
 
 private:

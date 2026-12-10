@@ -476,31 +476,109 @@ void test_prefill_vs_decode_top512_selection() {
         CUDA_OK(cudaMemcpy(out_sel.data(), d_sel, out_sel.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
     };
 
-    std::vector<int32_t> sel_decode, sel_prefill_fixed, sel_prefill_old;
+    std::vector<int32_t> sel_decode, sel_prefill_fixed, sel_prefill_old, sel_ragged_b2;
     run_mode(1,     /*pre_commit=*/false, sel_decode);
     run_mode(CHUNK, /*pre_commit=*/true,  sel_prefill_fixed);
     run_mode(CHUNK, /*pre_commit=*/false, sel_prefill_old); // negative control (old bug)
 
-    int mismatches_fixed = 0;
-    int mismatches_old   = 0;
+    // Also verify the REAL ragged kernels (k_qsa_idx_score_blocks_ragged, k_qsa_idx_select_top512_ragged,
+    // k_qsa_idx_commit_kpool_ragged) at B=2 with non-trivial interleaved page tables:
+    //   slot 0 uses even pages [0, 2, 4, ...] with the exact SEQ sequence
+    //   slot 1 uses odd  pages [1, 3, 5, ...] with an independent sequence
+    {
+        struct TestRaggedSlot {
+            int pos;
+            const int32_t* page_table;
+            float* idx_tail[1];
+        };
+        struct TestRaggedPkt {
+            TestRaggedSlot slots[2];
+        };
+        const int rag_pages = MAX_PAGES * 2;
+        const int rag_blks  = rag_pages * kIdxBlocksPerPg;
+        std::vector<int32_t> pt0(MAX_PAGES), pt1(MAX_PAGES);
+        for (int i = 0; i < MAX_PAGES; ++i) { pt0[i] = 2 * i; pt1[i] = 2 * i + 1; }
+
+        int8_t  *dr_kpool_qs = nullptr, *dr_q_qs = nullptr;
+        half    *dr_kpool_d  = nullptr;
+        float   *dr_q_d = nullptr, *dr_k_f32 = nullptr, *dr_ktail0 = nullptr, *dr_ktail1 = nullptr, *dr_scores = nullptr;
+        int32_t *dr_pt0 = nullptr, *dr_pt1 = nullptr, *dr_sel = nullptr;
+        TestRaggedPkt *dr_pkt = nullptr;
+
+        CUDA_OK(cudaMalloc(&dr_kpool_qs, size_t(rag_blks) * 128));
+        CUDA_OK(cudaMalloc(&dr_kpool_d,  size_t(rag_blks) * 4 * sizeof(half)));
+        CUDA_OK(cudaMalloc(&dr_q_qs,     2 * 512));
+        CUDA_OK(cudaMalloc(&dr_q_d,      2 * 16 * sizeof(float)));
+        CUDA_OK(cudaMalloc(&dr_k_f32,    2 * 128 * sizeof(float)));
+        CUDA_OK(cudaMalloc(&dr_ktail0,   4 * 128 * sizeof(float)));
+        CUDA_OK(cudaMalloc(&dr_ktail1,   4 * 128 * sizeof(float)));
+        CUDA_OK(cudaMalloc(&dr_scores,   size_t(2) * rag_blks * sizeof(float)));
+        CUDA_OK(cudaMalloc(&dr_pt0,      MAX_PAGES * sizeof(int32_t)));
+        CUDA_OK(cudaMalloc(&dr_pt1,      MAX_PAGES * sizeof(int32_t)));
+        CUDA_OK(cudaMalloc(&dr_sel,      size_t(2) * kIdxTopBlocks * sizeof(int32_t)));
+        CUDA_OK(cudaMalloc(&dr_pkt,      sizeof(TestRaggedPkt)));
+
+        CUDA_OK(cudaMemset(dr_kpool_qs, 0, size_t(rag_blks) * 128));
+        CUDA_OK(cudaMemset(dr_kpool_d,  0, size_t(rag_blks) * 4 * sizeof(half)));
+        CUDA_OK(cudaMemset(dr_ktail0,   0, 4 * 128 * sizeof(float)));
+        CUDA_OK(cudaMemset(dr_ktail1,   0, 4 * 128 * sizeof(float)));
+        CUDA_OK(cudaMemcpy(dr_pt0, pt0.data(), MAX_PAGES * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(dr_pt1, pt1.data(), MAX_PAGES * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        sel_ragged_b2.assign(size_t(SEQ) * kIdxTopBlocks, 0);
+        for (int pos = 0; pos < SEQ; ++pos) {
+            const int peer_pos = (pos * 7 + 13) % SEQ;
+            TestRaggedPkt hpkt{};
+            hpkt.slots[0] = {pos, dr_pt0, {dr_ktail0}};
+            hpkt.slots[1] = {pos, dr_pt1, {dr_ktail1}};
+            CUDA_OK(cudaMemcpy(dr_pkt, &hpkt, sizeof(TestRaggedPkt), cudaMemcpyHostToDevice));
+
+            CUDA_OK(cudaMemcpy(dr_q_qs,       h_q_qs.data()  + size_t(pos)      * 512, 512, cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(dr_q_qs + 512, h_q_qs.data()  + size_t(peer_pos) * 512, 512, cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(dr_q_d,        h_q_d.data()   + size_t(pos)      * 16,  16 * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(dr_q_d + 16,   h_q_d.data()   + size_t(peer_pos) * 16,  16 * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(dr_k_f32,      h_k_f32.data() + size_t(pos)      * 128, 128 * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(dr_k_f32 + 128,h_k_f32.data() + size_t(peer_pos) * 128, 128 * sizeof(float), cudaMemcpyHostToDevice));
+
+            k_qsa_idx_score_blocks_ragged<<<dim3((rag_blks + 255) / 256, 2), 256>>>(
+                dr_q_qs, dr_q_d, dr_kpool_qs, dr_kpool_d, dr_pkt, dr_scores, rag_blks);
+            k_qsa_idx_select_top512_ragged<<<2, 512>>>(dr_scores, dr_pkt, dr_sel, rag_blks);
+            k_qsa_idx_commit_kpool_ragged<<<2, 128>>>(dr_k_f32, dr_kpool_qs, dr_kpool_d, dr_pkt, 0);
+            if (pos >= 2052) {
+                CUDA_OK(cudaMemcpy(sel_ragged_b2.data() + size_t(pos) * kIdxTopBlocks,
+                                   dr_sel, size_t(kIdxTopBlocks) * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            }
+        }
+        CUDA_OK(cudaDeviceSynchronize());
+        cudaFree(dr_kpool_qs); cudaFree(dr_kpool_d); cudaFree(dr_q_qs); cudaFree(dr_q_d);
+        cudaFree(dr_k_f32); cudaFree(dr_ktail0); cudaFree(dr_ktail1); cudaFree(dr_scores);
+        cudaFree(dr_pt0); cudaFree(dr_pt1); cudaFree(dr_sel); cudaFree(dr_pkt);
+    }
+
+    int mismatches_fixed  = 0;
+    int mismatches_ragged = 0;
+    int mismatches_old    = 0;
     // Sparse selection activates when (pos >> 2) > 512, i.e., pos >= 2052!
     for (int pos = 2052; pos < SEQ; ++pos) {
         const int32_t* ref = sel_decode.data() + size_t(pos) * kIdxTopBlocks;
         const int32_t* fix = sel_prefill_fixed.data() + size_t(pos) * kIdxTopBlocks;
+        const int32_t* rag = sel_ragged_b2.data() + size_t(pos) * kIdxTopBlocks;
         const int32_t* old = sel_prefill_old.data() + size_t(pos) * kIdxTopBlocks;
         for (int k = 0; k < kIdxTopBlocks; ++k) {
             if (fix[k] != ref[k]) mismatches_fixed++;
+            if (rag[k] != ref[k]) mismatches_ragged++;
             if (old[k] != ref[k]) mismatches_old++;
         }
     }
-    CHECK(mismatches_fixed == 0, "256-tok prefill top-512 block selection MUST be 100% bit-identical to 1-tok decode");
-    CHECK(mismatches_old > 1000, "negative control: old post-score commit diverges on 256-tok prefill chunks");
+    CHECK(mismatches_fixed == 0,  "256-tok prefill top-512 block selection MUST be 100% bit-identical to 1-tok decode");
+    CHECK(mismatches_ragged == 0, "ragged B=2 top-512 block selection MUST be 100% bit-identical to 1-tok decode");
+    CHECK(mismatches_old > 1000,  "negative control: old post-score commit diverges on 256-tok prefill chunks");
 
     cudaFree(d_q_qs); cudaFree(d_q_d); cudaFree(d_k_f32); cudaFree(d_ktail);
     cudaFree(d_kpool_qs); cudaFree(d_kpool_d); cudaFree(d_ptbl);
     cudaFree(d_pos); cudaFree(d_scores); cudaFree(d_sel);
-    std::printf("[PASS] test_prefill_vs_decode_top512_selection (fixed_mismatches=%d / %d, old_bug_mismatches=%d)\n",
-                mismatches_fixed, (SEQ - 2052) * kIdxTopBlocks, mismatches_old);
+    std::printf("[PASS] test_prefill_vs_decode_top512_selection (prefill_mismatches=%d, ragged_b2_mismatches=%d / %d, old_bug_mismatches=%d)\n",
+                mismatches_fixed, mismatches_ragged, (SEQ - 2052) * kIdxTopBlocks, mismatches_old);
 }
 
 } // namespace

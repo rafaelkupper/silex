@@ -113,7 +113,10 @@ def verify_sparse_parity(base_url: str, model: str, require_exact: bool) -> bool
     assert det_rag, "Deterministic ragged repeatability (ragged_a==ragged_b) failed!"
     if require_exact:
         assert det_solo, "Deterministic solo repeatability (solo_a==solo_b) failed!"
-        assert lcp >= 32, f"solo vs ragged diverged too early (lcp={lcp})"
+        min_len = min(len(text_solo_a), len(text_rag_a))
+        exact_cross = (text_solo_a == text_rag_a)
+        print(f"[SPARSE-PARITY] exact_solo_vs_ragged={exact_cross} (lcp={lcp}/{min_len} chars)", flush=True)
+        assert lcp >= min(min_len, 128), f"solo vs ragged diverged too early (lcp={lcp}/{min_len})"
     return det_solo and det_rag
 
 

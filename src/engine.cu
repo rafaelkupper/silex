@@ -283,6 +283,17 @@ bool Qwen4Engine::init_loop_adapter(const std::string& safetensors_path, std::st
     return loop_.load(safetensors_path, 2, err);
 }
 
+void Qwen4Engine::debug_read_last_qsa_sel_blocks(int idx, int32_t out_512[kIdxTopBlocks]) const {
+    if (idx < 0 || idx >= kMaxPrefillT || !st_[0].b_idx_sel_blocks) return;
+    Q4_CUDA_CHECK(cudaSetDevice(0));
+    Q4_CUDA_CHECK(cudaStreamSynchronize(st_[0].comp_s));
+    Q4_CUDA_CHECK(cudaMemcpy(
+        out_512,
+        st_[0].b_idx_sel_blocks + size_t(idx) * kIdxTopBlocks,
+        size_t(kIdxTopBlocks) * sizeof(int32_t),
+        cudaMemcpyDeviceToHost));
+}
+
 void Qwen4Engine::destroy() {
     dflash2_.destroy();
     loop_.destroy();
