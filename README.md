@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/License-MIT-18181c?style=for-the-badge" alt="MIT License" />
 </p>
 
-> **511 tok/s** fresh C++ code (`482` wall), **296 tok/s** sampled real-world thinking+coding (`medium`, `temp=0.6`), and **1,005–1,019 tok/s** 16-concurrent decode aggregate (**837–847 tok/s** wall including all 16 prefills) on **2× RTX 3090 over PCIe 3.0 PHB (no NVLink / no CUDA P2P)** · **380 tok/s** fresh code, **251 tok/s** sampled thinking+coding, and **695 tok/s** 16-concurrent decode (**608** wall) on **1× RTX 3090** (leaving the other GPU 100% idle). Full `qwen4exp` hybrid architecture: 30 GDN + 10 Sparse QSA + 4-stream Hyper-Connections + Layer-1 PLE + 256-expert MoE + DFlash2 + Wide-64 Suffix + Looped `T=2` + `256K` paged `int8` KV.
+> **511 tok/s** fresh C++ code (`482` wall), **296–359 tok/s** sampled real-world thinking+coding (`medium`, `temp=0.6`, post-fix), and **1,005–1,019 tok/s** 16-concurrent decode aggregate (**837–847 tok/s** wall including all 16 prefills) on **2× RTX 3090 over PCIe 3.0 PHB (no NVLink / no CUDA P2P)** · **380 tok/s** fresh code, **251–255 tok/s** sampled thinking+coding, and **695 tok/s** 16-concurrent decode (**608** wall) on **1× RTX 3090** (leaving the other GPU 100% idle). Full `qwen4exp` hybrid architecture with identical sparse top-512 QSA Lightning Indexer math across 1-GPU, 2-GPU, single-stream, and ragged continuous batching: 30 GDN + 10 Sparse QSA + 4-stream Hyper-Connections + Layer-1 PLE + 256-expert MoE + DFlash2 + Wide-64 Suffix + Looped `T=2` + `256K` paged `int8` KV.
 
 ### Live Demo — `2× RTX 3090` (`UD-IQ4_XS`, Real-Time Unedited Recording)
 
@@ -40,14 +40,15 @@
 |---|---|---|---|
 | **Raw `T=1` CUDA Graph Decode** | **`191.2 tok/s`** | **`185.3 tok/s`** | **`177.8 tok/s`** |
 | **Fresh C++ Code (`strata_code_cpp_512`, greedy)** | **`510.9 tok/s`** (`482.0` wall) | **`380.1 tok/s`** (`+18.2%` vs Strata `321.6`) | **`419.8 tok/s`** (`461.8` M2B `code_lru`) |
-| **Real Coding (`medium`, sampled `T=0.6`, `4096` tok, `T=1`)** | **`295.5 tok/s`** (`293.8` wall) | **`251.0 tok/s`** (`249.9` wall) | — |
-| **Real Coding (`medium`, sampled `T=0.6`, Looped `T=2`)** | **`108.3–112.2 tok/s`** (`107.7–111.5` wall) | *`T=1` only* | **`113.8 tok/s`** *(greedy `T=2`)* |
+| **Real Coding (`medium`, sampled `T=0.6`, `T=1`, post-fix)** | **`359.4 tok/s`** `2K` (`355.0` wall) / **`295.5`** `4K` | **`255.1 tok/s`** `2K` (`252.9` wall) / **`251.0`** `4K` | — |
+| **Real Coding (`medium`, sampled `T=0.6`, Looped `T=2`, post-fix)** | **`112.9 tok/s`** (`112.3` wall) | *`T=1` only* | **`113.8 tok/s`** *(greedy `T=2`)* |
 | **Thinking Math (`think_math_512`, greedy)** | **`523.5–545.1 tok/s`** | **`379.7 tok/s`** (`+5.0%` vs Strata `361.7`) | **`431.4 tok/s`** |
-| **Prose (`prose_greedy_400` / `prose_stoch_400`)** | **`249.2`** / **`239.9 tok/s`** | `199.2` / `173.0 tok/s` | `209.6` / `197.6 tok/s` |
+| **Sampled Prose / Code (`temp=0.6`, post-fix `verify_gpu_hardening.py`)** | **`266.4`** (`256.4` wall) / **`265.6 tok/s`** (`258.0` wall) | **`192.9`** (`188.0` wall) / **`245.5 tok/s`** (`239.6` wall) | `209.6` *(greedy)* |
+| **Mixed-Temp Ragged (`B=4`, `T=0/0.3/0.6/1.0`, graphed)** | **`329.4 agg tok/s`** | **`243.8 agg tok/s`** | **`311.3 agg tok/s`** |
 | **Wide-64 Copy-Edit (`code_copyedit_wide64`)** | **`652.2`** HTTP / **`820.0`** M2B | **`595.9`** shootout / **`696.4`** HTTP | **`618.5`** shootout / **`755.1`** M2B |
 | **8-Concurrent Aggregate (`B=8`, 16-slot CUDA Graph)** | **`827–843 tok/s`** dec (`706–718` wall, `103–105/user`) | **`600.4 tok/s`** dec (`532.0` wall, `75.1/user`) | **`725.0 tok/s`** dec (`624.8` wall, `90.6/user`) |
 | **16-Concurrent Aggregate (`B=16`, 16-slot CUDA Graph)** | **`1,005–1,019 tok/s`** dec (`837–847` wall, `63–64/user`) | **`695.3 tok/s`** dec (`608.3` wall, `43.5/user`) | **`880.8 tok/s`** dec (`740.0` wall, `55.0/user`) |
-| **Long Context (`64K–256K` Needle Recall)** | `64K–256K` sparse top-512 (single + ragged) | `64K` paged `int8` KV (`1.2 GiB` free @ 16 slots) | **`3/3` @ `64K` & `3/3` @ `256K`** (`1,735 tok/s` prefill, `177 tok/s` decode) |
+| **Long Context (`64K–256K` Sparse Top-512 Parity)** | `64K–256K` deterministic sparse top-512 (single + ragged) | `64K` deterministic sparse top-512 (single + ragged, `1.2 GiB` free) | **`3/3` @ `64K` & `3/3` @ `256K`** (`5,734`-tok `0`-diff repeat) |
 | **Quality / Vision / Thermals** | `M4 8/8 PASS`, `5/5` probe, `0 MiB` Vision, `45–55°C` | `M5 ALL PASS`, `5/5` probe, `0 MiB` Vision, `55–59°C` | `seed=42 PASS`, `46–57°C` |
 
 ### Complete 11-Prompt Head-to-Head Shootout + Real Coding (`tests/bench_shootout.py`)
@@ -57,30 +58,32 @@ Reporting **every prompt** in the suite without omission (including lower-accept
 | Prompt (400–512 tok; `real_coding` = 4,096 tok) | `Strata SM86 1× 3090` | `Silex 1× 3090` (GPU 1) | `1-GPU Delta` | `Silex 2× 3090 UD-IQ4_XS` |
 |---|---:|---:|---:|---:|
 | `prose_greedy_400` | `211.0` | `199.2` | `-5.6%` | **`249.2 tok/s`** |
-| `prose_stoch_400` (`temp=0.7`) | `203.5` | `173.0` | `-15.0%` | **`239.9 tok/s`** |
+| `prose_stoch_400` *(re-measured post-fix, `temp=0.6`)* | `203.5` *(`0.7`)* | `192.9` (`188.0` wall) | `-5.2%` | **`266.4 tok/s`** (`256.4` wall) |
 | `fresh_code_py_512` | `287.6` | **`325.1`** | **`+13.0%`** | **`434.1 tok/s`** |
 | `fresh_code_cpp_512` | `252.5` | **`274.3`** | **`+8.6%`** | **`352.2 tok/s`** |
-| `fresh_code_stoch_512` (`temp=0.7`) | `296.4` | `288.2` | `-2.8%` | **`424.0 tok/s`** |
+| `fresh_code_stoch_512` *(re-measured post-fix, `temp=0.6`)* | `296.4` *(`0.7`)* | `245.5` (`239.6` wall) | `-17.2%` | **`265.6 tok/s`** (`258.0` wall) |
 | `think_math_512` | `361.7` | `312.9` *(cvec)* / **`379.7`** *(Pass 2)* | **`+5.0%`** | **`523.5–545.1 tok/s`** |
 | `think_math_hard_512` | `310.4` | **`374.8–390.2`** | **`+20.7%`** | **`468.8 tok/s`** |
 | `code_copyedit_wide64` | `473.5` | **`595.9`** | **`+25.9%`** | **`650.8 tok/s`** *(M2B: `820.0`)* |
 | `strata_code_py_512` | `316.6` | **`316.9`** | **`+0.1%`** | **`400.9 tok/s`** |
 | `strata_code_cpp_512` | `321.6` | **`380.1`** | **`+18.2%`** | **`510.9 tok/s`** (`482.0` wall) |
 | `strata_math_think_512` | `364.1` | **`373.9`** | **`+2.7%`** | **`470.8–525.3 tok/s`** |
-| **`real_coding_med_samp_t1`** *(medium, `T=0.6`, `top_p=0.95`, `min_p=0.05`)* | — | **`251.0`** (`249.9` wall) | — | **`295.5 tok/s`** (`293.8` wall) |
-| **`real_coding_med_samp_t2`** *(medium, `T=0.6`, Looped `T=2`)* | — | *N/A* | — | **`108.3–112.2 tok/s`** (`107.7–111.5` wall) |
+| **`real_coding_med_samp_t1`** *(medium, `T=0.6`, post-fix, `2K`/`4K`)* | — | **`255.1`** (`252.9` wall) / **`251.0`** | — | **`359.4 tok/s`** (`355.0` wall) / **`295.5`** |
+| **`real_coding_med_samp_t2`** *(medium, `T=0.6`, Looped `T=2`, post-fix)* | — | *N/A* | — | **`112.9 tok/s`** (`112.3` wall) |
+
+*Benchmark date note:* All sampled (`temp > 0`) rows above were re-measured on Dec 9, 2026 via [`tests/verify_gpu_hardening.py`](tests/verify_gpu_hardening.py) after fixing stochastic verify logit materialization (`graph_verify4/6/8_stoch` with `WRITE_LOGITS=true`) and adding CUDA-graphed stochastic ragged batching with per-slot `inv_temp`. Earlier greedy rows come from `tests/bench_shootout.py`.
 
 ### Concurrent Aggregate Scaling (`B = 1, 8, 16`, 256 tokens/request, `64K` context, 16 slots)
 
-Measured via [`tests/bench_aggregate.py`](tests/bench_aggregate.py) against `/v1/chat/completions` with distinct coding/systems prompts (`8/8` and `16/16` verified distinct & coherent). `B = 1` runs the DFlash2 + Wide-64 Suffix speculative path; `B = 2..16` transitions to lazy-captured per-`B` CUDA-Graphed ragged continuous batching (with sparse top-512 Lightning Indexer parity on `2× RTX 3090` for `pos >= 2048` and zero AllReduce on `1× RTX 3090`):
+Measured via [`tests/bench_aggregate.py`](tests/bench_aggregate.py) against `/v1/chat/completions` with distinct coding/systems prompts (`8/8` and `16/16` verified distinct & coherent). `B = 1` runs the DFlash2 + Wide-64 Suffix speculative path (and recovers Wide-64 Suffix speculation after returning from ragged to `B = 1` on slot 0); `B = 2..16` runs lazy-captured per-`B` CUDA-Graphed ragged continuous batching (for both greedy and mixed-temperature stochastic batches with exact per-slot `inv_temp`, and deterministic top-512 sparse Lightning Indexer parity on both `2× 3090` and `1× 3090` past `2,048` tokens):
 
 | Silex Profile | `B = 1` Decode (`spec`) | `B = 8` Decode Agg (`per-user`) | `B = 8` Wall Agg *(incl. 8 prefills)* | `B = 16` Decode Agg (`per-user`) | `B = 16` Wall Agg *(incl. 16 prefills)* | Free VRAM @ 64K / 16 slots |
 |---|---:|---:|---:|---:|---:|---|
 | **`2× RTX 3090` `UD-IQ4_XS`** *(with sparse ragged idx)* | `490–595 tok/s` | **`827.1 tok/s`** (`103.4`) | `706.1 tok/s` (`88.3`) | **`1,004.9 tok/s`** (`62.8`) | `836.5 tok/s` (`52.3`) | `7.9 / 11.5 GiB` |
 | **`2× RTX 3090` `True Q8_0`** (`EP=2/TP=2`) | `363.0 tok/s` | **`725.0 tok/s`** (`90.6`) | `624.8 tok/s` (`78.1`) | **`880.8 tok/s`** (`55.0`) | `740.0 tok/s` (`46.3`) | `1.6 / 3.5 GiB` |
-| **`1× RTX 3090` `UD-IQ4_XS`** (`GPU 1` only) | `380.0 tok/s` | **`600.4 tok/s`** (`75.1`) | `532.0 tok/s` (`66.5`) | **`695.3 tok/s`** (`43.5`) | `608.3 tok/s` (`38.0`) | `1.2 GiB` (`GPU 0` `0%` idle) |
+| **`1× RTX 3090` `UD-IQ4_XS`** *(with sparse ragged idx, `GPU 1`)* | `380.0 tok/s` | **`600.4 tok/s`** (`75.1`) | `532.0 tok/s` (`66.5`) | **`695.3 tok/s`** (`43.5`) | `608.3 tok/s` (`38.0`) | `1.2 GiB` (`GPU 0` `0%` idle) |
 
-*Note on KV pool sizing:* `--max-seq` sets the shared paged KV pool capacity across all concurrent slots (e.g., `65,536` tokens shared across up to `16` slots). If active requests or an oversized prompt exhaust the KV pool, Silex fails fast with HTTP `503` (`KV cache pool exhausted`) rather than writing past page bounds.
+*Note on KV pool sizing & admission:* `--max-seq` sets the shared paged KV pool capacity across all concurrent slots (e.g., `65,536` tokens shared across up to `16` slots). Prompts exceeding `max_seq` or containing invalid token IDs fail fast with **HTTP `400`**; concurrent arrivals when free KV pages cannot cover prompt + decode headroom stay queued in backpressure until active slots drain, and any unrecoverable KV exhaustion fails cleanly with **HTTP `503`** rather than writing past page bounds.
 
 ---
 
@@ -115,10 +118,10 @@ Measured on **48 teacher-forced Top-20 logprob checkpoints** (Python code, math,
    - **`1×`-W-read `64×256` Shared Expert GU + Direct F32 Down** (`-0.30 ms`) + **`Q8_0` `__dp4a` MoE router with parallel `moe_out` zeroing** (`-0.16 ms`).
    - **Pure-PTX SM86 `mma.m16n8k32` INT8 Tensor-Core Prefill** (`1,735–1,826 tok/s` at `64K`–`256K` context).
 3. **Full Per-GPU CUDA Graphs + `1.23 ms` DFlash2 Q8 + Wide-64 Suffix Drafting:**
-   Whole-model CUDA Graphs for `T=1`, `T=4/6/8/16` greedy & stochastic verify, `T=256` TC prefill, `commit[1..8]`, and `B=1..16` ragged decode, paired with an 8-warp Shared-KV CUDA-Graphed DFlash2 drafter and Wide-64 SuffixDrafter.
+   Whole-model CUDA Graphs for `T=1`, `T=4/6/8/16` greedy & stochastic verify, `T=256` TC prefill, `commit[1..8]`, and `B=1..16` greedy & stochastic ragged decode (with per-slot `inv_temp`), paired with an 8-warp Shared-KV CUDA-Graphed DFlash2 drafter and Wide-64 SuffixDrafter (which automatically re-syncs when returning from ragged to `B=1` on slot 0).
 4. **Hardened Serving & Continuous Batching Layer:**
-   - `256K` Paged `int8` QSA KV Cache + 4-token compressed `int8` Lightning Indexer + Top-512 radix selector (identical math on both single-stream and `2× 3090` ragged continuous batching).
-   - Shared continuous-batching scheduler (`src/daemon_common.hpp`) with pre-step KV-pool exhaustion checks (HTTP `503`), client disconnect `CANCEL <rid>` slot reclamation, daemon-exit wakeup & `/health` `503`, streaming `<tool_call>` delta emission, multi-turn `tool_calls`/`role=tool` prompt history, multi-image `SVE1` concatenation, and cryptographic default seeds.
+   - `256K` Paged `int8` QSA KV Cache + 4-token compressed `int8` Lightning Indexer + **deterministic 32-bit radix + CTA prefix-sum top-512 selector** (zero `atomicAdd` tie-break races; identical sparse math on `2× 3090`, `1× 3090`, single-stream, and ragged continuous batching).
+   - Shared continuous-batching scheduler (`src/daemon_common.hpp`) with KV admission backpressure, HTTP `400` on invalid/oversized prompts vs HTTP `503` on KV pool exhaustion, streaming AND non-streaming disconnect `CANCEL <rid>` slot reclamation, `stop` sequences, `top_k`, `tool_choice` (`none`/`auto`/`required`/named), `response_format` validation, `data:`-only default `image_url` guard (opt in to local paths via `SILEX_ALLOW_LOCAL_IMAGE_PATHS=1`), daemon-exit wakeup & `/health` `503`, streaming `<tool_call>` delta emission, multi-turn `tool_calls`/`role=tool` prompt history, multi-image `SVE1` concatenation, overflow-checked GGUF/DFlash2/safetensors loaders, and cryptographic default seeds.
    - Native Looped `T=2` adapter (`Qwen4-35B-A3B-Loop.safetensors`) with `0 ms` overhead when thinking is off (`loop_direct_t1=true`), runtime control-vector (`cvec`) projection, optional `0 MiB` VRAM CPU-offloaded Vision sidecar, and automatic `60 ms` startup bad-VRAM slab quarantine (fails fast if bit errors persist after quarantine unless `SILEX_ALLOW_UNVERIFIED_VRAM=1` is set).
 
 ---
@@ -214,7 +217,7 @@ See [configs/llama-swap.example.yaml](configs/llama-swap.example.yaml) for a rea
 | `src/engine_1gpu.{hpp,cu}`, `src/server_daemon_1gpu.cu` | `1× RTX 3090` `EP=1/TP=1` engine & daemon (`silex-1gpu-daemon`) |
 | `server/server.py`, `server/tokenizer_loader.py` | OpenAI HTTP/SSE server (streaming tools, multi-turn tools, multi-image SVE1, `CANCEL`, `/health` 503) |
 | `configs/llama-swap.example.yaml` | Portable `llama-swap` config for all 3 profiles |
-| `tests/` | Host unit tests (`test_host_unit.cpp`, `test_server_unit.py`), parity (`verify_m1_parity.py`), speculative (`run_m2b_suite.py`), `256K` needle (`run_m3_needle.py`), HTTP (`test_m4_suite.py`, `test_m5_http.py`), shootout (`bench_shootout.py`), and `B=1,8,16` aggregate (`bench_aggregate.py`) |
+| `tests/` | Host unit tests (`test_host_unit.cpp`, `test_scheduler_unit.cpp`, `test_server_unit.py` — 19 tests via `make test-cpu`), live GPU sparse-parity & hardening suite (`verify_gpu_hardening.py`), parity (`verify_m1_parity.py`), speculative (`run_m2b_suite.py`), `256K` needle (`run_m3_needle.py`), HTTP (`test_m4_suite.py`, `test_m5_http.py`), shootout (`bench_shootout.py`), and `B=1,8,16` aggregate (`bench_aggregate.py`) |
 
 ---
 

@@ -136,7 +136,7 @@ def main():
            "511 tok/s fresh code · 524–545 think · 652 HTTP code · 820 copy-edit",
            font=f_h2, fill=TEXT_MAIN)
     d.text((tx, (hero_box[1] + 73) * S),
-           "Breaks 500 tok/s on $3.5k 2×3090 · Beats 5090 NInfer (500) & 2×5080 Basalt (461) · 5/5 quality",
+           "Breaks 500 tok/s on $3.5k 2×3090 · Beats 2×5080 Basalt (461) & 5090 Strata (419) · 5/5 quality",
            font=f_h3, fill=TEXT_MUT)
 
     teal_box = (186, 424, 534, 514)
