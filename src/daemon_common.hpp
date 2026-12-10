@@ -33,6 +33,7 @@ struct DaemonPendingReq {
     std::vector<int32_t> prompt_ids;
     std::vector<float> img_embs;
     int n_img = 0;
+    int bypass_count = 0;
 };
 
 template <typename StatsT>
@@ -171,6 +172,8 @@ void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = st
                     >> req.ids_path >> req.sve_path;
                 int top_k = 0;
                 if (iss >> top_k) req.sp.top_k = top_k;
+                int explicit_seed = 0;
+                if (iss >> explicit_seed) req.sp.explicit_seed = (explicit_seed != 0);
                 if (!req.rid.empty()) {
                     std::lock_guard<std::mutex> lk(q_mtx);
                     pending.push_back(std::move(req));
@@ -237,7 +240,11 @@ void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = st
             }
         }
 
-        // 2. Admit queued requests into free slots (up to max_slots), with KV headroom backpressure
+        // 2. Admit queued requests into free slots (up to max_slots), with KV reservation backpressure
+        //    and bounded head-of-line (HoL) bypass so smaller requests behind a large queued request
+        //    can still batch without starving the large request.
+        constexpr int kMaxHolBypasses = 4;
+        std::vector<DaemonPendingReq> deferred;
         while (true) {
             reap_cancelled();
             if (static_cast<int>(active.size()) >= engine.max_slots()) break;
@@ -281,7 +288,7 @@ void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = st
 
             // KV page admission reservation: account for BOTH this request's full max_tokens budget
             // AND the remaining unallocated reservation of all currently active requests so concurrent
-            // high-max_tokens requests (e.g. default max_tokens=32768) cannot overcommit and OOM mid-decode!
+            // high-max_tokens requests cannot overcommit and OOM mid-decode!
             const int prompt_pages    = (prompt_len + Traits::kMaxVerifyT + 64 + 127) / 128;
             const int effective_max   = std::clamp(pr.max_tokens, 1, std::max(1, engine.max_seq() - prompt_len));
             const int full_req_pages  = std::max(prompt_pages, (prompt_len + effective_max + Traits::kMaxVerifyT + 127) / 128);
@@ -294,9 +301,10 @@ void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = st
             }
             const int avail_unreserved = engine.free_kv_pages() - active_reserved_rem;
             if (!active.empty() && avail_unreserved < full_req_pages) {
-                std::lock_guard<std::mutex> lk(q_mtx);
-                pending.push_front(std::move(pr));
-                break;
+                const bool stop_bypass = deferred.empty() && (pr.bypass_count >= kMaxHolBypasses);
+                deferred.push_back(std::move(pr));
+                if (stop_bypass) break; // Anti-starvation: let pool drain for aged head request
+                continue;
             }
             if (active.empty() && engine.free_kv_pages() < prompt_pages) {
                 std::fprintf(out, "ERR %s KV cache pool exhausted during prefill\n", pr.rid.c_str());
@@ -309,6 +317,9 @@ void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = st
                 std::fprintf(out, "ERR %s no free slots available\n", pr.rid.c_str());
                 std::fflush(out);
                 continue;
+            }
+            if (!deferred.empty()) {
+                deferred.front().bypass_count++;
             }
 
             ActiveReq ar;
@@ -349,6 +360,12 @@ void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = st
                 continue;
             }
             active.push_back(std::move(ar));
+        }
+        if (!deferred.empty()) {
+            std::lock_guard<std::mutex> lk(q_mtx);
+            for (auto it = deferred.rbegin(); it != deferred.rend(); ++it) {
+                pending.push_front(std::move(*it));
+            }
         }
 
         reap_cancelled();

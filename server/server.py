@@ -300,7 +300,7 @@ class EngineClient:
 
     def submit(self, prompt_ids: list[int], max_tokens: int, temp: float, top_p: float,
                min_p: float, seed: int, loop_passes: int, eos_id: int,
-               emb_path: str = "-", top_k: int = 0) -> tuple[str, queue.Queue]:
+               emb_path: str = "-", top_k: int = 0, explicit_seed: bool = False) -> tuple[str, queue.Queue]:
         rid = uuid.uuid4().hex[:12]
         q: queue.Queue = queue.Queue()
         if not self.is_alive():
@@ -314,7 +314,7 @@ class EngineClient:
             f.write(struct.pack(f"<{len(prompt_ids)}i", *prompt_ids))
         cmd = (
             f"SUBMIT {rid} {max_tokens} {temp:.4f} {top_p:.4f} {min_p:.4f} "
-            f"{seed} {loop_passes} {eos_id} {tmp_ids} {emb_path} {int(top_k)}\n"
+            f"{seed} {loop_passes} {eos_id} {tmp_ids} {emb_path} {int(top_k)} {1 if explicit_seed else 0}\n"
         )
         try:
             with self.write_lock:
@@ -717,7 +717,9 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                     raw_max = body.get("max_completion_tokens")
                 if isinstance(raw_max, bool):
                     raise ValueError("max_tokens must be an integer")
-                max_toks = int(raw_max) if raw_max is not None else 32768
+                # Default 4096 allows full 16-way batching under KV reservation on 64K+ pools;
+                # callers needing longer outputs (e.g. heavy reasoning) pass max_tokens explicitly.
+                max_toks = int(raw_max) if raw_max is not None else 4096
                 if max_toks < 1:
                     raise ValueError("max_tokens must be >= 1")
 
@@ -751,6 +753,7 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
 
                 if isinstance(body.get("seed"), bool):
                     raise ValueError("seed must be an integer")
+                explicit_seed = (body.get("seed") is not None)
                 seed = resolve_seed(body)
 
                 effort = str(body.get("reasoning_effort", "")).lower()
@@ -780,7 +783,8 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                 return
 
             rid, q = engine.submit(
-                prompt_ids, max_toks, temp, top_p, min_p, seed, loop_passes, IM_END, emb_path, top_k=top_k
+                prompt_ids, max_toks, temp, top_p, min_p, seed, loop_passes, IM_END, emb_path,
+                top_k=top_k, explicit_seed=explicit_seed,
             )
             cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
             created = int(time.time())
