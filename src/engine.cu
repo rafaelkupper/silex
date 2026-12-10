@@ -1581,17 +1581,7 @@ std::vector<int32_t> Qwen4Engine::generate_speculative(
         }
         stats.draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dr0).count();
 
-        // Fast CUDA-graphed T=1 fallback when no drafter produced tokens (e.g. post-ragged suffix miss)!
-    if (draft_toks.empty() && sp.temperature <= 0.0f && !use_dflash2) {
-        StepResult sr = step_token(anchor, true);
-        if (stats) stats->verify_steps++;
-        slots_[0].pos = pos_;
-        slots_[0].history = history_;
-        if (sr.next_token >= 0) suffix_.append(sr.next_token);
-        return {sr.next_token};
-    }
-
-    const int K = static_cast<int>(draft_toks.size());
+        const int K = static_cast<int>(draft_toks.size());
         const int T = 1 + K;
         verify_buf[0] = anchor;
         for (int i = 0; i < K; ++i) verify_buf[1 + i] = draft_toks[i];
