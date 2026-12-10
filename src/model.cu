@@ -397,7 +397,12 @@ bool Qwen4Model::load(const std::string& trunk_path,
         if (!t0_g || !t0_d) return false;
         is_q4_moe = (t0_g->type == GgmlType::IQ4_XS && t0_d->type == GgmlType::Q4_K);
         const GgufTensor* t0_hcu = trunk_gguf.find("blk.0.hc_attn_up.weight");
-        is_q6k_hc = (t0_hcu && t0_hcu->type == GgmlType::Q6_K && t_oh_u->type == GgmlType::Q6_K);
+        const bool env_q6k_hc = []() {
+            const char* e = std::getenv("SILEX_Q6K_HC");
+            return (e && *e && std::atoi(e) != 0);
+        }();
+        // L2-resident [8192,256] hc_up runs -0.25 ms/step faster in Q8_0 DP4A; keep native Q6_K opt-in via SILEX_Q6K_HC=1.
+        is_q6k_hc = (env_q6k_hc && t0_hcu && t0_hcu->type == GgmlType::Q6_K);
     }
 
     // Advise OS kernel to asynchronously prefault host-resident token_embd & PLE table into RAM
@@ -474,7 +479,7 @@ bool Qwen4Model::load(const std::string& trunk_path,
         // Output HC mixer (replicated)
         ab[r].add_raw(t_oh_n->data, t_oh_n->nbytes, &gpu[r].out_hc_norm);
         ab[r].add_q8_tensor(t_oh_d, 0, 256, 8192, &gpu[r].out_hc_down);
-        if (is_q6k_hc) {
+        if (is_q6k_hc && t_oh_u->type == GgmlType::Q6_K) {
             ab[r].add_q6k_custom(8192, 256, &gpu[r].out_hc_up_q6k,
                 [t_oh_u](uint8_t* qs, uint2* qh, uint32_t* d2) {
                     const BlockQ6_K* src = reinterpret_cast<const BlockQ6_K*>(t_oh_u->data);

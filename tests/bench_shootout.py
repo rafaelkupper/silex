@@ -8,7 +8,7 @@ import time
 import urllib.request
 
 
-def run_case(base_url, model_id, name, msgs, max_tok=400, temp=0.0, effort="off", loop_p=1, top_p=0.95, min_p=None):
+def run_case(base_url, model_id, name, msgs, max_tok=400, temp=0.0, effort="off", loop_p=1, top_p=0.95, min_p=None, seed=None):
     payload = {
         "model": model_id,
         "messages": msgs,
@@ -22,13 +22,15 @@ def run_case(base_url, model_id, name, msgs, max_tok=400, temp=0.0, effort="off"
     }
     if min_p is not None:
         payload["min_p"] = min_p
+    if seed is not None and temp > 0.0:
+        payload["seed"] = seed
     req = urllib.request.Request(
         f"{base_url}/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
     t0 = time.perf_counter()
-    with urllib.request.urlopen(req, timeout=180) as r:
+    with urllib.request.urlopen(req, timeout=300) as r:
         res = json.loads(r.read().decode("utf-8"))
     dt = time.perf_counter() - t0
     u = res.get("usage", {})
@@ -37,10 +39,30 @@ def run_case(base_url, model_id, name, msgs, max_tok=400, temp=0.0, effort="off"
     tps = t.get("tok_s", ct / dt if dt > 0 else 0.0)
     da = t.get("draft_accepted", 0)
     dp = t.get("draft_proposed", 0)
+    vs = t.get("verify_steps", 0)
+    dr = t.get("draft_ms", 0.0)
+    vr = t.get("verify_ms", 0.0)
+    cm = t.get("commit_ms", 0.0)
     mode = t.get("mode", "?")
     pct = (100.0 * da / dp) if dp > 0 else 0.0
-    print(f"{name:<26} | mode={mode:<6} | tok={ct:4d} | dec={tps:6.1f} tok/s | wall={ct/dt:6.1f} tok/s | acc={da}/{dp} ({pct:.1f}%)")
-    return {"name": name, "mode": mode, "tokens": ct, "decode_tok_s": tps, "wall_tok_s": ct / dt, "draft_acc": da, "draft_prop": dp}
+    extra = ""
+    if vs > 0 and vr > 0:
+        extra = f" | dr={dr/vs:.2f} vr={vr/vs:.2f} cm={cm/vs:.2f}ms"
+    print(f"{name:<26} | mode={mode:<6} | tok={ct:4d} | dec={tps:6.1f} tok/s | wall={ct/dt:6.1f} tok/s | acc={da}/{dp} ({pct:.1f}%){extra}", flush=True)
+    return {
+        "name": name,
+        "mode": mode,
+        "tokens": ct,
+        "decode_tok_s": round(tps, 2),
+        "wall_tok_s": round(ct / dt, 2),
+        "draft_acc": da,
+        "draft_prop": dp,
+        "verify_steps": vs,
+        "draft_ms": round(dr, 2),
+        "verify_ms": round(vr, 2),
+        "commit_ms": round(cm, 2),
+        "seed": seed if temp > 0.0 else None,
+    }
 
 
 def main():
@@ -48,31 +70,23 @@ def main():
     ap.add_argument("--base-url", default="http://127.0.0.1:18089")
     ap.add_argument("--model-id", default="silex-iq4xs-2gpu")
     ap.add_argument("--test-loop", action="store_true")
+    ap.add_argument("--repeats", type=int, default=1, help="Number of measured runs per prompt (averaged)")
+    ap.add_argument("--seeds", default="42,101,202,303,404", help="Comma-separated seeds for sampled prompts")
+    ap.add_argument("--only", default="", help="Optional comma-separated subset of prompt names to run")
+    ap.add_argument("--json-out", default="", help="Optional path to write full JSON results")
     args = ap.parse_args()
     base = args.base_url.rstrip("/")
+    seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+    only = {s.strip() for s in args.only.split(",") if s.strip()}
 
     # Warmup
     run_case(base, args.model_id, "warmup", [{"role": "user", "content": "Say hi."}], max_tok=16)
 
-    # 1. Prose (Strata Q8_0 2x3090 baseline: 198.6 tok/s)
     prose_p = "Write a detailed 350-word essay explaining how submarine fiber-optic cables cross the ocean floor, including repeaters, ship repairs, and redundancy."
-    run_case(base, args.model_id, "prose_greedy_400", [{"role": "user", "content": prose_p}], max_tok=400, temp=0.0, effort="off")
-    run_case(base, args.model_id, "prose_stoch_400", [{"role": "user", "content": prose_p}], max_tok=400, temp=0.7, effort="off")
-
-    # 2. Fresh Code (Strata Q8_0 2x3090 baseline: 377.4 tok/s)
     py_p = "Write a complete, production-ready Python implementation of an async HTTP connection pool with per-host limits, idle timeouts, exponential backoff retries, health checks, and unit tests."
     cpp_p = "Write a complete C++20 lock-free MPSC ring buffer with cache-line padding, memory orderings, batch pop, and a multi-threaded benchmark."
-    run_case(base, args.model_id, "fresh_code_py_512", [{"role": "user", "content": py_p}], max_tok=512, temp=0.0, effort="off")
-    run_case(base, args.model_id, "fresh_code_cpp_512", [{"role": "user", "content": cpp_p}], max_tok=512, temp=0.0, effort="off")
-    run_case(base, args.model_id, "fresh_code_stoch_512", [{"role": "user", "content": py_p}], max_tok=512, temp=0.7, effort="off")
-
-    # 3. Thinking Math (Strata Q8_0 2x3090 baseline: 452.1 tok/s — thinking ON, standard 1-pass!)
     math1 = "Find all positive integers n such that n^2 + 12n - 2007 is a perfect square. Show your full derivation and verify every solution."
     math2 = "Prove that for all positive reals a, b, c with abc = 1, (a + b + c) >= 3 and then find the minimum of a/(b+c) + b/(c+a) + c/(a+b) with proof."
-    run_case(base, args.model_id, "think_math_512", [{"role": "user", "content": math1}], max_tok=512, temp=0.0, effort="medium", loop_p=1)
-    run_case(base, args.model_id, "think_math_hard_512", [{"role": "user", "content": math2}], max_tok=512, temp=0.0, effort="medium", loop_p=1)
-
-    # 4. Wide-64 Code Copy-Edit
     src_code = (
         "class TokenBucket:\n"
         "    def __init__(self, rate: float, capacity: float):\n"
@@ -96,32 +110,62 @@ def main():
         "        return (cost - avail) / self.rate\n"
     )
     edit_p = f"Return this exact Python class unchanged except add a reset(self, now: float) method at the end:\n```python\n{src_code}```"
-    run_case(base, args.model_id, "code_copyedit_wide64", [{"role": "user", "content": edit_p}], max_tok=300, temp=0.0, effort="off")
-
-    # 5. Strata's own mk_prompts.py suite (exact reference prompts!)
     s_py = "Write a Python function that reads a web server log file, parses the timestamps (ISO-8601) and returns the five busiest one-minute windows with their request counts. Include a small test with pytest."
     s_cpp = "Implement an LRU cache in C++17 with O(1) get and put using std::list and std::unordered_map. Show the class and a short main() that exercises it."
     s_math = "A train leaves city A at 9:00 traveling at 80 km/h. A second train leaves city B, 450 km away, at 10:30 traveling toward A at 95 km/h. At what time do they meet, and how far from city A? Work it out step by step and check the result."
-    run_case(base, args.model_id, "strata_code_py_512", [{"role": "user", "content": s_py}], max_tok=512, temp=0.0, effort="off")
-    run_case(base, args.model_id, "strata_code_cpp_512", [{"role": "user", "content": s_cpp}], max_tok=512, temp=0.0, effort="off")
-    run_case(base, args.model_id, "strata_math_think_512", [{"role": "user", "content": s_math}], max_tok=512, temp=0.0, effort="medium", loop_p=1)
-
-    # 6. Real-world day-to-day coding (medium reasoning effort, sampled temp=0.6 / top_p=0.95 / min_p=0.05)
     real_coding_p = (
         "Implement a production-grade async TypeScript sliding-window rate limiter middleware "
         "with per-key burst limits, an atomic Redis Lua script, graceful in-memory fallback on "
         "Redis timeout, and unit tests covering race conditions and clock skew."
     )
-    run_case(base, args.model_id, "real_coding_med_samp_t1",
-             [{"role": "user", "content": real_coding_p}],
-             max_tok=4096, temp=0.6, top_p=0.95, min_p=0.05, effort="medium", loop_p=1)
 
-    # 7. Looped T=2 Thinking (Strata baseline: 99.0 tok/s) & Real Coding T=2
+    cases = [
+        ("prose_greedy_400",        [{"role": "user", "content": prose_p}],       dict(max_tok=400,  temp=0.0, effort="off")),
+        ("prose_stoch_400",         [{"role": "user", "content": prose_p}],       dict(max_tok=400,  temp=0.6, top_p=0.95, min_p=0.05, effort="off")),
+        ("fresh_code_py_512",       [{"role": "user", "content": py_p}],          dict(max_tok=512,  temp=0.0, effort="off")),
+        ("fresh_code_cpp_512",      [{"role": "user", "content": cpp_p}],         dict(max_tok=512,  temp=0.0, effort="off")),
+        ("fresh_code_stoch_512",    [{"role": "user", "content": py_p}],          dict(max_tok=512,  temp=0.6, top_p=0.95, min_p=0.05, effort="off")),
+        ("think_math_512",          [{"role": "user", "content": math1}],         dict(max_tok=512,  temp=0.0, effort="medium", loop_p=1)),
+        ("think_math_hard_512",     [{"role": "user", "content": math2}],         dict(max_tok=512,  temp=0.0, effort="medium", loop_p=1)),
+        ("code_copyedit_wide64",    [{"role": "user", "content": edit_p}],        dict(max_tok=300,  temp=0.0, effort="off")),
+        ("strata_code_py_512",      [{"role": "user", "content": s_py}],          dict(max_tok=512,  temp=0.0, effort="off")),
+        ("strata_code_cpp_512",     [{"role": "user", "content": s_cpp}],         dict(max_tok=512,  temp=0.0, effort="off")),
+        ("strata_math_think_512",   [{"role": "user", "content": s_math}],        dict(max_tok=512,  temp=0.0, effort="medium", loop_p=1)),
+        ("real_coding_med_samp_t1", [{"role": "user", "content": real_coding_p}], dict(max_tok=4096, temp=0.6, top_p=0.95, min_p=0.05, effort="medium", loop_p=1)),
+    ]
     if args.test_loop:
-        run_case(base, args.model_id, "looped_t2_think_256", [{"role": "user", "content": math1}], max_tok=256, temp=0.0, effort="medium", loop_p=2)
-        run_case(base, args.model_id, "real_coding_med_samp_t2",
-                 [{"role": "user", "content": real_coding_p}],
-                 max_tok=4096, temp=0.6, top_p=0.95, min_p=0.05, effort="medium", loop_p=2)
+        cases.extend([
+            ("looped_t2_think_256",     [{"role": "user", "content": math1}],         dict(max_tok=256,  temp=0.0, effort="medium", loop_p=2)),
+            ("real_coding_med_samp_t2", [{"role": "user", "content": real_coding_p}], dict(max_tok=4096, temp=0.6, top_p=0.95, min_p=0.05, effort="medium", loop_p=2)),
+        ])
+
+    summary = {}
+    for name, msgs, kw in cases:
+        if only and name not in only:
+            continue
+        runs = []
+        for r_idx in range(args.repeats):
+            seed = seeds[r_idx % len(seeds)] if kw.get("temp", 0.0) > 0.0 else None
+            label = f"{name}#{r_idx+1}" if args.repeats > 1 else name
+            runs.append(run_case(base, args.model_id, label, msgs, seed=seed, **kw))
+        dec_vals = [r["decode_tok_s"] for r in runs]
+        wall_vals = [r["wall_tok_s"] for r in runs]
+        mean_dec = sum(dec_vals) / len(dec_vals)
+        mean_wall = sum(wall_vals) / len(wall_vals)
+        summary[name] = {
+            "repeats": len(runs),
+            "mean_decode_tok_s": round(mean_dec, 2),
+            "min_decode_tok_s": round(min(dec_vals), 2),
+            "max_decode_tok_s": round(max(dec_vals), 2),
+            "mean_wall_tok_s": round(mean_wall, 2),
+            "runs": runs,
+        }
+        if args.repeats > 1:
+            print(f"  ==> {name:<24} MEAN({len(runs)}): dec={mean_dec:6.1f} tok/s (min={min(dec_vals):.1f}, max={max(dec_vals):.1f}) | wall={mean_wall:6.1f} tok/s", flush=True)
+
+    if args.json_out:
+        with open(args.json_out, "w") as f:
+            json.dump(summary, f, indent=2)
 
 
 if __name__ == "__main__":

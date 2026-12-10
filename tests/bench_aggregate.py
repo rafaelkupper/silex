@@ -20,7 +20,7 @@ import urllib.request
 PROMPTS = [
     ("Write a clean Python function `quicksort(arr)` that sorts a list of integers in ascending order, followed by 3 concise bullet points explaining its time and space complexity.", ["quicksort", "def "]),
     ("Write a clean C++17 lock-free single-producer single-consumer ring buffer class `SpscRing<T, N>` using `std::atomic`, followed by a brief explanation of memory ordering.", ["atomic", "SpscRing", "memory_order"]),
-    ("Write a Python class `LRUCache` implementing O(1) `get(key)` and `put(key, value)` using `collections.OrderedDict`, plus 3 usage examples.", ["OrderedDict", "LRUCache"]),
+    ("Write a Python class `LRUCache` implementing O(1) `get(key)` and `put(key, value)` using `collections.OrderedDict`, plus 3 usage examples.", ["OrderedDict", "LRUCache", "LRU"]),
     ("Explain how B-trees differ from LSM-trees in database storage engines. Include a markdown comparison table covering write amplification, read amplification, and compaction.", ["LSM", "B-tree"]),
     ("Write a Rust function `merge_intervals(intervals: Vec<(i32, i32)>) -> Vec<(i32, i32)>` that merges overlapping intervals, with unit tests.", ["merge_intervals", "Vec", "rust"]),
     ("Write a concise TypeScript generic `Result<T, E>` discriminated union type with `map`, `flatMap`, and `unwrapOr` helper functions.", ["Result", "unwrapOr"]),
@@ -37,15 +37,31 @@ PROMPTS = [
 ]
 
 
-def send_one(url: str, model: str, idx: int, prompt: str, expect: list[str], max_tokens: int) -> dict:
+def send_one(
+    url: str,
+    model: str,
+    idx: int,
+    prompt: str,
+    expect: list[str],
+    max_tokens: int,
+    temperature: float = 0.0,
+    top_p: float = 0.95,
+    min_p: float = 0.05,
+    seed: int | None = None,
+) -> dict:
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
-        "temperature": 0.0,
+        "temperature": temperature,
         "reasoning_effort": "off",
         "stream": False,
     }
+    if temperature > 0.0:
+        payload["top_p"] = top_p
+        payload["min_p"] = min_p
+        if seed is not None:
+            payload["seed"] = seed
     req = urllib.request.Request(
         f"{url.rstrip('/')}/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
@@ -74,12 +90,26 @@ def send_one(url: str, model: str, idx: int, prompt: str, expect: list[str], max
     }
 
 
-def run_batch(url: str, model: str, concurrency: int, max_tokens: int, warmup: bool = False) -> dict:
+def run_batch(
+    url: str,
+    model: str,
+    concurrency: int,
+    max_tokens: int,
+    warmup: bool = False,
+    temperature: float = 0.0,
+    top_p: float = 0.95,
+    min_p: float = 0.05,
+    seed_base: int | None = None,
+) -> dict:
     batch = [PROMPTS[i % len(PROMPTS)] for i in range(concurrency)]
     t0 = time.perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
         futs = [
-            ex.submit(send_one, url, model, i, p, exp, max_tokens)
+            ex.submit(
+                send_one, url, model, i, p, exp, max_tokens,
+                temperature, top_p, min_p,
+                (seed_base + i) if seed_base is not None else None,
+            )
             for i, (p, exp) in enumerate(batch)
         ]
         results = [f.result() for f in futs]
@@ -131,7 +161,11 @@ def main():
     ap.add_argument("--concurrencies", default="8,16", help="Comma-separated concurrency levels")
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--warmup-tokens", type=int, default=32)
-    ap.add_argument("--repeats", type=int, default=2, help="Measured repeats per concurrency (reports best & median)")
+    ap.add_argument("--repeats", type=int, default=2, help="Measured repeats per concurrency (reports mean & best)")
+    ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--top-p", type=float, default=0.95)
+    ap.add_argument("--min-p", type=float, default=0.05)
+    ap.add_argument("--seed", type=int, default=42, help="Base seed for sampled runs (each repeat offsets by +1000)")
     ap.add_argument("--json-out", default="")
     args = ap.parse_args()
 
@@ -139,17 +173,37 @@ def main():
     summary = {}
     for c in concs:
         # Warmup to capture the CUDA Graph for this exact concurrency level B
-        run_batch(args.url, args.model, c, args.warmup_tokens, warmup=True)
-        runs = [run_batch(args.url, args.model, c, args.max_tokens, warmup=False) for _ in range(args.repeats)]
+        run_batch(
+            args.url, args.model, c, args.warmup_tokens, warmup=True,
+            temperature=args.temperature, top_p=args.top_p, min_p=args.min_p,
+            seed_base=(args.seed if args.temperature > 0.0 else None),
+        )
+        runs = [
+            run_batch(
+                args.url, args.model, c, args.max_tokens, warmup=False,
+                temperature=args.temperature, top_p=args.top_p, min_p=args.min_p,
+                seed_base=(args.seed + r_idx * 1000 if args.temperature > 0.0 else None),
+            )
+            for r_idx in range(args.repeats)
+        ]
         best = max(runs, key=lambda r: r["wall_agg_tok_s"])
-        summary[f"B{c}"] = {"best": best, "runs": runs}
+        mean = {
+            "concurrency": c,
+            "repeats": len(runs),
+            "temperature": args.temperature,
+            "wall_agg_tok_s": round(sum(r["wall_agg_tok_s"] for r in runs) / len(runs), 2),
+            "per_user_wall_tok_s": round(sum(r["per_user_wall_tok_s"] for r in runs) / len(runs), 2),
+            "decode_agg_tok_s": round(sum(r["decode_agg_tok_s"] for r in runs) / len(runs), 2),
+            "per_user_decode_tok_s": round(sum(r["per_user_decode_tok_s"] for r in runs) / len(runs), 2),
+        }
+        summary[f"B{c}"] = {"mean": mean, "best": best, "runs": runs}
         if any(r["ok"] < c for r in runs):
             sys.exit(1)
 
     if args.json_out:
         with open(args.json_out, "w") as f:
             json.dump(summary, f, indent=2)
-    print("\nSUMMARY:", json.dumps({k: v["best"] for k, v in summary.items()}, indent=2), flush=True)
+    print("\nSUMMARY (mean):", json.dumps({k: v["mean"] for k, v in summary.items()}, indent=2), flush=True)
 
 
 if __name__ == "__main__":

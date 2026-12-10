@@ -29,10 +29,12 @@ struct Layer1GPU {
     const float* hc_attn_norm = nullptr;
     MatQ8_0      hc_attn_down_inj; // [260, 8192]
     MatQ8_0      hc_attn_up_t;     // [8192, 256]
+    MatQ6_K_SOA  hc_attn_up_q6k;   // [8192, 256] native Q6_K SOA (when Q6_K in GGUF)
 
     const float* hc_ffn_norm = nullptr;
     MatQ8_0      hc_ffn_down_inj;  // [260, 8192]
     MatQ8_0      hc_ffn_up_t;      // [8192, 256]
+    MatQ6_K_SOA  hc_ffn_up_q6k;    // [8192, 256] native Q6_K SOA (when Q6_K in GGUF)
 
     // Layer-1 PLE
     MatQ8_0      ple_key_val;      // [10240, 2048]
@@ -50,11 +52,12 @@ struct Layer1GPU {
     MatQ8_0      ssm_out;             // [2048, 4096]
 
     // Full TP=1 QSA (10 layers: 16 Q-heads, 2 KV-heads + Lightning Indexer!)
-    MatQ8_0      qsa_qkv_proj;     // [9216, 2048] = Q+Gate[8192] + K[512] + V[512]
+    MatQ8_0      qsa_qkv_idx_proj; // [9856, 2048] = Q+Gate[8192] + K[512] + V[512] + idx_Q[512] + idx_K[128]
+    MatQ8_0      qsa_qkv_proj;     // [9216, 2048] zero-copy view of qsa_qkv_idx_proj[0..9215]
     const float* attn_q_norm = nullptr; // [256]
     const float* attn_k_norm = nullptr; // [256]
     MatQ8_0      attn_output;      // [2048, 4096]
-    MatQ8_0      idx_qk_proj;      // [640, 2048] = Q[512] + K[128]
+    MatQ8_0      idx_qk_proj;      // [640, 2048] zero-copy view of qsa_qkv_idx_proj[9216..9855]
     const float* idx_q_norm  = nullptr; // [128]
     const float* idx_k_norm  = nullptr; // [128]
 
@@ -103,7 +106,11 @@ struct Qwen4Model1GPU {
     const float* out_hc_norm = nullptr;
     MatQ8_0      out_hc_down;
     MatQ8_0      out_hc_up_t;
+    MatQ6_K_SOA  out_hc_up_q6k;
     MatQ8_0      lm_head_full; // [248320, 2048]
+    MatQ6_K_SOA  lm_head_q6k;  // [248320, 2048] native Q6_K SOA (when Q6_K in GGUF)
+    bool         is_q6k_lm = false;
+    bool         is_q6k_hc = false;
     Layer1GPU    layers[Qwen4Config::kLayers];
 
     bool load(const std::string& trunk_path, const std::string& ple_path,
@@ -114,10 +121,12 @@ struct Qwen4Model1GPU {
     void lookup_ple_embd(int32_t tok_cur, int32_t tok_prev1, int32_t tok_prev2, float* out_f32) const;
 };
 
-struct Batch1GPUPacket {
+struct alignas(16) Batch1GPUPacket {
     int32_t pos;
     int32_t T;
     int32_t pad[2];
+    int32_t draft_ids[16];
+    float   inv_temps[16];
     float emb[64 * 2048];
     float ple[64 * 2048];
 };
@@ -230,6 +239,7 @@ private:
     void capture_graphs();
     void bind_slot_as_active(int sid);
     void record_ragged(int B, bool need_sampling_stats, float inv_temp, bool force_write_logits = false);
+    void ensure_shortlist_certified_1gpu(int pos_t, ShardedPosDist& d, const SamplingParams* sp_cert);
 
     Qwen4Model1GPU* model_ = nullptr;
     int  dev_id_ = 1;
@@ -253,12 +263,8 @@ private:
     cudaEvent_t     ev_commit_ = nullptr;
     bool            commit_inflight_ = false;
     cudaGraphExec_t g_t1_decode_ = nullptr;
-    cudaGraphExec_t g_v4_  = nullptr;
-    cudaGraphExec_t g_v6_  = nullptr;
-    cudaGraphExec_t g_v8_  = nullptr;
-    cudaGraphExec_t g_v4_stoch_ = nullptr; // T=4 verify with logits materialized (stochastic sampling)
-    cudaGraphExec_t g_v6_stoch_ = nullptr; // T=6 verify with logits materialized (stochastic sampling)
-    cudaGraphExec_t g_v8_stoch_ = nullptr; // T=8 verify with logits materialized (stochastic sampling)
+    cudaGraphExec_t g_v_[9]       = {}; // T=2..8 greedy verify graphs!
+    cudaGraphExec_t g_v_stoch_[9] = {}; // T=2..8 100%-graphed stochastic verify graphs!
     cudaGraphExec_t g_v16_ = nullptr;
     cudaGraphExec_t g_commit_[9] = {}; // CUDA-graphed commit_batch for n_commit = 1..8!
     cudaGraphExec_t g_ragged_[kMaxBatchSlots1GPU + 1]       = {}; // lazy-captured B=1..16 greedy ragged graphs!

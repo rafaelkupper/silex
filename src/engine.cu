@@ -433,7 +433,7 @@ void Qwen4Engine::record_step_rank(int r, bool include_lm_head) {
         hc_norm_ready = false;
         k_hc_down_batch_splitk8_exact<1><<<down_rows, 256, 0, s.comp_s>>>(
             w_down_inj, s.hc_xn_qs, s.hc_xn_d, s.hc_lo_inj, down_rows);
-        if (model_->is_q6k_hc) {
+        if (w_up_q6k.qs != nullptr) {
             k_hc_up_mix_quant_q6k_ts<1><<<dim3(64, 1), 512, 0, s.comp_s>>>(
                 w_up_q6k, s.hc_lo_inj, down_rows, s.hc_xn, s.cur, s.cur_qs, s.cur_d, 1);
         } else {
@@ -808,7 +808,7 @@ void Qwen4Engine::record_batch_rank(
         if (T_cur >= 32) {
             k_gemm_q8_tc_m16n8k32<8192><<<dim3((down_rows + 63) / 64, (T_cur + 63) / 64), 128, 0, s.comp_s>>>(
                 w_down_inj, s.b_hc_xn_qs, s.b_hc_xn_d, s.b_hc_lo_inj, down_rows, T_cur);
-            if (model_->is_q6k_hc) {
+            if (w_up_q6k.qs != nullptr) {
                 k_hc_up_mix_quant_q6k_batch<<<dim3(64, (T_cur + 3) / 4), 256, 0, s.comp_s>>>(
                     w_up_q6k, s.b_hc_lo_inj, down_rows, s.b_hc_xn, s.b_cur, s.b_cur_qs, s.b_cur_d, T_cur,
                     tap_dst, tap_idx);
@@ -823,7 +823,7 @@ void Qwen4Engine::record_batch_rank(
             constexpr int TB = decltype(TB_tag)::value;
             k_hc_down_batch_splitk8_exact<TB><<<down_rows, 256, 0, s.comp_s>>>(
                 w_down_inj, s.b_hc_xn_qs, s.b_hc_xn_d, s.b_hc_lo_inj, down_rows);
-            if (model_->is_q6k_hc) {
+            if (w_up_q6k.qs != nullptr) {
                 // Single-pass 512-thread 1x-weight-read Q6_K HC_Up across ALL TB=2..8!
                 k_hc_up_mix_quant_q6k_ts<TB><<<dim3(64, 1), 512, 0, s.comp_s>>>(
                     w_up_q6k, s.b_hc_lo_inj, down_rows, s.b_hc_xn, s.b_cur, s.b_cur_qs, s.b_cur_d, TB,
@@ -851,7 +851,7 @@ void Qwen4Engine::record_batch_rank(
         } else {
             k_hc_down_batch_splitk4_t8<<<dim3(down_rows, ny_c), 128, 0, s.comp_s>>>(
                 w_down_inj, s.b_hc_xn_qs, s.b_hc_xn_d, s.b_hc_lo_inj, down_rows, T_cur);
-            if (model_->is_q6k_hc) {
+            if (w_up_q6k.qs != nullptr) {
                 k_hc_up_mix_quant_q6k_batch<<<dim3(64, (T_cur + 3) / 4), 256, 0, s.comp_s>>>(
                     w_up_q6k, s.b_hc_lo_inj, down_rows, s.b_hc_xn, s.b_cur, s.b_cur_qs, s.b_cur_d, T_cur,
                     tap_dst, tap_idx);
@@ -2069,7 +2069,7 @@ void Qwen4Engine::record_ragged_rank(int r, int B, bool need_sampling_stats, flo
         if (B == 8) {
             k_hc_down_batch_splitk8_exact<8><<<down_rows, 256, 0, s.comp_s>>>(
                 w_down_inj, s.b_hc_xn_qs, s.b_hc_xn_d, s.b_hc_lo_inj, down_rows);
-            if (model_->is_q6k_hc) {
+            if (w_up_q6k.qs != nullptr) {
                 k_hc_up_mix_quant_q6k_ts<4><<<dim3(64, 2), 512, 0, s.comp_s>>>(
                     w_up_q6k, s.b_hc_lo_inj, down_rows, s.b_hc_xn, s.b_cur, s.b_cur_qs, s.b_cur_d, 8);
             } else {
@@ -2079,7 +2079,7 @@ void Qwen4Engine::record_ragged_rank(int r, int B, bool need_sampling_stats, flo
         } else {
             k_hc_down_batch_splitk4_t8<<<dim3(down_rows, ny), 128, 0, s.comp_s>>>(
                 w_down_inj, s.b_hc_xn_qs, s.b_hc_xn_d, s.b_hc_lo_inj, down_rows, B);
-            if (model_->is_q6k_hc) {
+            if (w_up_q6k.qs != nullptr) {
                 k_hc_up_mix_quant_q6k_batch<<<dim3(64, (B + 3) / 4), 256, 0, s.comp_s>>>(
                     w_up_q6k, s.b_hc_lo_inj, down_rows, s.b_hc_xn, s.b_cur, s.b_cur_qs, s.b_cur_d, B);
             } else {

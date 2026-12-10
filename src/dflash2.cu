@@ -977,7 +977,11 @@ bool DFlash2Drafter::load(const std::string& pack_path, const Qwen4Model& target
 }
 
 bool DFlash2Drafter::load_1gpu(const std::string& pack_path, int dev_id, const float* mask_emb_f32, std::string& err) {
-    return load_impl(pack_path, dev_id, /*single_gpu=*/true, mask_emb_f32, err);
+    if (!load_impl(pack_path, dev_id, /*single_gpu=*/true, mask_emb_f32, err)) return false;
+    const char* env_v = std::getenv("SILEX_DF2_VOCAB");
+    int req_v = (env_v && *env_v) ? std::atoi(env_v) : 65536;
+    draft_vocab_g0_ = (req_v > 0) ? std::min(req_v, Qwen4Config::kVocab) : 0;
+    return true;
 }
 
 bool DFlash2Drafter::load_impl(const std::string& pack_path, int dev_id, bool single_gpu,
@@ -1767,7 +1771,8 @@ void DFlash2Drafter::draft_block_1gpu(
     float*   out_probs7,
     const SamplingParams* sp,
     FastRng* rng,
-    DraftDist* out_q7
+    DraftDist* out_q7,
+    MatQ6_K_SOA lm_head_q6k
 ) {
     Q4_CUDA_CHECK(cudaSetDevice(dev_id_));
     std::memcpy(h_anchor_emb_, anchor_emb_f32, 2048 * sizeof(float));
@@ -1775,7 +1780,7 @@ void DFlash2Drafter::draft_block_1gpu(
     Q4_CUDA_CHECK(cudaMemcpyAsync(d_h_, h_anchor_emb_, 2048 * sizeof(float), cudaMemcpyHostToDevice, stream));
     Q4_CUDA_CHECK(cudaMemcpyAsync(d_s_pos_, &h_s, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-    auto record_body_1gpu = [&]() {
+    auto record_body_1gpu = [&](int vocab_rows) {
         k_df2_fill_mask_rows<<<2048 / 256, 256, 0, stream>>>(d_mask_emb_, d_h_);
         k_df2_rmsnorm_quant_2048<<<8, 256, 0, stream>>>(d_h_, layers_[0].input_ln, d_x_, d_x_qs_, d_x_d_, is_q4_0_ ? d_x_s_ : nullptr, rms_eps);
         for (int l = 0; l < kLayers; ++l) {
@@ -1828,12 +1833,17 @@ void DFlash2Drafter::draft_block_1gpu(
         } else {
             k_gemm_q8_dp4a_exact<8, 2048, 7><<<256 / 8, 256, 0, stream>>>(sel_hidden_proj_, d_x_qs_, d_x_d_, d_hp_, 256);
         }
-        // Full 248,320-row lm_head + 224-CTA top-16 directly inside the SAME CUDA Graph on 1 GPU!
-        const int lm_blocks = (Qwen4Config::kVocab + 7) / 8;
-        k_gemm_q8_dp4a_exact<8, 2048, 7><<<lm_blocks, 256, 0, stream>>>(
-            lm_head_full, d_x_qs_, d_x_d_, lm_logits_buf, Qwen4Config::kVocab);
+        // Native Q6_K or Q8_0 lm_head + 224-CTA top-16 directly inside the SAME CUDA Graph on 1 GPU!
+        const int lm_blocks = (vocab_rows + 7) / 8;
+        if (lm_head_q6k.qs != nullptr) {
+            k_gemm_q6_k_soa_exact<8, 2048, 7><<<lm_blocks, 256, 0, stream>>>(
+                lm_head_q6k, d_x_qs_, d_x_d_, lm_logits_buf, vocab_rows);
+        } else {
+            k_gemm_q8_dp4a_exact<8, 2048, 7><<<lm_blocks, 256, 0, stream>>>(
+                lm_head_full, d_x_qs_, d_x_d_, lm_logits_buf, vocab_rows);
+        }
         k_df2_top16_stage1<<<dim3(kTop16Chunks, 7), 256, 0, stream>>>(
-            lm_logits_buf, Qwen4Config::kVocab, 0, d_top16_blk_v_[0], d_top16_blk_i_[0]);
+            lm_logits_buf, vocab_rows, 0, d_top16_blk_v_[0], d_top16_blk_i_[0]);
         k_df2_top16_stage2<<<7, 256, 0, stream>>>(
             d_top16_blk_v_[0], d_top16_blk_i_[0], d_top16_v_[0], d_top16_i_[0]);
         Q4_CUDA_CHECK(cudaMemcpyAsync(h_hp_,         d_hp_,         7 * 256 * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -1841,17 +1851,39 @@ void DFlash2Drafter::draft_block_1gpu(
         Q4_CUDA_CHECK(cudaMemcpyAsync(h_top16_i_[0], d_top16_i_[0], 7 * 16 * sizeof(int32_t),cudaMemcpyDeviceToHost, stream));
     };
 
-    if (!graph_ready_) {
-        cudaGraph_t g = nullptr;
-        Q4_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
-        record_body_1gpu();
-        Q4_CUDA_CHECK(cudaStreamEndCapture(stream, &g));
-        Q4_CUDA_CHECK(cudaGraphInstantiate(&graph_draft_, g, nullptr, nullptr, 0));
-        Q4_CUDA_CHECK(cudaGraphDestroy(g));
-        Q4_CUDA_CHECK(cudaGraphUpload(graph_draft_, stream));
-        graph_ready_ = true;
+    // Fast 65K vocab slice path (0-KL exact: target verify ALWAYS runs full 248,320 vocab!
+    // Auto-falls back to full 248,320 drafter vocab whenever anchor_tok >= draft_vocab_g0_ for CJK/multilingual).
+    const bool use_slice = (draft_vocab_g0_ > 0 && anchor_tok < draft_vocab_g0_);
+    if (use_slice) {
+        if (!graph_g0_ready_ || cached_lm_g0_only_ != lm_logits_buf) {
+            if (graph_draft_g0_) { cudaGraphExecDestroy(graph_draft_g0_); graph_draft_g0_ = nullptr; }
+            const int rows = std::min(draft_vocab_g0_, Qwen4Config::kVocab);
+            cudaGraph_t g = nullptr;
+            Q4_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+            record_body_1gpu(rows);
+            Q4_CUDA_CHECK(cudaStreamEndCapture(stream, &g));
+            Q4_CUDA_CHECK(cudaGraphInstantiate(&graph_draft_g0_, g, nullptr, nullptr, 0));
+            Q4_CUDA_CHECK(cudaGraphDestroy(g));
+            Q4_CUDA_CHECK(cudaGraphUpload(graph_draft_g0_, stream));
+            cached_lm_g0_only_ = lm_logits_buf;
+            graph_g0_ready_ = true;
+        }
+        Q4_CUDA_CHECK(cudaGraphLaunch(graph_draft_g0_, stream));
+    } else {
+        if (!graph_ready_ || cached_lm_g0_ != lm_logits_buf) {
+            if (graph_draft_) { cudaGraphExecDestroy(graph_draft_); graph_draft_ = nullptr; }
+            cudaGraph_t g = nullptr;
+            Q4_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+            record_body_1gpu(Qwen4Config::kVocab);
+            Q4_CUDA_CHECK(cudaStreamEndCapture(stream, &g));
+            Q4_CUDA_CHECK(cudaGraphInstantiate(&graph_draft_, g, nullptr, nullptr, 0));
+            Q4_CUDA_CHECK(cudaGraphDestroy(g));
+            Q4_CUDA_CHECK(cudaGraphUpload(graph_draft_, stream));
+            cached_lm_g0_ = lm_logits_buf;
+            graph_ready_ = true;
+        }
+        Q4_CUDA_CHECK(cudaGraphLaunch(graph_draft_, stream));
     }
-    Q4_CUDA_CHECK(cudaGraphLaunch(graph_draft_, stream));
     Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
 
     int32_t pred = anchor_tok;

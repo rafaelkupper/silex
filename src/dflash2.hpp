@@ -101,7 +101,8 @@ public:
         float*   out_probs7,  // host [7]
         const SamplingParams* sp = nullptr,
         FastRng* rng = nullptr,
-        DraftDist* out_q7 = nullptr
+        DraftDist* out_q7 = nullptr,
+        MatQ6_K_SOA lm_head_q6k = {}
     );
 
 private:

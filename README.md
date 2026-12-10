@@ -10,14 +10,14 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/2×_RTX_3090_Fresh_Code-511_tok%2Fs-ff7a1a?style=for-the-badge" alt="511 tok/s fresh code" />
-  <img src="https://img.shields.io/badge/1×_RTX_3090_Fresh_Code-380_tok%2Fs-ff7a1a?style=for-the-badge" alt="380 tok/s single 3090" />
-  <img src="https://img.shields.io/badge/16--Slot_Decode-1%2C005--1%2C019_tok%2Fs-ff7a1a?style=for-the-badge" alt="1,005-1,019 tok/s 16-slot decode" />
+  <img src="https://img.shields.io/badge/2×_RTX_3090_Fresh_Code-522_tok%2Fs-ff7a1a?style=for-the-badge" alt="522 tok/s fresh code (5-run avg)" />
+  <img src="https://img.shields.io/badge/1×_RTX_3090_Fresh_Code-392_tok%2Fs-ff7a1a?style=for-the-badge" alt="392 tok/s single 3090 (5-run avg)" />
+  <img src="https://img.shields.io/badge/16--Slot_Decode-958_tok%2Fs_@128K-ff7a1a?style=for-the-badge" alt="958 tok/s 16-slot decode @ 128K" />
   <img src="https://img.shields.io/badge/Core_Engine-C%2B%2B20_%2F_CUDA_SM86-18181c?style=for-the-badge" alt="C++20 / CUDA SM86 Core Engine" />
   <img src="https://img.shields.io/badge/License-MIT-18181c?style=for-the-badge" alt="MIT License" />
 </p>
 
-> **507–511 tok/s** fresh C++ code (`478–482` wall), **412–418 tok/s** 5-seed mean (**437 tok/s** peak, **409–415** wall, **0-KL exact**) sampled real-world thinking+coding (`medium`, `temp=0.6`, `4K` rollout @ `128K` ctx), and **1,005–1,019 tok/s** 16-concurrent decode aggregate (**837–847 tok/s** wall including all 16 prefills) on **2× RTX 3090 over PCIe 3.0 PHB (no NVLink / no CUDA P2P)** · **380 tok/s** fresh code, **251–255 tok/s** sampled thinking+coding, and **695 tok/s** 16-concurrent decode (**608** wall) on **1× RTX 3090** (leaving the other GPU 100% idle). Full `qwen4exp` hybrid architecture with identical sparse top-512 QSA Lightning Indexer math across 1-GPU, 2-GPU, single-stream, and ragged continuous batching: 30 GDN + 10 Sparse QSA + 4-stream Hyper-Connections + Layer-1 PLE + 256-expert dynamic EP=2 MoE (`140` auto-replicated shared experts) + native `Q6_K` `lm_head` & `hc_up` + DFlash2 + Wide-64 Suffix + Looped `T=2` + `128K–256K` paged `int8` KV.
+> **521.5 tok/s** 5-run mean (**554.3** peak, **491.1** wall) fresh C++ code, **500.1 tok/s** 5-seed sampled Python code (`T=0.6`, 0-KL), **411.3–418.4 tok/s** 5-seed mean (**437.1** peak, **408.4–415.3** wall, **0-KL exact**) sampled real-world thinking+coding (`medium`, `temp=0.6`, `4K` rollout @ `128K` ctx), and **958.0 / 945.4 tok/s** 5-run mean 16-concurrent greedy / sampled decode aggregate (**800.0 / 778.8** wall incl. all 16 prefills @ `128K` ctx) on **2× RTX 3090 over PCIe 3.0 PHB (no NVLink / no CUDA P2P)** · **391.5 tok/s** fresh C++ code (**409.9** peak), **314.1 tok/s** sampled 4K thinking+coding (**327.3** peak, 0-KL), and **652.3 / 645.6 tok/s** 16-concurrent greedy / sampled decode on **1× RTX 3090** (leaving the other GPU 100% idle) · **432.0 tok/s** fresh C++ code and **342.7 tok/s** sampled 4K thinking+coding on **2× RTX 3090 True Q8_0**. Full `qwen4exp` hybrid architecture with identical sparse top-512 QSA Lightning Indexer math across 1-GPU, 2-GPU, single-stream, and ragged continuous batching: 30 GDN + 10 Sparse QSA + 4-stream Hyper-Connections + Layer-1 PLE + 256-expert dynamic EP=2 MoE (`140` auto-replicated shared experts) + native `Q6_K` `lm_head` + `100%`-graphed `T=2..8` greedy/stochastic verify + calibrated `OPTK` + DFlash2 + Wide-64 Suffix + Looped `T=2` + `128K–256K` paged `int8` KV.
 
 ### Live Demo — `2× RTX 3090` (`UD-IQ4_XS`, Real-Time Unedited Recording)
 
@@ -30,58 +30,63 @@
 ## Decode Speed vs Hardware Cost
 
 ![Silex on Qwen4-35B-A3B Decode Speed vs Hardware Cost](assets/cost-vs-speed-silex-overlay.png)
-*Base chart by [@vinrambone](https://x.com/vinrambone) (note from chart footnote: `RTX 5090 · NInfer` reports `790 tok/s` on code generation with a drafter and `500–510 tok/s` on heavy thinking). Silex points are plotted on the 512-token fresh C++ coding benchmark (`strata_code_cpp_512`: `510.9` on `2× 3090 UD-IQ4_XS`, `419.8` on `2× 3090 True Q8_0`, `380.1` on `1× 3090 UD-IQ4_XS`).*
+*Base chart by [@vinrambone](https://x.com/vinrambone) (note from chart footnote: `RTX 5090 · NInfer` reports `790 tok/s` on code generation with a drafter and `500–510 tok/s` on heavy thinking). Silex points are plotted on the 5-run mean 512-token fresh C++ coding benchmark (`strata_code_cpp_512`: `521.5` on `2× 3090 UD-IQ4_XS` @ `128K`, `432.0` on `2× 3090 True Q8_0`, `391.5` on `1× 3090 UD-IQ4_XS`).*
 
 ---
 
-## Verified Performance (Dual & Single RTX 3090, PCIe 3.0 PHB, No NVLink)
+## Verified Performance (5-Run Averages, Dual & Single RTX 3090, PCIe 3.0 PHB, No NVLink)
 
-| Workload / Gate | `2× RTX 3090` `UD-IQ4_XS` | `1× RTX 3090` `UD-IQ4_XS` (GPU 1 only) | `2× RTX 3090` `True Q8_0` |
+All rows below are **5-run averages** (5 distinct seeds `42, 101, 202, 303, 404` for every sampled row) measured on Dec 10, 2026 on a single unified server per profile (`2× 3090 UD-IQ4_XS` at **`128K` ctx / `16` slots**; `1× 3090 UD-IQ4_XS` and `2× 3090 True Q8_0` at **`64K` ctx / `16` slots**):
+
+| Workload / Gate (5-Run Mean) | `2× RTX 3090` `UD-IQ4_XS` (`128K/16`) | `1× RTX 3090` `UD-IQ4_XS` (`GPU 1`, `64K/16`) | `2× RTX 3090` `True Q8_0` (`64K/16`) |
 |---|---|---|---|
-| **Raw `T=1` CUDA Graph Decode** | **`191.2 tok/s`** | **`185.3 tok/s`** | **`177.8 tok/s`** |
-| **Fresh C++ Code (`strata_code_cpp_512`, greedy)** | **`510.9 tok/s`** (`482.0` wall) | **`380.1 tok/s`** (`+18.2%` vs Strata `321.6`) | **`419.8 tok/s`** (`461.8` M2B `code_lru`) |
-| **Real Coding (`medium`, sampled `T=0.6`, `T=1`, `4K` @ `128K` ctx, 0-KL)** | **`412.0–418.4 tok/s`** 5-seed mean (`409–415` wall, **`437.1`** peak) | **`255.1 tok/s`** `2K` (`252.9` wall) / **`251.0`** `4K` | — |
-| **Real Coding (`medium`, sampled `T=0.6`, Looped `T=2`, post-fix)** | **`112.9 tok/s`** (`112.3` wall) | *`T=1` only* | **`113.8 tok/s`** *(greedy `T=2`)* |
-| **Thinking Math (`think_math_512`, greedy)** | **`523.5–545.1 tok/s`** | **`379.7 tok/s`** (`+5.0%` vs Strata `361.7`) | **`431.4 tok/s`** |
-| **Sampled Prose / Code (`temp=0.6`, post-fix `verify_gpu_hardening.py`)** | **`266.4`** (`256.4` wall) / **`265.6 tok/s`** (`258.0` wall) | **`192.9`** (`188.0` wall) / **`245.5 tok/s`** (`239.6` wall) | `209.6` *(greedy)* |
-| **Mixed-Temp Ragged (`B=4`, `T=0/0.3/0.6/1.0`, graphed)** | **`329.4 agg tok/s`** | **`243.8 agg tok/s`** | **`311.3 agg tok/s`** |
-| **Wide-64 Copy-Edit (`code_copyedit_wide64`)** | **`652.2`** HTTP / **`820.0`** M2B | **`595.9`** shootout / **`696.4`** HTTP | **`618.5`** shootout / **`755.1`** M2B |
-| **8-Concurrent Aggregate (`B=8`, 16-slot CUDA Graph)** | **`827–843 tok/s`** dec (`706–718` wall, `103–105/user`) | **`600.4 tok/s`** dec (`532.0` wall, `75.1/user`) | **`725.0 tok/s`** dec (`624.8` wall, `90.6/user`) |
-| **16-Concurrent Aggregate (`B=16`, 16-slot CUDA Graph)** | **`1,005–1,019 tok/s`** dec (`837–847` wall, `63–64/user`) | **`695.3 tok/s`** dec (`608.3` wall, `43.5/user`) | **`880.8 tok/s`** dec (`740.0` wall, `55.0/user`) |
-| **Long Context (`64K–256K` Sparse Top-512 Parity)** | **`3/3` @ `128K`** (`98.8K`-tok needle, `1.85K` pf), `64K–256K` sparse top-512 | `64K` deterministic sparse top-512 (single + ragged, `1.2 GiB` free) | **`3/3` @ `64K` & `3/3` @ `256K`** (`5,734`-tok `0`-diff repeat) |
-| **Quality / Vision / Thermals** | `M4 8/8 PASS`, `5/5` probe, `0 MiB` Vision, `45–55°C` | `M5 ALL PASS`, `5/5` probe, `0 MiB` Vision, `55–59°C` | `seed=42 PASS`, `46–57°C` |
+| **Raw `T=1` CUDA Graph Decode** | **`191.2 tok/s`** | **`187.1 tok/s`** | **`177.8 tok/s`** |
+| **Fresh C++ Code (`strata_code_cpp_512`, greedy)** | **`521.5 tok/s`** (`491.1` wall, **`554.3`** peak) | **`391.5 tok/s`** (`373.2` wall, **`409.9`** peak) | **`432.0 tok/s`** (`409.0` wall, **`437.9`** steady) |
+| **Real Coding (`medium`, sampled `T=0.6`, `T=1`, `4K`, 0-KL)** | **`411.3 tok/s`** (`408.4` wall; `418.4` idle / **`437.1`** peak) | **`314.1 tok/s`** (`312.2` wall, **`327.3`** peak) | **`342.7 tok/s`** (`340.4` wall, **`354.8`** peak) |
+| **Real Coding (`medium`, sampled `T=0.6`, Looped `T=2`)** | **`114.5 tok/s`** (`113.7` wall) | *`T=1` only* | **`107.1 tok/s`** (`105.9` wall) |
+| **Thinking Math (`think_math_512`, greedy)** | **`532.1 tok/s`** (`502.0` wall, **`551.4`** peak) | **`401.1 tok/s`** (`383.4` wall, **`414.1`** peak) | **`423.4 tok/s`** (`402.4` wall) |
+| **Sampled Prose / Python Code (`T=0.6`, 0-KL)** | **`294.3`** (`282.0` w) / **`500.1 tok/s`** (`471.8` w) | **`238.0`** (`229.8` w) / **`381.2 tok/s`** (`364.1` w) | **`240.0`** (`231.2` w) / **`403.3 tok/s`** (`383.6` w) |
+| **Wide-64 Copy-Edit (`code_copyedit_wide64`, greedy)** | **`657.5 tok/s`** (`484.1` wall; `820.0` M2B) | **`558.5 tok/s`** (`346.0` wall) | **`591.5 tok/s`** (`434.2` wall; `755.1` M2B) |
+| **8-Concurrent Greedy (`B=8`, 16-slot CUDA Graph)** | **`815.4 tok/s`** dec (`695.0` wall, `101.9/user`) | **`584.7 tok/s`** dec (`514.7` wall, `73.1/user`) | **`656.7 tok/s`** dec (`569.7` wall, `82.1/user`) |
+| **8-Concurrent Sampled (`B=8`, `T=0.6`, 16-slot Graph)** | **`798.7 tok/s`** dec (`673.5` wall, `99.8/user`) | **`577.1 tok/s`** dec (`506.9` wall, `72.1/user`) | **`674.0 tok/s`** dec (`578.6` wall, `84.2/user`) |
+| **16-Concurrent Greedy (`B=16`, 16-slot CUDA Graph)** | **`958.0 tok/s`** dec (`800.0` wall, `59.9/user`) | **`652.3 tok/s`** dec (`570.1` wall, `40.8/user`) | **`831.5 tok/s`** dec (`702.0` wall, `52.0/user`) |
+| **16-Concurrent Sampled (`B=16`, `T=0.6`, 16-slot Graph)** | **`945.4 tok/s`** dec (`778.8` wall, `59.1/user`) | **`645.6 tok/s`** dec (`561.2` wall, `40.4/user`) | **`842.8 tok/s`** dec (`701.7` wall, `52.7/user`) |
+| **Mixed-Temp Ragged (`B=4`, `T=0/0.3/0.6/1.0`, graphed)** | **`329.4 agg tok/s`** | **`332.4 agg tok/s`** | **`311.3 agg tok/s`** |
+| **Long Context (`64K–256K` Sparse Top-512 Parity)** | **`3/3` @ `128K`** (`98.8K`-tok needle, `1.85K` pf), `64K–256K` sparse top-512 | `64K` deterministic sparse top-512 (`1.12 GiB` free) | **`3/3` @ `64K` & `3/3` @ `256K`** (`5,734`-tok `0`-diff repeat) |
+| **Quality / Vision / Thermals** | `M4 8/8 PASS`, `5/5` probe, `0 MiB` Vision, `45–62°C` | `verify_gpu_hardening PASS`, `5/5` probe, `0 MiB` Vision, `55–74°C` | `seed=42` exact, `46–67°C` |
 
-### Complete 11-Prompt Head-to-Head Shootout + Real Coding (`tests/bench_shootout.py`)
+### Complete 14-Prompt Shootout + Real Coding (`tests/bench_shootout.py`, 5-Run Averages)
 
-Reporting **every prompt** in the suite without omission (including lower-acceptance prose prompts and the 4 prompts where `1× RTX 3090` Silex trails `1× RTX 3090` Strata):
+Reporting **every prompt** in the suite without omission (all Silex columns are 5-run means measured Dec 10, 2026 via `--repeats 5 --seeds 42,101,202,303,404`; sampled prompts use `temp=0.6, top_p=0.95, min_p=0.05`, exact `0-KL` certified Leviathan/Chen rejection sampling):
 
-| Prompt (400–512 tok; `real_coding` = 4,096 tok) | `Strata SM86 1× 3090` | `Silex 1× 3090` (GPU 1) | `1-GPU Delta` | `Silex 2× 3090 UD-IQ4_XS` |
-|---|---:|---:|---:|---:|
-| `prose_greedy_400` | `211.0` | `199.2` | `-5.6%` | **`249.2 tok/s`** |
-| `prose_stoch_400` *(re-measured post-fix, `temp=0.6`)* | `203.5` *(`0.7`)* | `192.9` (`188.0` wall) | `-5.2%` | **`266.4 tok/s`** (`256.4` wall) |
-| `fresh_code_py_512` | `287.6` | **`325.1`** | **`+13.0%`** | **`434.1 tok/s`** |
-| `fresh_code_cpp_512` | `252.5` | **`274.3`** | **`+8.6%`** | **`352.2 tok/s`** |
-| `fresh_code_stoch_512` *(re-measured post-fix, `temp=0.6`)* | `296.4` *(`0.7`)* | `245.5` (`239.6` wall) | `-17.2%` | **`265.6 tok/s`** (`258.0` wall) |
-| `think_math_512` | `361.7` | `312.9` *(cvec)* / **`379.7`** *(Pass 2)* | **`+5.0%`** | **`523.5–545.1 tok/s`** |
-| `think_math_hard_512` | `310.4` | **`374.8–390.2`** | **`+20.7%`** | **`468.8 tok/s`** |
-| `code_copyedit_wide64` | `473.5` | **`595.9`** | **`+25.9%`** | **`650.8 tok/s`** *(M2B: `820.0`)* |
-| `strata_code_py_512` | `316.6` | **`316.9`** | **`+0.1%`** | **`400.9 tok/s`** |
-| `strata_code_cpp_512` | `321.6` | **`380.1`** | **`+18.2%`** | **`510.9 tok/s`** (`482.0` wall) |
-| `strata_math_think_512` | `364.1` | **`373.9`** | **`+2.7%`** | **`470.8–525.3 tok/s`** |
-| **`real_coding_med_samp_t1`** *(medium, `T=0.6`, `4K` @ `128K` ctx, 0-KL)* | — | **`255.1`** (`252.9` wall) / **`251.0`** | — | **`412.0–418.4 tok/s`** mean (`409–415` wall, **`437.1`** peak) |
-| **`real_coding_med_samp_t2`** *(medium, `T=0.6`, Looped `T=2`, post-fix)* | — | *N/A* | — | **`112.9 tok/s`** (`112.3` wall) |
+| Prompt (`400–512` tok; `real_coding` = `4,096` tok) | `Strata SM86 1× 3090` | `Silex 1× 3090` (`64K`) | `1-GPU Delta` | `Silex 2× 3090 UD-IQ4_XS` (`128K`) | `Silex 2× 3090 True Q8_0` (`64K`) |
+|---|---:|---:|---:|---:|---:|
+| `prose_greedy_400` | `211.0` | `201.6` (`196.2` w) | `-4.5%` | **`250.4 tok/s`** (`242.0` w) | `217.3` (`210.4` w) |
+| `prose_stoch_400` *(`T=0.6`, 0-KL)* | `203.5` *(`0.7`)* | **`238.0`** (`229.8` w) | **`+17.0%`** | **`294.3 tok/s`** (`282.0` w) | `240.0` (`231.2` w) |
+| `fresh_code_py_512` | `287.6` | **`322.8`** (`311.3` w) | **`+12.2%`** | **`442.2 tok/s`** (`421.2` w) | `392.1` (`374.4` w) |
+| `fresh_code_cpp_512` | `252.5` | **`258.2`** (`251.1` w) | **`+2.3%`** | **`342.8 tok/s`** (`330.4` w) | `298.2` (`288.2` w) |
+| `fresh_code_stoch_512` *(`T=0.6`, 0-KL)* | `296.4` *(`0.7`)* | **`381.2`** (`364.1` w) | **`+28.6%`** | **`500.1 tok/s`** (`471.8` w) | `403.3` (`383.6` w) |
+| `think_math_512` | `361.7` | **`401.1`** (`383.4` w) | **`+10.9%`** | **`532.1 tok/s`** (`502.0` w) | `423.4` (`402.4` w) |
+| `think_math_hard_512` | `310.4` | **`376.1`** (`354.3` w) | **`+21.2%`** | **`480.9 tok/s`** (`451.9` w) | `400.6` (`378.7` w) |
+| `code_copyedit_wide64` | `473.5` | **`558.5`** (`346.0` w) | **`+18.0%`** | **`657.5 tok/s`** (`484.1` w) | `591.5` (`434.2` w) |
+| `strata_code_py_512` | `316.6` | **`373.0`** (`354.5` w) | **`+17.8%`** | **`478.7 tok/s`** (`452.4` w) | `390.2` (`371.2` w) |
+| `strata_code_cpp_512` | `321.6` | **`391.5`** (`373.2` w) | **`+21.7%`** | **`521.5 tok/s`** (`491.1` w) | `432.0` (`409.0` w) |
+| `strata_math_think_512` | `364.1` | **`371.1`** (`345.2` w) | **`+1.9%`** | **`488.1 tok/s`** (`452.8` w) | `401.4` (`375.2` w) |
+| **`real_coding_med_samp_t1`** *(medium, `T=0.6`, `4K`, 0-KL)* | — | **`314.1`** (`312.2` w) | — | **`411.3 tok/s`** (`408.4` w; `418.4` idle) | **`342.7`** (`340.4` w) |
+| `looped_t2_think_256` *(greedy, Looped `T=2`)* | — | *N/A* | — | **`118.5 tok/s`** (`113.9` w) | `110.8` (`106.6` w) |
+| **`real_coding_med_samp_t2`** *(medium, `T=0.6`, Looped `T=2`)* | — | *N/A* | — | **`114.5 tok/s`** (`113.7` w) | `107.1` (`105.9` w) |
 
-*Benchmark date note:* `2× RTX 3090 UD-IQ4_XS` `real_coding_med_samp_t1` (`4K` @ `128K` ctx, `temp=0.6`, `top_p=0.95`, `min_p=0.05`, `effort=medium`) was re-measured on Dec 10, 2026 across 5 seeds (`42, 101, 202, 303, 404`, `100%` default flags, `0-KL` exact certified Leviathan/Chen rejection sampling with full-vocab fallback) after adding 100%-graphed stochastic verify (`T=2..8`), calibrated continuous `OPTK`, dynamic EP=2 shared-expert balancing (`140` shared experts), native `MatQ6_K_SOA` `lm_head` + all 81 `hc_up` matrices, `512`-thread 32-half-warp `IQ4_XS` `MoE_GU`, shared-memory `Q8_1` DP4A `ShExp`, and the 10L QSA overhaul (`308.5 -> 412.0–418.4 tok/s` mean, `437.1` peak; greedy `strata_code_cpp_512 = 506.6 tok/s`; `3/3` `128K` needle recall; `19/19` CPU unit tests + `verify_gpu_hardening.py` PASS). Earlier `1× 3090` / `T=2` sampled rows were measured on Dec 9, 2026 via [`tests/verify_gpu_hardening.py`](tests/verify_gpu_hardening.py); earlier greedy rows come from `tests/bench_shootout.py`.
+*Benchmark methodology note:* All three Silex profiles were benchmarked on Dec 10, 2026 on the exact same commit using `100%` default flags (`0-KL` exact certified Leviathan/Chen rejection sampling with full-vocab fallback, 100%-graphed `T=2..8` greedy & stochastic verify, calibrated continuous `OPTK`, native `MatQ6_K_SOA` `lm_head`, `512`-thread 32-half-warp `IQ4_XS` `MoE_GU`, shared-memory `Q8_1` DP4A `ShExp`, fused 10L QSA + 8-tok FA-2, `65K`-slice DFlash2, and `140` dynamic EP=2 shared experts on `2× 3090 UD-IQ4_XS`). Note that `1× 3090` Silex now beats `1× 3090` Strata on **10 of 11** head-to-head prompts (trailing only `prose_greedy_400` by `-4.5%`).
 
-### Concurrent Aggregate Scaling (`B = 1, 8, 16`, 256 tokens/request, `64K` context, 16 slots)
+### Concurrent Aggregate Scaling (`B = 1, 8, 16`, 256 tokens/request, 5-Run Averages)
 
-Measured via [`tests/bench_aggregate.py`](tests/bench_aggregate.py) against `/v1/chat/completions` with distinct coding/systems prompts (`8/8` and `16/16` verified distinct & coherent). `B = 1` runs the DFlash2 + Wide-64 Suffix speculative path (and recovers Wide-64 Suffix speculation after returning from ragged to `B = 1` on slot 0); `B = 2..16` runs lazy-captured per-`B` CUDA-Graphed ragged continuous batching (for both greedy and mixed-temperature stochastic batches with exact per-slot `inv_temp`, and deterministic top-512 sparse Lightning Indexer parity on both `2× 3090` and `1× 3090` past `2,048` tokens):
+Measured via [`tests/bench_aggregate.py`](tests/bench_aggregate.py) (`--repeats 5`) against `/v1/chat/completions` with distinct coding/systems prompts (`100%` verified distinct & coherent across all measured runs). `B = 1` runs the DFlash2 + Wide-64 Suffix speculative path; `B = 2..16` runs lazy-captured per-`B` CUDA-Graphed ragged continuous batching (both greedy `T=0.0` and sampled `T=0.6, top_p=0.95, min_p=0.05` with exact per-slot `inv_temp` and deterministic top-512 sparse Lightning Indexer parity past `2,048` tokens):
 
-| Silex Profile | `B = 1` Decode (`spec`) | `B = 8` Decode Agg (`per-user`) | `B = 8` Wall Agg *(incl. 8 prefills)* | `B = 16` Decode Agg (`per-user`) | `B = 16` Wall Agg *(incl. 16 prefills)* | Free VRAM @ 64K / 16 slots |
+| Silex Profile (Context / Slots) | `B = 1` Greedy (`spec`) | `B = 8` Greedy Dec / Wall (`per-user`) | `B = 8` Sampled `T=0.6` Dec / Wall (`per-user`) | `B = 16` Greedy Dec / Wall (`per-user`) | `B = 16` Sampled `T=0.6` Dec / Wall (`per-user`) | Free VRAM |
 |---|---:|---:|---:|---:|---:|---|
-| **`2× RTX 3090` `UD-IQ4_XS`** *(with sparse ragged idx)* | `490–595 tok/s` | **`827.1 tok/s`** (`103.4`) | `706.1 tok/s` (`88.3`) | **`1,004.9 tok/s`** (`62.8`) | `836.5 tok/s` (`52.3`) | `7.9 / 11.5 GiB` |
-| **`2× RTX 3090` `True Q8_0`** (`EP=2/TP=2`) | `363.0 tok/s` | **`725.0 tok/s`** (`90.6`) | `624.8 tok/s` (`78.1`) | **`880.8 tok/s`** (`55.0`) | `740.0 tok/s` (`46.3`) | `1.6 / 3.5 GiB` |
-| **`1× RTX 3090` `UD-IQ4_XS`** *(with sparse ragged idx, `GPU 1`)* | `380.0 tok/s` | **`600.4 tok/s`** (`75.1`) | `532.0 tok/s` (`66.5`) | **`695.3 tok/s`** (`43.5`) | `608.3 tok/s` (`38.0`) | `1.2 GiB` (`GPU 0` `0%` idle) |
+| **`2× RTX 3090` `UD-IQ4_XS`** (`128K` / `16` slots) | **`509.8`** (`459.1` w) | **`815.4`** / `695.0` (`101.9`) | **`798.7`** / `673.5` (`99.8`) | **`958.0`** / `800.0` (`59.9`) | **`945.4`** / `778.8` (`59.1`) | `4.64 / 4.65 GiB` |
+| **`2× RTX 3090` `True Q8_0`** (`64K` / `16` slots) | **`360.4`** (`329.2` w) | **`656.7`** / `569.7` (`82.1`) | **`674.0`** / `578.6` (`84.2`) | **`831.5`** / `702.0` (`52.0`) | **`842.8`** / `701.7` (`52.7`) | `1.45 / 3.56 GiB` |
+| **`1× RTX 3090` `UD-IQ4_XS`** (`GPU 1`, `64K` / `16` slots) | **`405.7`** (`372.0` w) | **`584.7`** / `514.7` (`73.1`) | **`577.1`** / `506.9` (`72.1`) | **`652.3`** / `570.1` (`40.8`) | **`645.6`** / `561.2` (`40.4`) | `1.12 GiB` (`GPU 0` idle) |
 
 *Note on KV pool sizing & admission:* `--max-seq` sets the shared paged KV pool capacity across all concurrent slots (e.g., `65,536` tokens shared across up to `16` slots). Prompts exceeding `max_seq` or containing invalid token IDs fail fast with **HTTP `400`**; concurrent arrivals when free KV pages cannot cover prompt + decode headroom stay queued in backpressure until active slots drain, and any unrecoverable KV exhaustion fails cleanly with **HTTP `503`** rather than writing past page bounds.
 
@@ -114,7 +119,7 @@ Measured on **48 teacher-forced Top-20 logprob checkpoints** (Python code, math,
    Mapped pinned host buffers with `uint64_t` monotonic sequence counters, writer-side `__threadfence_system()`, `st_release_sys_u64` / `ld_acquire_sys_u64`, bounded peer-fault timeouts (`clock64()` → `__trap()`), `512`-thread packed FP16 transfers (`uint4`), and MoE AllReduce overlapped on `copy_s` behind Shared Expert compute — eliminating the no-NVLink dual-GPU bottleneck across all 80 syncs/step.
 2. **SM86-Native Packed SOA Kernels (`85–93%` GDDR6X Bandwidth):**
    - **6-instruction bit-exact PTX `prmt.b32` `512`-thread 32-half-warp `IQ4_XS` MoE Gate/Up** (verified `65,536 / 65,536` bit-exact) + **fused atomic `HW16 uint4` `Q4_K` MoE Down** + **dynamic EP=2 auto-replicated shared experts** (`140` shared experts with 256-thread parallel weighted prefix-sum balancing, zero extra comm).
-   - **Native `MatQ6_K_SOA` `lm_head` & all 81 `hc_up` matrices** (`512`-thread 2-stream `1×` weight read + fused DFlash2 tap capture), **`4×`-parallel `dim3(4, T)` Hyper-Connections combine+norm**, and **`splitk8` HC Down**.
+   - **Native `MatQ6_K_SOA` `lm_head`** (and opt-in `SILEX_Q6K_HC=1` for `hc_up`, with L2-resident `Q8_0` DP4A `hc_up` default after `-0.25 ms/step` A/B win), **`4×`-parallel `dim3(4, T)` Hyper-Connections combine+norm**, and **`splitk8` HC Down**.
    - **`1×`-W-read `128×128` Shared Expert GU + `256`-CTA shared-memory `Q8_1` DP4A Down** + **`Q8_0` `__dp4a` MoE router with parallel `moe_out` zeroing** + **fused 10L QSA QKV+Idx GEMM/prep, register-cached Top-512, and 8-token FA-2 shared-KV FlashDecoding**.
    - **Pure-PTX SM86 `mma.m16n8k32` INT8 Tensor-Core Prefill** (`1,735–1,850 tok/s` at `64K`–`256K` context).
 3. **Full Per-GPU CUDA Graphs + `1.09 ms` DFlash2 Q8 + Wide-64 Suffix Drafting:**

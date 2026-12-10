@@ -1,13 +1,13 @@
 # Example llama-swap configuration for Silex (Qwen4-35B-A3B on RTX 3090 / SM86).
 # Replace /path/to/silex and /path/to/models/Qwen4-35B-A3B with your local directories.
 #
-# Three profiles:
-#   1. silex-iq4xs-2gpu: 2x RTX 3090 UD-IQ4_XS (dynamic EP=2/TP=2, 412-418 tok/s sampled real coding @ 128K,
-#                        511 tok/s fresh code, 524-545 think, 843/1,019 tok/s @ B=8/16, 64K-256K paged int8 KV)
-#   2. silex-q8-2gpu:    2x RTX 3090 True Q8_0 (EP=2/TP=2, 420 tok/s fresh code, 462 M2B code,
-#                        755 copy-edit, 725/881 tok/s @ B=8/16, 256K paged int8 KV, deterministic seed)
-#   3. silex-iq4xs-1gpu: 1x RTX 3090 UD-IQ4_XS on GPU 1 (EP=1/TP=1, ZERO AllReduce, 380 tok/s
-#                        fresh code, 601/695 tok/s @ B=8/16, 596-696 copy-edit; leaves GPU 0 100% free!)
+# Three profiles (Dec 10 5-run averages):
+#   1. silex-iq4xs-2gpu: 2x RTX 3090 UD-IQ4_XS (dynamic EP=2/TP=2 @ 128K/16, 522 tok/s fresh C++ code,
+#                        532 think, 500 sampled code, 411-418 sampled 4K coding, 815/958 greedy & 799/945 sampled B=8/16)
+#   2. silex-q8-2gpu:    2x RTX 3090 True Q8_0 (EP=2/TP=2 @ 64K/16, 432 tok/s fresh C++ code, 423 think,
+#                        343 sampled 4K coding, 657/832 greedy & 674/843 sampled B=8/16, deterministic seed)
+#   3. silex-iq4xs-1gpu: 1x RTX 3090 UD-IQ4_XS on GPU 1 (EP=1/TP=1 @ 64K/16, ZERO AllReduce, 392 tok/s fresh C++ code,
+#                        401 think, 314 sampled 4K coding, 585/652 greedy & 577/646 sampled B=8/16; GPU 0 idle!)
 
 models:
   silex-iq4xs-2gpu:
