@@ -12,6 +12,10 @@ CXXFLAGS  := -O3 -std=c++20 -Wall -Wextra -Isrc $(GIT_DEFS)
 NVCCFLAGS := -O3 -std=c++20 -arch=$(ARCH) -Isrc --use_fast_math $(GIT_DEFS) -Xcompiler -Wall,-Wextra
 
 BUILD_DIR ?= build
+GIT_STAMP := $(BUILD_DIR)/.git_stamp
+ifneq ($(MAKECMDGOALS),clean)
+_UPDATE_STAMP := $(shell mkdir -p $(BUILD_DIR) && [ "$$(cat $(GIT_STAMP) 2>/dev/null)" = "$(GIT_COMMIT):$(GIT_DIRTY)" ] || printf '%s\n' "$(GIT_COMMIT):$(GIT_DIRTY)" > $(GIT_STAMP))
+endif
 
 .PHONY: all daemons tests test-cpu m0 m1 m2b m3 m4 m5 clean
 
@@ -41,7 +45,7 @@ CORE_HDRS := src/engine.hpp src/model.hpp src/model_common.hpp src/daemon_common
 $(BUILD_DIR)/test_host_unit: tests/test_host_unit.cpp src/gguf.cpp src/gguf.hpp src/quant_host.hpp src/model_common.hpp src/sampler.hpp src/spec_policy.hpp src/suffix_drafter.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -o $@ tests/test_host_unit.cpp src/gguf.cpp
 
-$(BUILD_DIR)/test_scheduler_unit: tests/test_scheduler_unit.cpp src/daemon_common.hpp src/sampler.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/test_scheduler_unit: tests/test_scheduler_unit.cpp src/daemon_common.hpp src/sampler.hpp src/spec_policy.hpp $(GIT_STAMP) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -o $@ tests/test_scheduler_unit.cpp -lpthread
 
 test-cpu: $(BUILD_DIR)/test_host_unit $(BUILD_DIR)/test_scheduler_unit
@@ -64,7 +68,7 @@ $(BUILD_DIR)/test_m2b_spec: tests/test_m2b_spec.cu $(CORE_SRCS) $(CORE_HDRS) | $
 $(BUILD_DIR)/test_m3_longctx: tests/test_m3_longctx.cu $(CORE_SRCS) $(CORE_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -o $@ tests/test_m3_longctx.cu $(CORE_SRCS) -lpthread
 
-$(BUILD_DIR)/silex-daemon: src/server_daemon.cu $(CORE_SRCS) $(CORE_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/silex-daemon: src/server_daemon.cu $(CORE_SRCS) $(CORE_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -o $@ src/server_daemon.cu $(CORE_SRCS) -lpthread
 
 CORE_1GPU_SRCS := src/engine_1gpu.cu src/model.cu src/dflash2.cu src/gguf.cpp
@@ -73,13 +77,13 @@ CORE_1GPU_HDRS := src/engine_1gpu.hpp src/model_common.hpp src/daemon_common.hpp
                   src/kernels_q8.cuh src/kernels_layers.cuh src/kernels_batch.cuh \
                   src/kv_cache.cuh src/gguf.hpp src/sampler.hpp src/spec_policy.hpp src/suffix_drafter.hpp
 
-$(BUILD_DIR)/test_gpu_sampler_verify: tests/test_gpu_sampler_verify.cu src/kernels_batch.cuh src/kv_cache.cuh src/quant_host.hpp src/quant_soa.cuh src/sampler.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/test_gpu_sampler_verify: tests/test_gpu_sampler_verify.cu src/kernels_batch.cuh src/kv_cache.cuh src/quant_host.hpp src/quant_soa.cuh src/sampler.hpp $(GIT_STAMP) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -o $@ tests/test_gpu_sampler_verify.cu
 
 $(BUILD_DIR)/test_m5_1gpu: tests/test_m5_1gpu.cu $(CORE_1GPU_SRCS) $(CORE_1GPU_HDRS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -o $@ tests/test_m5_1gpu.cu $(CORE_1GPU_SRCS) -lpthread
 
-$(BUILD_DIR)/silex-1gpu-daemon: src/server_daemon_1gpu.cu $(CORE_1GPU_SRCS) $(CORE_1GPU_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/silex-1gpu-daemon: src/server_daemon_1gpu.cu $(CORE_1GPU_SRCS) $(CORE_1GPU_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -o $@ src/server_daemon_1gpu.cu $(CORE_1GPU_SRCS) -lpthread
 
 clean:

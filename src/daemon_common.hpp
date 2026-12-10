@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sampler.hpp"
+#include "spec_policy.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -139,34 +140,27 @@ inline bool silex_build_git_dirty() {
 #endif
 }
 
-// Formats daemon build commit, effective runtime knobs, and whitelisted tuning SILEX_* env vars
+// Snapshot of actual live runtime configuration pulled directly from engine / policy / sampler
+// objects (single source of truth — zero duplicate env parsing or default literals).
+struct DaemonRuntimeConfig {
+    int   ep_g1_wt       = 100;
+    int   ep_shared      = 0;
+    int   df2_vocab      = 0;
+    int   optk           = -1;
+    float gamma          = 1.35f;
+    int   min_k          = 1;
+    float dr_ms_override = -1.0f;
+    bool  vr_ms_fixed    = false;
+    bool  block_verify   = false;
+    bool  moe_hw16       = true;
+    bool  q6k_lm         = false;
+    bool  q6k_hc         = false;
+};
+
+// Formats daemon build commit, live runtime config, and whitelisted tuning SILEX_* env vars
 // (read from the daemon's own process environment — never host paths or secrets) as a JSON fragment
 // appended into the READY {...} handshake and relayed by server.py /health.
-inline std::string format_daemon_provenance_json(
-    bool is_2gpu,
-    int  df2_vocab_eff,
-    int  ep_shared_eff,
-    bool q6k_lm,
-    bool q6k_hc
-) {
-    auto get_i = [](const char* k, int def) {
-        const char* e = std::getenv(k);
-        return (e && *e) ? std::atoi(e) : def;
-    };
-    auto get_f = [](const char* k, float def) {
-        const char* e = std::getenv(k);
-        return (e && *e) ? std::strtof(e, nullptr) : def;
-    };
-    const int   ep_g1_wt       = is_2gpu ? get_i("SILEX_EP_G1_WT", 100) : 100;
-    const int   optk           = get_i("SILEX_OPTK", -1);
-    const float gamma          = get_f("SILEX_GAMMA", 1.35f);
-    const int   min_k          = get_i("SILEX_MINK", 1);
-    const float dr_ms_override = get_f("SILEX_DR_MS", -1.0f);
-    const char* vr_env         = std::getenv("SILEX_VR_MS");
-    const bool  vr_ms_fixed    = (vr_env && *vr_env);
-    const bool  block_verify   = get_i("SILEX_BLOCK_VERIFY", 0) != 0;
-    const bool  moe_hw16       = get_i("SILEX_MOE_HW16", 1) != 0;
-
+inline std::string format_daemon_provenance_json(const DaemonRuntimeConfig& cfg) {
     static constexpr const char* kTuningKeys[] = {
         "SILEX_ALLOW_UNVERIFIED_VRAM",
         "SILEX_BLOCK_VERIFY",
@@ -191,18 +185,18 @@ inline std::string format_daemon_provenance_json(
     oss << "\"git_commit\":\"" << json_escape_str(silex_build_git_commit()) << "\""
         << ",\"git_dirty\":" << (silex_build_git_dirty() ? "true" : "false")
         << ",\"config\":{"
-        << "\"ep_g1_wt\":" << ep_g1_wt
-        << ",\"ep_shared\":" << ep_shared_eff
-        << ",\"df2_vocab\":" << df2_vocab_eff
-        << ",\"optk\":" << optk
-        << ",\"gamma\":" << gamma
-        << ",\"min_k\":" << min_k
-        << ",\"dr_ms_override\":" << dr_ms_override
-        << ",\"vr_ms_fixed\":" << (vr_ms_fixed ? "true" : "false")
-        << ",\"block_verify\":" << (block_verify ? "true" : "false")
-        << ",\"moe_hw16\":" << (moe_hw16 ? "true" : "false")
-        << ",\"q6k_lm\":" << (q6k_lm ? "true" : "false")
-        << ",\"q6k_hc\":" << (q6k_hc ? "true" : "false")
+        << "\"ep_g1_wt\":" << cfg.ep_g1_wt
+        << ",\"ep_shared\":" << cfg.ep_shared
+        << ",\"df2_vocab\":" << cfg.df2_vocab
+        << ",\"optk\":" << cfg.optk
+        << ",\"gamma\":" << cfg.gamma
+        << ",\"min_k\":" << cfg.min_k
+        << ",\"dr_ms_override\":" << cfg.dr_ms_override
+        << ",\"vr_ms_fixed\":" << (cfg.vr_ms_fixed ? "true" : "false")
+        << ",\"block_verify\":" << (cfg.block_verify ? "true" : "false")
+        << ",\"moe_hw16\":" << (cfg.moe_hw16 ? "true" : "false")
+        << ",\"q6k_lm\":" << (cfg.q6k_lm ? "true" : "false")
+        << ",\"q6k_hc\":" << (cfg.q6k_hc ? "true" : "false")
         << "},\"silex_env\":{";
     bool first = true;
     for (const char* k : kTuningKeys) {
@@ -301,10 +295,12 @@ void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = st
         std::fprintf(out,
             "DONE %s {\"prompt_tokens\":%d,\"generated_tokens\":%d,\"prefill_ms\":%.2f,"
             "\"decode_ms\":%.2f,\"tok_s\":%.2f,\"loop_passes\":%d,\"mode\":\"%s\","
+            "\"seed\":%llu,\"explicit_seed\":%s,"
             "\"dflash2_steps\":%d,\"suffix_steps\":%d,\"draft_accepted\":%d,\"draft_proposed\":%d,"
             "\"verify_steps\":%d,\"draft_ms\":%.2f,\"verify_ms\":%.2f,\"commit_ms\":%.2f}\n",
             r.rid.c_str(), r.prompt_tokens, r.generated, r.prefill_ms, dec_ms, tok_s,
             r.loop_passes, mode,
+            static_cast<unsigned long long>(r.sp.seed), r.sp.explicit_seed ? "true" : "false",
             r.stats.dflash2_steps, r.stats.suffix_steps, r.stats.draft_accepted, r.stats.draft_proposed,
             r.stats.verify_steps, r.stats.draft_ms, r.stats.verify_ms, r.stats.commit_ms);
         std::fflush(out);

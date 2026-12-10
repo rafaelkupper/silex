@@ -121,6 +121,7 @@ def send_one(
         "decode_ms": float(timings.get("decode_ms", 0.0)),
         "tok_s": float(timings.get("tok_s", 0.0)),
         "mode": timings.get("mode", "unknown"),
+        "seed": timings.get("seed", seed) if temperature > 0.0 else None,
         "client_ms": elapsed_ms,
         "prefix": text[:60].replace("\n", " "),
     }

@@ -101,7 +101,8 @@ def run_case(base_url, model_id, name, msgs, max_tok=400, temp=0.0, effort="off"
         "draft_ms": round(dr, 2),
         "verify_ms": round(vr, 2),
         "commit_ms": round(cm, 2),
-        "seed": seed if temp > 0.0 else None,
+        "seed": t.get("seed", seed) if temp > 0.0 else None,
+        "explicit_seed": bool(t.get("explicit_seed", seed is not None)) if temp > 0.0 else False,
         "output_sha256": out_sha,
         "output_preview": out_text[:256],
     }

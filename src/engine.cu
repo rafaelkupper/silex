@@ -792,10 +792,7 @@ void Qwen4Engine::record_batch_rank(
 
     k_init_batch_input<<<dim3(16, T), 128, 0, s.comp_s>>>(s.d_bpkt, s.b_res_hc, s.b_ple_emb_qs, s.b_ple_emb_d);
 
-    const int ep_g1_wt = []() {
-        const char* e = std::getenv("SILEX_EP_G1_WT");
-        return (e && *e) ? std::atoi(e) : 100; // equal 50/50 split by default (override via SILEX_EP_G1_WT)
-    }();
+    const int ep_g1_wt = silex_ep_g1_wt();
 
     bool hc_norm_ready = false;
     auto launch_hc_mix_batch = [&](const float* w_norm, MatQ8_0 w_down_inj, int down_rows,
@@ -1070,10 +1067,7 @@ void Qwen4Engine::record_batch_rank(
         }
 
         if (model_->is_q4_moe) {
-            static const bool use_moe_hw16 = []() {
-                const char* e = std::getenv("SILEX_MOE_HW16");
-                return (e && *e) ? (std::atoi(e) != 0) : true;
-            }();
+            const bool use_moe_hw16 = silex_moe_hw16();
             if (use_moe_hw16 && T <= 8) {
                 k_moe_batch_gate_up_quant_iq4_xs_hw16<<<dim3(16, max_u), 512, 0, s.comp_s>>>(
                     lw.ffn_gate_up_exps_iq4, s.b_cur_qs, s.b_cur_d,
@@ -2168,10 +2162,7 @@ void Qwen4Engine::record_ragged_rank(int r, int B, bool need_sampling_stats, flo
         k_gemm_q8_dp4a_t8<4, 2048><<<dim3(256 / 4, ny), 128, 0, s.comp_s>>>(
             lw.ffn_gate_inp_q8, s.b_cur_qs, s.b_cur_d, s.b_moe_logits, 256, B);
         if (B <= 8) {
-            const int ep_g1_wt = []() {
-                const char* e = std::getenv("SILEX_EP_G1_WT");
-                return (e && *e) ? std::atoi(e) : 100;
-            }();
+            const int ep_g1_wt = silex_ep_g1_wt();
             k_moe_topk8_and_group_t8<<<1, 256, 0, s.comp_s>>>(
                 s.b_moe_logits, B, gm.exp_base, gm.exp_count,
                 s.b_moe_local_e, s.b_moe_local_w, s.b_moe_n_local,
@@ -2187,10 +2178,7 @@ void Qwen4Engine::record_ragged_rank(int r, int B, bool need_sampling_stats, flo
         }
 
         if (model_->is_q4_moe) {
-            static const bool use_moe_hw16 = []() {
-                const char* e = std::getenv("SILEX_MOE_HW16");
-                return (e && *e) ? (std::atoi(e) != 0) : true;
-            }();
+            const bool use_moe_hw16 = silex_moe_hw16();
             if (use_moe_hw16 && B <= 8) {
                 k_moe_batch_gate_up_quant_iq4_xs_hw16<<<dim3(16, max_u), 512, 0, s.comp_s>>>(
                     lw.ffn_gate_up_exps_iq4, s.b_cur_qs, s.b_cur_d,

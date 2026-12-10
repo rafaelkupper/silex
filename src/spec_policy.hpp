@@ -159,6 +159,7 @@ public:
         }
     }
 
+    const Config& config() const { return cfg_; }
     float dr_ms() const { return dr_ms_; }
     float static_dr_ms() const { return static_dr_ms_; }
     float vr_ms(int T) const { return (T >= 0 && T <= 8) ? vr_ms_[T] : 0.0f; }

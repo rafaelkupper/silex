@@ -875,6 +875,7 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                             "prompt_per_second": round(1000.0 * len(prompt_ids) / pf_ms, 2) if pf_ms > 0 else 0.0,
                             "predicted_n": len(gen_ids),
                             "predicted_per_second": round(1000.0 * len(gen_ids) / dec_ms, 2) if dec_ms > 0 else 0.0,
+                            "seed": meta.get("seed", seed),
                         }
                         emit_chunk({}, finish_reason=finish, extra={
                             "usage": {

@@ -222,6 +222,7 @@ void test_submit_spec_and_top_k() {
     std::string out = run_script_through_loop(eng, cmds);
     CHECK(out.find("TOK r1 100\n") != std::string::npos, "first token emitted");
     CHECK(out.find("DONE r1 ") != std::string::npos, "DONE emitted");
+    CHECK(out.find("\"seed\":42") != std::string::npos, "DONE emits drawn/configured seed for replay");
     CHECK(out.find("\"mode\":\"spec\"") != std::string::npos, "single stream used spec mode");
     CHECK(eng.last_top_k == 40, "top_k=40 parsed from SUBMIT");
     CHECK(eng.active_slot_count() == 0 && eng.free_kv_pages() == 8, "all slots and KV pages reclaimed");
@@ -381,8 +382,20 @@ void test_kv_hol_anti_starvation_cap() {
 }
 
 void test_daemon_provenance_json() {
-    std::string frag = format_daemon_provenance_json(/*is_2gpu=*/true, /*df2_vocab_eff=*/65536, /*ep_shared_eff=*/140,
-                                                     /*q6k_lm=*/true, /*q6k_hc=*/false);
+    DaemonRuntimeConfig cfg;
+    cfg.ep_g1_wt       = 100;
+    cfg.ep_shared      = 140;
+    cfg.df2_vocab      = 65536;
+    cfg.optk           = -1;
+    cfg.gamma          = 1.35f;
+    cfg.min_k          = 1;
+    cfg.dr_ms_override = -1.0f;
+    cfg.vr_ms_fixed    = false;
+    cfg.block_verify   = false;
+    cfg.moe_hw16       = true;
+    cfg.q6k_lm         = true;
+    cfg.q6k_hc         = false;
+    std::string frag = format_daemon_provenance_json(cfg);
     CHECK(frag.find("\"git_commit\":\"") != std::string::npos, "provenance includes git_commit");
     CHECK(frag.find("\"git_dirty\":") != std::string::npos, "provenance includes git_dirty");
     CHECK(frag.find("\"df2_vocab\":65536") != std::string::npos, "provenance includes effective df2_vocab");

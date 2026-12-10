@@ -329,4 +329,21 @@ inline bool allow_unverified_vram() {
     return env && env[0] == '1' && env[1] == '\0';
 }
 
+// Single-source-of-truth runtime tuning helpers (used by both engines and daemon READY provenance)
+inline int silex_ep_g1_wt() {
+    static const int val = []() {
+        const char* e = std::getenv("SILEX_EP_G1_WT");
+        return (e && *e) ? std::atoi(e) : 100; // equal 50/50 split by default
+    }();
+    return val;
+}
+
+inline bool silex_moe_hw16() {
+    static const bool val = []() {
+        const char* e = std::getenv("SILEX_MOE_HW16");
+        return (e && *e) ? (std::atoi(e) != 0) : true;
+    }();
+    return val;
+}
+
 } // namespace q4

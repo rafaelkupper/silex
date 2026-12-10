@@ -76,10 +76,21 @@ int main(int argc, char** argv) {
     size_t fb = 0, tb = 0;
     cudaSetDevice(gpu_id);
     cudaMemGetInfo(&fb, &tb);
-    const bool q6k_lm = (model.lm_head_q6k.qs != nullptr);
-    const bool q6k_hc = (model.layers[0].hc_attn_up_q6k.qs != nullptr);
-    const std::string prov = format_daemon_provenance_json(
-        /*is_2gpu=*/false, engine.df2_vocab(), 0, q6k_lm, q6k_hc);
+    const auto& pcfg = engine.spec_policy().config();
+    DaemonRuntimeConfig rcfg;
+    rcfg.ep_g1_wt       = 100;
+    rcfg.ep_shared      = 0;
+    rcfg.df2_vocab      = engine.df2_vocab();
+    rcfg.optk           = pcfg.optk_override;
+    rcfg.gamma          = pcfg.gamma;
+    rcfg.min_k          = pcfg.min_k;
+    rcfg.dr_ms_override = pcfg.dr_ms_override;
+    rcfg.vr_ms_fixed    = pcfg.vr_ms_fixed;
+    rcfg.block_verify   = SpeculativeSampler::default_block_verify();
+    rcfg.moe_hw16       = silex_moe_hw16();
+    rcfg.q6k_lm         = (model.lm_head_q6k.qs != nullptr);
+    rcfg.q6k_hc         = (model.layers[0].hc_attn_up_q6k.qs != nullptr);
+    const std::string prov = format_daemon_provenance_json(rcfg);
     std::printf("READY {\"gpus\":1,\"gpu_id\":%d,\"quant\":\"UD-IQ4_XS\",\"max_seq\":%d,\"max_slots\":%d,"
                 "\"dflash2\":%s,\"loop\":false,\"cvec\":%s,\"free_mib\":%.1f,%s}\n",
                 gpu_id, max_seq, engine.max_slots(),

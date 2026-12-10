@@ -226,6 +226,7 @@ public:
     int  max_seq() const { return max_seq_; }
     bool has_dflash2() const { return dflash2_.is_loaded(); }
     int  df2_vocab() const { return dflash2_.is_loaded() ? dflash2_.draft_vocab_g0() : 0; }
+    const SpecDraftPolicy& spec_policy() const { return spec_policy_; }
 
 private:
     void record_t1(bool include_lm_head);

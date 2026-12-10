@@ -85,11 +85,21 @@ int main(int argc, char** argv) {
     size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
     cudaSetDevice(0); cudaMemGetInfo(&f0, &t0);
     cudaSetDevice(1); cudaMemGetInfo(&f1, &t1);
-    const int ep_shared_eff = std::max(0, model.gpu[0].ep_sh_hi - model.gpu[0].ep_sh_lo);
-    const bool q6k_lm = (model.gpu[0].lm_head_q6k.qs != nullptr);
-    const bool q6k_hc = (model.gpu[0].layers[0].hc_attn_up_q6k.qs != nullptr);
-    const std::string prov = format_daemon_provenance_json(
-        /*is_2gpu=*/true, engine.df2_vocab(), ep_shared_eff, q6k_lm, q6k_hc);
+    const auto& pcfg = engine.spec_policy().config();
+    DaemonRuntimeConfig rcfg;
+    rcfg.ep_g1_wt       = silex_ep_g1_wt();
+    rcfg.ep_shared      = std::max(0, model.gpu[0].ep_sh_hi - model.gpu[0].ep_sh_lo);
+    rcfg.df2_vocab      = engine.df2_vocab();
+    rcfg.optk           = pcfg.optk_override;
+    rcfg.gamma          = pcfg.gamma;
+    rcfg.min_k          = pcfg.min_k;
+    rcfg.dr_ms_override = pcfg.dr_ms_override;
+    rcfg.vr_ms_fixed    = pcfg.vr_ms_fixed;
+    rcfg.block_verify   = SpeculativeSampler::default_block_verify();
+    rcfg.moe_hw16       = silex_moe_hw16();
+    rcfg.q6k_lm         = (model.gpu[0].lm_head_q6k.qs != nullptr);
+    rcfg.q6k_hc         = (model.gpu[0].layers[0].hc_attn_up_q6k.qs != nullptr);
+    const std::string prov = format_daemon_provenance_json(rcfg);
     std::printf(
         "READY {\"gpus\":2,\"quant\":\"%s\",\"max_seq\":%d,\"max_slots\":%d,\"dflash2\":%s,\"loop\":%s,\"cvec\":%s,"
         "\"free_mib_gpu0\":%.1f,\"free_mib_gpu1\":%.1f,%s}\n",

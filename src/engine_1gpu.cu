@@ -1990,10 +1990,7 @@ void Qwen4Engine1GPU::record_batch(
                     b_moe_top_e_, b_moe_n_loc_, T, 256,
                     b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_, b_moe_s2p_);
             }
-            static const bool use_moe_hw16 = []() {
-                const char* e = std::getenv("SILEX_MOE_HW16");
-                return !(e && *e && std::atoi(e) == 0);
-            }();
+            const bool use_moe_hw16 = silex_moe_hw16();
             if (use_moe_hw16 && T <= 8) {
                 k_moe_batch_gate_up_quant_iq4_xs_hw16<<<dim3(16, max_u), 512, 0, stream_>>>(
                     lw.moe_gate_up_iq4, b_cur_qs_, b_cur_d_,
@@ -2848,10 +2845,7 @@ void Qwen4Engine1GPU::record_ragged(int B, bool need_sampling_stats, float inv_t
                 b_moe_top_e_, b_moe_n_loc_, B, 256,
                 b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_, b_moe_s2p_);
         }
-        static const bool use_moe_hw16 = []() {
-            const char* e = std::getenv("SILEX_MOE_HW16");
-            return !(e && *e && std::atoi(e) == 0);
-        }();
+        const bool use_moe_hw16 = silex_moe_hw16();
         if (use_moe_hw16 && B <= 8) {
             k_moe_batch_gate_up_quant_iq4_xs_hw16<<<dim3(16, max_u), 512, 0, stream_>>>(
                 lw.moe_gate_up_iq4, b_cur_qs_, b_cur_d_,

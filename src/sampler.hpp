@@ -135,12 +135,20 @@ public:
         return false;
     }
 
+    static bool default_block_verify() {
+        static const bool val = []() {
+            const char* e = std::getenv("SILEX_BLOCK_VERIFY");
+            if (!e || !*e) return false; // Default OFF: Leviathan/Chen beats BlockVerify on DFlash2 parallel drafts
+            return std::atoi(e) != 0;
+        }();
+        return val;
+    }
+
     // Exact speculative rejection sampling for temperature > 0!
     // Supports BOTH:
-    //   - Exact Block Verification (Sun et al., ICLR 2025, Algorithm 2; SILEX_BLOCK_VERIFY=1 default),
-    //     which jointly verifies the entire draft prefix and achieves strictly higher expected
-    //     accepted tokens while preserving the EXACT joint target distribution (0.000 KL!).
-    //   - Classic tokenwise Leviathan/Chen (SILEX_BLOCK_VERIFY=0).
+    //   - Classic tokenwise Leviathan/Chen (default, SILEX_BLOCK_VERIFY=0).
+    //   - Exact Block Verification (Sun et al., ICLR 2025, Algorithm 2; opt-in SILEX_BLOCK_VERIFY=1),
+    //     which jointly verifies the entire draft prefix while preserving the exact joint target distribution.
     // Supports either draft_dists[i] (full sparse proposal q_i) or deterministic point-mass draft.
     static VerifyDecision verify_stochastic(
         const std::vector<ShardedPosDist>& pos_dists, // [T]
@@ -150,7 +158,7 @@ public:
         const SamplingParams& sp,
         FastRng& rng,
         const DraftDist* draft_dists = nullptr,       // [T - 1] optional full proposal q_i
-        int block_verify_mode = -1                    // -1 => env SILEX_BLOCK_VERIFY (default 1)
+        int block_verify_mode = -1                    // -1 => env SILEX_BLOCK_VERIFY (default 0)
     ) {
         VerifyDecision dec;
         dec.accepted_tokens.reserve(T);
@@ -244,13 +252,8 @@ public:
             return probs.back().first;
         };
 
-        static bool env_block_verify = []() {
-            const char* e = std::getenv("SILEX_BLOCK_VERIFY");
-            if (!e || !*e) return false; // Default OFF: Leviathan/Chen beats BlockVerify on DFlash2 parallel drafts (391.8 vs 382.4 tok/s)
-            return std::atoi(e) != 0;
-        }();
         const bool use_block = (T >= 3 && draft_dists != nullptr) &&
-                               ((block_verify_mode >= 0) ? (block_verify_mode != 0) : env_block_verify);
+                               ((block_verify_mode >= 0) ? (block_verify_mode != 0) : default_block_verify());
 
         if (use_block) {
             const int gamma = T - 1;
