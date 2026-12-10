@@ -49,11 +49,14 @@ struct Layer1GPU {
     const float* ssm_norm  = nullptr; // [128]
     MatQ8_0      ssm_out;             // [2048, 4096]
 
-    // Full TP=1 QSA (10 layers: 16 Q-heads, 2 KV-heads)
+    // Full TP=1 QSA (10 layers: 16 Q-heads, 2 KV-heads + Lightning Indexer!)
     MatQ8_0      qsa_qkv_proj;     // [9216, 2048] = Q+Gate[8192] + K[512] + V[512]
     const float* attn_q_norm = nullptr; // [256]
     const float* attn_k_norm = nullptr; // [256]
     MatQ8_0      attn_output;      // [2048, 4096]
+    MatQ8_0      idx_qk_proj;      // [640, 2048] = Q[512] + K[128]
+    const float* idx_q_norm  = nullptr; // [128]
+    const float* idx_k_norm  = nullptr; // [128]
 
     // Full EP=1 4-bit MoE (ALL 256 experts on 1 GPU in PRMT + HW16 SOA!)
     const float*  ffn_gate_inp    = nullptr; // [256, 2048] F32 (fallback for T > 8)
@@ -128,6 +131,7 @@ struct Ragged1GPUSlotDesc {
     int32_t* page_table;     // [max_pages]
     float*   gdn_conv[30];   // each [3, 8192]
     float*   gdn_ssm[30];    // each [32, 128, 128]
+    float*   idx_tail[10];   // each [4, 128]
 };
 
 struct alignas(16) Ragged1GPUPacket {
@@ -226,6 +230,7 @@ private:
     int  dev_id_ = 1;
     int  max_seq_ = 0;
     int  max_pages_ = 0;
+    int  max_idx_blocks_ = 0;
     int  max_slots_ = 1;
     int  pos_ = 0;
     bool use_graphs_ = true;
@@ -266,8 +271,9 @@ private:
     int32_t* slot_page_tbl_[kMaxBatchSlots1GPU]     = {};
     float*   slot_gdn_conv_[kMaxBatchSlots1GPU][30] = {};
     float*   slot_gdn_ssm_[kMaxBatchSlots1GPU][30]  = {};
+    float*   slot_idx_tail_[kMaxBatchSlots1GPU][10] = {};
 
-    // Persistent sequence state (TP=1: 32 GDN V-heads, 2 QSA KV-heads)
+    // Persistent sequence state (TP=1: 32 GDN V-heads, 2 QSA KV-heads + Lightning Indexer pool!)
     float*   ple_hist_ = nullptr;
     float*   gdn_conv_[30] = {};
     float*   gdn_ssm_[30]  = {};
@@ -276,6 +282,9 @@ private:
     half*    qsa_k_d_[10]  = {}; // [max_pages * 128, 2, 8]
     int8_t*  qsa_v_qs_[10] = {};
     half*    qsa_v_d_[10]  = {};
+    int8_t*  idx_k_pool_qs_[10] = {}; // [max_pages * 32, 128]
+    half*    idx_k_pool_d_[10]  = {}; // [max_pages * 32, 4]
+    float*   idx_k_tail_[10]    = {}; // [4, 128]
 
     // Batched scratch (sized for T <= 64, lm_head for T <= 16!)
     float*   b_res_hc_       = nullptr;
@@ -308,6 +317,14 @@ private:
     float*   b_qsa_split_acc_= nullptr; // [64, kQsaSplitK, 16, 256]
     float*   b_qsa_split_m_  = nullptr; // [64, kQsaSplitK, 16]
     float*   b_qsa_split_l_  = nullptr; // [64, kQsaSplitK, 16]
+
+    // QSA Lightning Indexer scratch (identical sparse top-512 math to 2-GPU!)
+    float*   b_idx_qk_out_     = nullptr; // [64, 640]
+    int8_t*  b_idx_q_qs_       = nullptr; // [64, 4, 128]
+    float*   b_idx_q_d_        = nullptr; // [64, 4, 4]
+    float*   b_idx_k_save_[10] = {};      // [0]: [64, 128], [1..9]: [16, 128]
+    float*   b_idx_scores_     = nullptr; // [64, max_idx_blocks]
+    int32_t* b_idx_sel_blocks_ = nullptr; // [64, kIdxTopBlocks]
 
     float*   b_moe_logits_   = nullptr; // [64, 256]
     int32_t* b_moe_top_e_    = nullptr; // [64, 8]
