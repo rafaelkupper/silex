@@ -23,7 +23,7 @@
 
 <video src="assets/silex-demo.mp4" controls muted autoplay loop playsinline width="100%"></video>
 
-*[Direct link: `assets/silex-demo.mp4`](assets/silex-demo.mp4) — Live streaming a thread-safe O(1) Python LRU cache + full pytest suite (`5,113` tokens in `12.88s`, peak `786 tok/s`, sustained `399.7 tok/s` across `5K` tokens, `87 ms` TTFT).*
+*[Direct link: `assets/silex-demo.mp4`](assets/silex-demo.mp4) — Live streaming a thread-safe O(1) Python LRU cache + full pytest suite (`4,515` tokens in `11.49s`, peak `676 tok/s`, sustained `397.1 tok/s`, `123 ms` TTFT, `23/23` generated tests verified passing).*
 
 ---
 
