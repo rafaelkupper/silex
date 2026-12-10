@@ -1,17 +1,17 @@
-# 1-GPU Refactored Verification | git_commit=18bfe12 | git_dirty=0 | utc=2026-12-10T22:32:50Z
+# 1-GPU Refactored Verification | git_commit=1117b1a | git_dirty=0 | utc=2026-12-10T23:47:13Z
 === 1. Live refactored silex-1gpu-daemon (GPU 1, port 18063): /health + verify_gpu_hardening.py --bench-sampled ===
-[HEALTH] {"status": "ok", "engine": "silex", "model": "silex-iq4xs-1gpu", "gpus": 1, "gpu_id": 1, "quant": "UD-IQ4_XS", "max_seq": 65536, "max_slots": 16, "dflash2": true, "loop": false, "cvec": false, "free_mib": 1116.5, "git_commit": "18bfe12", "git_dirty": false, "config": {"ep_g1_wt": 100, "ep_shared": 0, "df2_vocab": 65536, "optk": -1, "gamma": 1.35, "min_k": 1, "dr_ms_override": -1, "vr_ms_fixed": false, "block_verify": false, "moe_hw16": true, "q6k_lm": true, "q6k_hc": false}, "silex_env": {"SILEX_DF2_VOCAB": "65536"}}
-[SPARSE-PARITY] prompt_tokens=5734 | needle=OK | solo_repeat_0diff=True | ragged_ab_0diff=True | solo_vs_ragged_lcp=256 chars | modes=(spec, ragged, ragged)
-[HTTP-HARDENING] 400(json_schema)=OK | 400(oversized)=OK | stop=OK | stream+nonstream cancel=OK | mixed-temp B=4=323.4 agg tok/s (172 tok in 0.53s)
+[HEALTH] {"status": "ok", "engine": "silex", "model": "silex-iq4xs-1gpu", "gpus": 1, "gpu_id": 1, "quant": "UD-IQ4_XS", "max_seq": 65536, "max_slots": 16, "dflash2": true, "loop": false, "cvec": false, "free_mib": 1116.5, "git_commit": "1117b1a", "git_dirty": false, "config": {"ep_g1_wt": 100, "ep_shared": 0, "df2_vocab": 65536, "optk": -1, "gamma": 1.35, "min_k": 1, "dr_ms_override": -1, "vr_ms_fixed": false, "block_verify": false, "moe_hw16": true, "q6k_lm": true, "q6k_hc": false}, "silex_env": {"SILEX_DF2_VOCAB": "65536"}}
+[SPARSE-PARITY] prompt_tokens=5734 | needle=OK | solo_repeat_0diff=True | ragged_ab_0diff=True | solo_vs_ragged_lcp=74 chars | modes=(spec, ragged, ragged)
+[HTTP-HARDENING] 400(json_schema)=OK | 400(oversized)=OK | stop=OK | stream+nonstream cancel=OK | mixed-temp B=4=259.1 agg tok/s (220 tok in 0.85s)
 
 === POST-FIX SAMPLED BENCHMARKS (temp=0.6, top_p=0.95, min_p=0.05) ===
-  prose_stoch_400            | gen= 400 | decode= 273.7 tok/s | wall= 264.1 tok/s | mode=spec | dflash2=174 suffix=0 acc=225/441 | preview='# Virtual Memory, Page Tables, and TLBs in Modern Operating Systems  ## Introduction  One '
-  fresh_code_stoch_512       | gen= 512 | decode= 356.3 tok/s | wall= 344.0 tok/s | mode=spec | dflash2=149 suffix=3 acc=360/587 | preview='```rust use std::hash::{BuildHasher, Hash}; use std::marker::PhantomData;  // ------------'
-  real_coding_med_samp_t1    | gen=2047 | decode= 358.9 tok/s | wall= 354.7 tok/s | mode=spec | dflash2=573 suffix=9 acc=1466/2201 | preview='Here is a complete, from-scratch implementation of a thread-safe, O(1) LRU Cache in Python'
+  prose_stoch_400            | gen= 400 | decode= 267.0 tok/s | wall= 257.6 tok/s | mode=spec | dflash2=175 suffix=0 acc=224/432 | preview='# Virtual Memory, Page Tables, and TLBs in Modern Operating Systems  ## Introduction  One '
+  fresh_code_stoch_512       | gen= 512 | decode= 300.5 tok/s | wall= 291.3 tok/s | mode=spec | dflash2=157 suffix=10 acc=345/722 | preview='```rust use std::hash::{BuildHasher, Hash}; use std::marker::PhantomData;  // ────────────'
+  real_coding_med_samp_t1    | gen=2047 | decode= 355.4 tok/s | wall= 351.1 tok/s | mode=spec | dflash2=555 suffix=7 acc=1486/2236 | preview='Here is a complete, from-scratch implementation of a thread-safe, O(1) LRU cache in Python'
 [PASS] ALL LIVE GPU HARDENING & PARITY CHECKS PASSED!
 
 === 2. Unseeded sampled & greedy prompt checks (explicit_seed=False on sampled) ===
-  greedy_cpp_512                 | gen= 512 | dec=289.1 tok/s | wall=279.6 tok/s | seed=54924962 explicit=False | acc=349/952 | prev='```cpp #ifndef SPSC_RING_BUFFER_HPP #define SPSC_RING_BUFFER_HPP  #include <arra'
-  unseeded_sampled_med_1024      | gen=1024 | dec=385.0 tok/s | wall=376.7 tok/s | seed=344489016 explicit=False | acc=746/1102 | prev="Here's a thinking process that leads to the suggested LRU cache implementation: "
-  unseeded_sampled_med_1024_run2 | gen=1024 | dec=396.2 tok/s | wall=387.6 tok/s | seed=1628766451 explicit=False | acc=755/1063 | prev="Here's a thinking process that leads to the suggested LRU cache implementation: "
-[PASS] Unseeded sampled runs drew distinct seeds: [344489016, 1628766451]
+  greedy_cpp_512                 | gen= 512 | dec=288.6 tok/s | wall=279.2 tok/s | seed=1812388282 explicit=False | acc=355/948 | prev='```cpp #ifndef SPSC_RING_BUFFER_HPP #define SPSC_RING_BUFFER_HPP  #include <arra'
+  unseeded_sampled_med_1024      | gen=1024 | dec=352.7 tok/s | wall=345.4 tok/s | seed=1476140556 explicit=False | acc=726/1117 | prev="Here's a thinking process that leads to the suggested LRU cache implementation a"
+  unseeded_sampled_med_1024_run2 | gen=1024 | dec=354.2 tok/s | wall=347.1 tok/s | seed=1976276561 explicit=False | acc=736/1152 | prev="Here's a thinking process that leads to the suggested LRU cache implementation a"
+[PASS] Unseeded sampled runs drew distinct seeds: [1476140556, 1976276561]
