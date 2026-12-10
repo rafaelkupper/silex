@@ -1,5 +1,6 @@
 #include "daemon_common.hpp"
 #include "engine_1gpu.hpp"
+#include "model_common.hpp"
 
 #include <cstdio>
 #include <cstdlib>

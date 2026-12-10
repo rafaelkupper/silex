@@ -10,6 +10,7 @@
 #include "loop_adapter.hpp"
 #include "model.hpp"
 #include "sampler.hpp"
+#include "spec_driver.hpp"
 #include "spec_policy.hpp"
 #include "suffix_drafter.hpp"
 #include <cstdint>
@@ -211,20 +212,7 @@ struct StepResult {
     bool    out_of_kv  = false;
 };
 
-struct SpecStats {
-    int    prompt_tokens    = 0;
-    int    generated_tokens = 0;
-    int    verify_steps     = 0;
-    int    dflash2_steps    = 0;
-    int    suffix_steps     = 0;
-    int    draft_proposed   = 0;
-    int    draft_accepted   = 0;
-    double prefill_ms       = 0.0;
-    double decode_ms        = 0.0;
-    double draft_ms         = 0.0;
-    double verify_ms        = 0.0;
-    double commit_ms        = 0.0;
-};
+// SpecStats lives in spec_driver.hpp (shared with 1-GPU engine).
 
 struct SlotMeta {
     bool active = false;

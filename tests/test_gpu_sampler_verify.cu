@@ -403,6 +403,15 @@ void test_q6k_soa_gpu_kernel_vs_cpu() {
                 N, K, TB, max_soa_rel, max_ggml_rel, max_ggml_abs);
 }
 
+struct TestRaggedSlot {
+    int pos;
+    const int32_t* page_table;
+    float* idx_tail[1];
+};
+struct TestRaggedPkt {
+    TestRaggedSlot slots[2];
+};
+
 // Direct GPU verification of 256-token prefill sparse top-512 block selection vs
 // token-by-token 1-tok decode selection (must be 100% bit-identical across all 1,024 sparse queries!).
 void test_prefill_vs_decode_top512_selection() {
@@ -486,14 +495,6 @@ void test_prefill_vs_decode_top512_selection() {
     //   slot 0 uses even pages [0, 2, 4, ...] with the exact SEQ sequence
     //   slot 1 uses odd  pages [1, 3, 5, ...] with an independent sequence
     {
-        struct TestRaggedSlot {
-            int pos;
-            const int32_t* page_table;
-            float* idx_tail[1];
-        };
-        struct TestRaggedPkt {
-            TestRaggedSlot slots[2];
-        };
         const int rag_pages = MAX_PAGES * 2;
         const int rag_blks  = rag_pages * kIdxBlocksPerPg;
         std::vector<int32_t> pt0(MAX_PAGES), pt1(MAX_PAGES);

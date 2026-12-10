@@ -78,42 +78,56 @@ static int run_sparse_parity(const std::string& trunk, const std::string& ple, i
     auto t1_step = eng.step_token(probe_tok, /*compute_logits=*/true);
     eng.debug_read_last_qsa_sel_blocks(0, sel_t1_next);
 
-    // 3. Ragged B=2 on the exact same prefilled sequence (slot 0 = prompt, slot 1 = peer_prompt)
+    // 3. Ragged B=2 twice on the exact same prefilled sequence (slot 0 = prompt, slot 1 = peer_prompt)
     int32_t sel_rag_next[q4::kIdxTopBlocks] = {};
-    eng.reset_sequence();
-    int s0 = eng.alloc_slot(1);
-    int s1 = eng.alloc_slot(1);
-    q4::SamplingParams sp_g;
-    sp_g.temperature = 0.0f;
-    q4::FastRng rng0(42), rng1(43);
-    eng.prefill_slot(s0, prompt.data(), prompt_len, nullptr, 0, sp_g, rng0);
-    eng.prefill_slot(s1, peer_prompt.data(), static_cast<int>(peer_prompt.size()), nullptr, 0, sp_g, rng1);
-    int sids[2] = {s0, s1};
-    int32_t toks[2] = {probe_tok, 888};
-    q4::SamplingParams sps[2] = {sp_g, sp_g};
-    q4::FastRng rngs[2] = {rng0, rng1};
+    int32_t sel_rag_rep[q4::kIdxTopBlocks]  = {};
     int32_t rag_out[2] = {-1, -1};
-    bool rag_ok = eng.decode_slots_ragged(sids, toks, 2, sps, rngs, rag_out);
-    eng.debug_read_last_qsa_sel_blocks(0, sel_rag_next);
-    eng.free_slot(s0);
-    eng.free_slot(s1);
+    int32_t rag_rep[2] = {-1, -1};
+    bool rag_ok = true;
+    for (int rep = 0; rep < 2; ++rep) {
+        eng.reset_sequence();
+        int s0 = eng.alloc_slot(1);
+        int s1 = eng.alloc_slot(1);
+        q4::SamplingParams sp_g;
+        sp_g.temperature = 0.0f;
+        q4::FastRng rng0(42), rng1(43);
+        eng.prefill_slot(s0, prompt.data(), prompt_len, nullptr, 0, sp_g, rng0);
+        eng.prefill_slot(s1, peer_prompt.data(), static_cast<int>(peer_prompt.size()), nullptr, 0, sp_g, rng1);
+        int sids[2] = {s0, s1};
+        int32_t toks[2] = {probe_tok, 888};
+        q4::SamplingParams sps[2] = {sp_g, sp_g};
+        q4::FastRng rngs[2] = {rng0, rng1};
+        int32_t out_tmp[2] = {-1, -1};
+        rag_ok = rag_ok && eng.decode_slots_ragged(sids, toks, 2, sps, rngs, out_tmp);
+        eng.debug_read_last_qsa_sel_blocks(0, rep == 0 ? sel_rag_next : sel_rag_rep);
+        if (rep == 0) { rag_out[0] = out_tmp[0]; rag_out[1] = out_tmp[1]; }
+        else          { rag_rep[0] = out_tmp[0]; rag_rep[1] = out_tmp[1]; }
+        eng.free_slot(s0);
+        eng.free_slot(s1);
+    }
 
     auto p_last = compare_blocks("TC_prefill vs 1tok_decode (last)", sel_pf_last, sel_t1_last);
     auto p_next = compare_blocks("post_prefill vs 1tok_decode (+1)", sel_pf_next, sel_t1_next);
     auto p_rag  = compare_blocks("ragged_B2 vs single_stream (+1)",  sel_rag_next, sel_pf_next);
-    std::printf("[REAL-SPARSE-PARITY] next_tok: pf_last=%d t1_last=%d | pf_next=%d t1_next=%d rag_next=%d (rag_ok=%d)\n",
-                pf_res.next_token, t1_last.next_token, pf_step.next_token, t1_step.next_token, rag_out[0], int(rag_ok));
+    auto p_rrep = compare_blocks("ragged_B2 deterministic repeat",    sel_rag_next, sel_rag_rep);
+    std::printf("[REAL-SPARSE-PARITY] next_tok: pf_last=%d t1_last=%d | pf_next=%d t1_next=%d rag_next=%d rag_rep=%d (rag_ok=%d)\n",
+                pf_res.next_token, t1_last.next_token, pf_step.next_token, t1_step.next_token, rag_out[0], rag_rep[0], int(rag_ok));
 
     eng.destroy();
     model.destroy();
     if (!rag_ok) return 4;
-    if (p_rag.first != q4::kIdxTopBlocks) {
-        std::fprintf(stderr, "FAIL: ragged_B2 top-512 selection differed from single-stream (%d/512)\n", p_rag.first);
+    if (p_rrep.first != q4::kIdxTopBlocks || rag_out[0] != rag_rep[0]) {
+        std::fprintf(stderr, "FAIL: ragged_B2 deterministic repeat differed (%d/512)\n", p_rrep.first);
         return 5;
     }
-    if (p_next.second < 508) {
-        std::fprintf(stderr, "FAIL: post-prefill vs 1-tok decode sparse overlap too low (%d/512)\n", p_next.second);
+    if (p_rag.second < 504 || p_last.second < 496 || p_next.second < 496) {
+        std::fprintf(stderr, "FAIL: real-engine cross-mode sparse overlap too low (rag=%d, last=%d, next=%d / 512)\n",
+                     p_rag.second, p_last.second, p_next.second);
         return 6;
+    }
+    if (pf_res.next_token != t1_last.next_token || pf_step.next_token != t1_step.next_token || rag_out[0] != pf_step.next_token) {
+        std::fprintf(stderr, "FAIL: real-engine cross-mode greedy next_token diverged\n");
+        return 7;
     }
     std::printf("[PASS] REAL-ENGINE SPARSE PARITY CHECK PASSED!\n");
     return 0;

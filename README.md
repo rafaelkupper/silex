@@ -26,7 +26,7 @@
 | **`1× RTX 3090 · UD-IQ4_XS`** *(`64K` ctx, GPU 0 idle)* | **`314 tok/s`** *(327 peak)* | **`392 tok/s`** *(410 pk · 559 edit)* | **`652` / `646 tok/s`** |
 
 **Engine overview**
-- **Full `qwen4exp` hybrid architecture:** 30 GDN + 10 Sparse Top-512 QSA (bit-identical standard `T=1` prefill vs. decode top-512 Lightning Indexer selection across 1-GPU, 2-GPU, single-stream, and ragged batching) + 4-stream Hyper-Connections + Layer-1 PLE + 256-expert MoE + Looped `T=2` adapter.
+- **Full `qwen4exp` hybrid architecture:** 30 GDN + 10 Sparse Top-512 QSA (unified `<int TP>` kernels across 1-GPU & 2-GPU; deterministic Lightning Indexer verified `0 / 522,240` mismatches across decode/prefill/ragged kernels and `509/512` ragged-vs-solo / `501/512` TC-prefill-vs-1-tok-decode real 40-layer `Q8_0` overlap with identical greedy next tokens) + 4-stream Hyper-Connections + Layer-1 PLE + 256-expert MoE + Looped `T=2` adapter.
 - **Exact speculative decoding (0-KL vs. Silex's own target distribution):** `100%`-graphed `T=2..8` greedy & stochastic verify, exact Leviathan/Chen rejection sampling with missing-mass shortlist certification + full-vocab fallback (host 250K–400K Monte Carlo & GPU FP64-reference verified), DFlash2 Q8 + strict stop-at-first-peak online-EMA `OPTK` + Wide-64 Suffix drafting. *(Engine-to-`llama.cpp` numerical fidelity is measured separately below.)*
 - **Custom SM86 kernels & memory:** Bounds-checked native `Q6_K` `lm_head`, `512`-thread `IQ4_XS` MoE, dynamic EP=2 shared-expert replication (`140` shared experts), lock-free `6.5 µs` PCIe PHB doorbell AllReduce, and `128K–256K` paged `int8` KV cache.
 
@@ -130,7 +130,7 @@ Re-measured on **HEAD** across **48 teacher-forced Top-20 logprob checkpoints** 
    - **6-instruction bit-exact PTX `prmt.b32` `512`-thread 32-half-warp `IQ4_XS` MoE Gate/Up** (verified `65,536 / 65,536` bit-exact) + **fused atomic `HW16 uint4` `Q4_K` MoE Down** + **dynamic EP=2 auto-replicated shared experts** (`140` shared experts with 256-thread parallel weighted prefix-sum balancing, symmetric `50/50` default).
    - **Bounds-checked native `MatQ6_K_SOA` `lm_head`** (host packer unit-tested in `tests/test_host_unit.cpp`; opt-in `SILEX_Q6K_HC=1` for `hc_up`, with L2-resident `Q8_0` DP4A `hc_up` default after `-0.25 ms/step` A/B win), **`4×`-parallel `dim3(4, T)` Hyper-Connections combine+norm**, and **`splitk8` HC Down**.
    - **`1×`-W-read `128×128` Shared Expert GU + `256`-CTA shared-memory `Q8_1` DP4A Down (`k_shexp_down_q8_dp4a`)** + **`Q8_0` `__dp4a` MoE router with parallel `moe_out` zeroing** + **fused 10L QSA QKV+Idx GEMM/prep, register-cached Top-512, and 8-token FA-2 shared-KV FlashDecoding**.
-   - **Pure-PTX SM86 `mma.m16n8k32` INT8 Tensor-Core Prefill** (`1,735–1,850 tok/s` at `64K`–`256K` context), committing completed indexer blocks before sparse scoring so standard `T=1` 256-token prefill selects the exact same top-512 blocks as 1-token decode (Looped `T=2` pass 1 scores in-chunk blocks from pass-1 keys while preserving `k_tail` for pass 2).
+   - **Pure-PTX SM86 `mma.m16n8k32` INT8 Tensor-Core Prefill** (`1,735–1,850 tok/s` at `64K`–`256K` context), committing completed indexer blocks before sparse scoring (`0 / 522,240` kernel-level mismatches vs. 1-tok decode and ragged `B=2`; `501/512` real 40-layer `Q8_0` overlap with identical greedy next tokens due to `mma` vs. `dp4a` accumulation order; Looped `T=2` pass 1 scores in-chunk blocks from pass-1 keys while preserving `k_tail` for pass 2).
 3. **Full Per-GPU CUDA Graphs + Unified Online-EMA `SpecDraftPolicy` + DFlash2 Q8 + Wide-64 Suffix Drafting:**
    Whole-model CUDA Graphs for `T=1`, `T=2..8` & `16` greedy & stochastic verify (with 2-stage parallel logits stats/top-K and one shared `SpecDraftPolicy` in `src/spec_policy.hpp` across both engines), `T=256` TC prefill, `commit[1..8]`, and `B=1..16` greedy & stochastic ragged decode (with per-slot `inv_temp`), paired with a CUDA-Graphed Split-K FA-2 DFlash2 drafter (full `248,320` vocab by default; `1.09 ms/step` with `SILEX_DF2_VOCAB=65536`) and Wide-64 SuffixDrafter.
 4. **Hardened Serving & Continuous Batching Layer:**
@@ -242,13 +242,13 @@ All compiled-in defaults are hardware- and language-neutral. Optional tuning and
 |---|---|
 | `src/comm_pcie.cuh` | Lock-free 64-bit PCIe PHB zero-copy doorbell `PhbAllReduce2` (`6.5 µs` @ `T=1`, bounded peer timeout) |
 | `src/gguf.{hpp,cpp}` | Zero-dependency `mmap` GGUF v3 parser |
-| `src/quant_host.hpp`, `src/model_common.hpp` | Pure-host GGML block dequantizers, strict SOA unpackers, shape checks, range-checked embeddings |
+| `src/quant_host.hpp`, `src/model_common.hpp`, `src/model_arena.cuh` | Pure-host GGML block dequantizers, strict SOA unpackers, shape checks, shared verified GPU weight arena builder (`ArenaBuilder`, bad-VRAM quarantine, multi-threaded Q6_K/HC packers & PLE prefault) |
 | `src/kernels_q8.cuh`, `src/kernels_layers.cuh` | SOA `MatQ8_0` SM86 `__dp4a` GEMV, HC, PLE, GDN, QSA, MoE, LM-head |
-| `src/kernels_batch.cuh`, `src/kernels_tc.cuh` | Weight-reuse `T=1..64` verify kernels + pure-PTX SM86 `mma.m16n8k32` INT8 Tensor Cores |
+| `src/kernels_batch.cuh`, `src/kernels_tc.cuh` | Shared `<int TP>` (`TP=1`/`TP=2`) weight-reuse `T=1..64` verify kernels + pure-PTX SM86 `mma.m16n8k32` INT8 Tensor Cores |
 | `src/quant_soa.cuh` | 6-inst PTX `prmt.b32` `512`-thread `IQ4_XS`, `HW16 uint4` `Q4_K`, & native `MatQ6_K_SOA` (`lm_head`/`hc_up`) kernels |
-| `src/kv_cache.cuh` | Paged `int8` QSA KV cache + 4-token compressed `int8` Lightning Indexer + Top-512 radix selector |
-| `src/kernels_ragged.cuh` | Per-slot ragged continuous batching kernels (`B = 1..16`, with sparse top-512 Lightning Indexer) |
-| `src/dflash2.{hpp,cu}`, `src/suffix_drafter.hpp`, `src/sampler.hpp`, `src/spec_policy.hpp` | CUDA-Graphed DFlash2, Wide-64 SuffixDrafter, certified `0-KL` & Block Verification sampler, unified stop-at-first-peak online-EMA `SpecDraftPolicy` |
+| `src/kv_cache.cuh` | Shared `<int TP>` paged `int8` QSA KV cache + 4-token compressed `int8` Lightning Indexer + deterministic Top-512 radix selector |
+| `src/kernels_ragged.cuh` | Shared `<int TP>` per-slot ragged continuous batching kernels (`B = 1..16`, with sparse top-512 Lightning Indexer) |
+| `src/dflash2.{hpp,cu}`, `src/suffix_drafter.hpp`, `src/sampler.hpp`, `src/spec_policy.hpp`, `src/spec_driver.hpp` | CUDA-Graphed DFlash2, Wide-64 SuffixDrafter, certified `0-KL` & Block Verification sampler, unified stop-at-first-peak online-EMA `SpecDraftPolicy`, shared speculative step & KV page-pool driver (`run_speculative_step`) |
 | `src/loop_adapter.{hpp,cu}` | Native Looped `T=2` (`strata_dual_coda_loop_v1`) loader & LoRA/mixer kernels |
 | `src/daemon_common.hpp` | Unified continuous-batching scheduler (`SUBMIT`, `CANCEL`, `QUIT`, KV-pool OOM guards) |
 | `src/model.{hpp,cu}`, `src/engine.{hpp,cu}`, `src/server_daemon.cu` | `2× RTX 3090` (`UD-IQ4_XS` & `Q8_0`) engine & daemon (`silex-daemon`) |
@@ -256,7 +256,7 @@ All compiled-in defaults are hardware- and language-neutral. Optional tuning and
 | `server/server.py`, `server/tokenizer_loader.py` | OpenAI HTTP/SSE server (streaming tools, multi-turn tools, multi-image SVE1, `CANCEL`, `/health` 503) |
 | `configs/` | Portable `llama-swap.example.yaml` and optional machine/workload profile (`custom-profile.example.env`) |
 | `benchmarks/` | Committed raw JSON outputs for HEAD 48-ckpt fidelity (`fidelity_head_*.json`), HEAD spotcheck, and full 5-run Dec 10 sweeps (`dec10/`) |
-| `tests/` | Host unit tests (`test_host_unit.cpp`, `test_scheduler_unit.cpp`, `test_server_unit.py` — 25 tests via `make test-cpu`; GitHub Actions CPU workflow provided in `.github/workflows/ci.yml`, verified locally — not yet run on a remote CI runner), GPU kernel verification suite (`test_gpu_sampler_verify.cu`: commit-stamped FP64-ref logits top-K/sum-exp, GPU `k_gemm_q6_k_soa_exact`, and standard `T=1` 256-tok prefill vs 1-tok decode bit-identical top-512 block selection), live GPU sparse-parity & hardening (`verify_gpu_hardening.py`), parity (`verify_m1_parity.py`), speculative (`run_m2b_suite.py`), `256K` needle (`run_m3_needle.py`), HTTP (`test_m4_suite.py`, `test_m5_http.py`), shootout (`bench_shootout.py`), and `B=1,8,16` aggregate (`bench_aggregate.py`) |
+| `tests/` | Host unit tests (`test_host_unit.cpp`, `test_scheduler_unit.cpp`, `test_server_unit.py` — 26 tests via `make test-cpu`; GitHub Actions CPU workflow provided in `.github/workflows/ci.yml`, verified locally — not yet run on a remote CI runner), GPU kernel verification suite (`test_gpu_sampler_verify.cu`: commit-stamped FP64-ref logits top-K/sum-exp, GPU `k_gemm_q6_k_soa_exact`, and 1-tok decode vs. 256-tok prefill vs. ragged `B=2` bit-identical top-512 kernel selection), real-engine sparse parity (`test_m3_longctx --sparse-parity`), live GPU sparse-parity & hardening (`verify_gpu_hardening.py`), parity (`verify_m1_parity.py`), speculative (`run_m2b_suite.py`), `256K` needle (`run_m3_needle.py`), HTTP (`test_m4_suite.py`, `test_m5_http.py`), shootout (`bench_shootout.py`), and `B=1,8,16` aggregate (`bench_aggregate.py`) |
 
 ---
 

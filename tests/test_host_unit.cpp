@@ -2,6 +2,7 @@
 #include "model_common.hpp"
 #include "quant_host.hpp"
 #include "sampler.hpp"
+#include "spec_driver.hpp"
 #include "spec_policy.hpp"
 #include "suffix_drafter.hpp"
 
@@ -857,6 +858,69 @@ void test_spec_policy_stopping_time_exactness() {
     std::printf("[PASS] test_spec_policy_stopping_time_exactness\n");
 }
 
+void test_spec_driver_and_kv_pages() {
+    // 1. alloc_kv_slot_pages: growth, no-op when covered, clean false on exhaustion
+    std::vector<int32_t> pages;
+    std::vector<int32_t> free_pages = {3, 2, 1, 0};
+    int old_n = -1, added = -1;
+    CHECK(alloc_kv_slot_pages(pages, free_pages, 200, 128, old_n, added), "200 tok fits in 2 pages");
+    CHECK(old_n == 0 && added == 2 && pages.size() == 2 && free_pages.size() == 2, "allocated 2 pages");
+    CHECK(alloc_kv_slot_pages(pages, free_pages, 250, 128, old_n, added), "250 tok already covered");
+    CHECK(old_n == 2 && added == 0 && pages.size() == 2, "no redundant allocation");
+    CHECK(!alloc_kv_slot_pages(pages, free_pages, 600, 128, old_n, added), "600 tok (5 pages) fails cleanly");
+    CHECK(pages.size() == 2 && free_pages.size() == 2, "failed allocation does not leak or mutate pool");
+
+    // 2. run_speculative_step: verify suffix -> DFlash2 -> T=1 fast path & stats accounting
+    struct MockOps {
+        enum : int { kMaxVerifyT = 16 };
+        bool df2_loaded = true;
+        int  t1_calls = 0;
+        int  verify_greedy_calls = 0;
+        int  last_committed = 0;
+        bool dflash2_loaded() const { return df2_loaded; }
+        bool allow_t1_greedy_fallback(bool) const { return true; }
+        void draft_dflash2(int32_t anc, const SamplingParams*, FastRng*,
+                           int32_t d7[7], float p7[7], DraftDist*) {
+            for (int i = 0; i < 7; ++i) { d7[i] = anc + i + 1; p7[i] = (i < 3) ? 0.95f : 0.10f; }
+        }
+        int32_t step_t1_greedy(int32_t anc) { t1_calls++; return anc + 10; }
+        void verify_greedy(const int32_t* buf, int T, int32_t* out_argmax) {
+            verify_greedy_calls++;
+            // Accept first 2 drafts, reject 3rd
+            for (int i = 0; i < T - 1; ++i) out_argmax[i] = (i < 2) ? buf[i + 1] : 999;
+            out_argmax[T - 1] = 888;
+        }
+        void verify_stochastic(const int32_t*, int, const int32_t*, const SamplingParams&,
+                               std::vector<ShardedPosDist>&) {}
+        void commit(int n_commit, bool) { last_committed = n_commit; }
+    };
+
+    MockOps ops;
+    SuffixDrafter suffix;
+    SpecDraftPolicy policy(/*single_gpu=*/false, /*is_q4_moe=*/true);
+    SamplingParams sp;
+    sp.temperature = 0.0f;
+    FastRng rng(42);
+    SpecStats stats;
+
+    auto res = run_speculative_step(ops, suffix, policy, /*anchor=*/10, /*max_k=*/7, sp, rng,
+                                    /*use_dflash2=*/true, /*use_suffix=*/true, /*adaptive=*/true,
+                                    /*sync_commit=*/false, &stats);
+    CHECK(!res.used_t1_fast_path && ops.verify_greedy_calls == 1, "DFlash2 draft verified via greedy batch");
+    CHECK(stats.dflash2_steps == 1 && stats.draft_accepted == 2 && res.n_commit == 3 && ops.last_committed == 3,
+          "accepted 2 drafts + 1 correction = 3 committed");
+    CHECK(res.tokens.size() == 3 && res.tokens[0] == 11 && res.tokens[1] == 12 && res.tokens[2] == 999,
+          "emitted exact accepted prefix + correction token");
+
+    // Disable DFlash2 -> no suffix match -> T=1 fast path
+    auto res2 = run_speculative_step(ops, suffix, policy, /*anchor=*/50, /*max_k=*/7, sp, rng,
+                                     /*use_dflash2=*/false, /*use_suffix=*/true, /*adaptive=*/true,
+                                     /*sync_commit=*/false, &stats);
+    CHECK(res2.used_t1_fast_path && ops.t1_calls == 1 && res2.tokens.size() == 1 && res2.tokens[0] == 60,
+          "falls back to T=1 fast path when no drafter produces tokens");
+    std::printf("[PASS] test_spec_driver_and_kv_pages\n");
+}
+
 } // namespace
 
 int main() {
@@ -868,6 +932,7 @@ int main() {
     test_speculative_sampler();
     test_q6k_soa_roundtrip_and_bounds();
     test_spec_policy_stopping_time_exactness();
+    test_spec_driver_and_kv_pages();
     if (g_failures > 0) {
         std::fprintf(stderr, "\nFAILED: %d check(s) failed\n", g_failures);
         return 1;

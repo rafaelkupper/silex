@@ -29,9 +29,11 @@ struct alignas(16) BatchInputPacket {
 // =============================================================================
 
 // Broadcast emb[T, 2048] -> res_hc[T, 4, 2048] AND quantize ple[T, 2048] -> ple_q8[T]
+// Shared by 2-GPU BatchInputPacket, 1-GPU Batch1GPUPacket, and Ragged packets!
 // Launch: grid = dim3(16, T), block = 128 (4 warps/CTA, 64 blocks of 32 elems per token)
+template <typename PktT>
 static __global__ void k_init_batch_input(
-    const BatchInputPacket* __restrict__ pkt,
+    const PktT* __restrict__ pkt,
     float*  __restrict__ res_hc,   // [T, 4, 2048]
     int8_t* __restrict__ ple_qs,   // [T, 2048]
     float*  __restrict__ ple_d     // [T, 64]
@@ -42,14 +44,14 @@ static __global__ void k_init_batch_input(
     const int blk  = blockIdx.x * 4 + wid; // 0..63
     const int idx  = blk * 32 + lane;      // 0..2047
 
-    float e = pkt->emb[t * 2048 + idx];
+    float e = pkt->emb[size_t(t) * 2048 + idx];
     float* dst = res_hc + size_t(t) * 8192;
     dst[0 * 2048 + idx] = e;
     dst[1 * 2048 + idx] = e;
     dst[2 * 2048 + idx] = e;
     dst[3 * 2048 + idx] = e;
 
-    float p = pkt->ple[t * 2048 + idx];
+    float p = pkt->ple[size_t(t) * 2048 + idx];
     warp_quant_q8_1(p, ple_qs + size_t(t) * 2048 + blk * 32, ple_d + size_t(t) * 64 + blk, lane);
 }
 
@@ -361,16 +363,17 @@ static __global__ void k_ple_gate_value_batch(
     for (int i = threadIdx.x; i < 2048; i += 256) gc[i] = val[i] * g;
 }
 
-// Non-mutating causal dilated conv1d across t = 0..T-1!
-// Reads pos0 from device-resident BatchInputPacket -> 100% CUDA Graph capturable!
+// Non-mutating causal dilated conv1d across t = 0..T-1 (shared by TP=1 and TP=2)!
+// Reads pos0 from device-resident packet -> 100% CUDA Graph capturable!
 // Launch: grid = dim3(32, T), block = 256
+template <typename PktT>
 static __global__ void k_ple_dilated_conv_add_batch(
     float* __restrict__ res_hc,              // [T, 8192]
     const float* __restrict__ gated,         // [T, 8192]
     const float* __restrict__ normed,        // [T, 8192] (preserved for commit!)
     const float* __restrict__ ple_hist,      // [9, 8192] (read-only during verify!)
     const half*  __restrict__ ple_conv1d_f16,// [8192, 4]
-    const BatchInputPacket* __restrict__ pkt
+    const PktT* __restrict__ pkt
 ) {
     const int ch = blockIdx.x * 256 + threadIdx.x;
     const int t  = blockIdx.y;
@@ -403,10 +406,11 @@ static __global__ void k_ple_dilated_conv_add_batch(
 // Commit n_acc accepted tokens from ple_normed[0..n_acc-1] into ple_hist[9, 8192]!
 // If pkt != nullptr, reads pos0 from pkt->pos (100% CUDA Graph safe!).
 // Launch: grid = 32, block = 256
+template <typename PktT = BatchInputPacket>
 static __global__ void k_ple_commit_hist(
     const float* __restrict__ normed, // [T, 8192]
     float* __restrict__ ple_hist,     // [9, 8192]
-    const BatchInputPacket* __restrict__ pkt,
+    const PktT* __restrict__ pkt,
     int pos0_imm,
     int n_acc
 ) {
@@ -420,40 +424,45 @@ static __global__ void k_ple_commit_hist(
 }
 
 // =============================================================================
-// 3. Batched TP=2 GDN (Register-Resident Non-Mutating Verify + Fast Exact Commit!)
+// 3. Batched GDN (Templated TP=1 / TP=2: Non-Mutating Verify + Fast Exact Commit!)
 // =============================================================================
 
 // Non-mutating causal Conv1D + SiLU + L2 Norm on Q/K across t = 0..T-1!
-// Reads historical taps from conv_hist[3, 4096] and in-batch taps from gdn_in_out[t_prev, 6176]!
-// Launch: grid = dim3(32, T), block = 128
-static __global__ void k_gdn_conv1d_silu_l2_batch_tp2(
-    const float* __restrict__ gdn_in_out, // [T, 6176] (QKV is [0..4095])
-    const float* __restrict__ conv_hist,  // [3, 4096] (read-only during verify!)
-    const float* __restrict__ conv_w,     // [4096, 4]
-    float* __restrict__ qkv_out,          // [T, 4096]
+// TP=1: grid = dim3(64, T), QKV=8192, In=12352; TP=2: grid = dim3(32, T), QKV=4096, In=6176.
+// Launch: grid = dim3(64 / TP, T), block = 128
+template <int TP = 2>
+static __global__ void k_gdn_conv1d_silu_l2_batch(
+    const float* __restrict__ gdn_in_out, // [T, 12352/TP]
+    const float* __restrict__ conv_hist,  // [3, 8192/TP] (read-only during verify!)
+    const float* __restrict__ conv_w,     // [8192/TP, 4]
+    float* __restrict__ qkv_out,          // [T, 8192/TP]
     float eps
 ) {
-    const int head = blockIdx.x; // 0..31
-    const int t    = blockIdx.y; // 0..T-1
-    const int i    = threadIdx.x; // 0..127
+    constexpr int kQkv    = 8192 / TP;
+    constexpr int kIn     = 12352 / TP;
+    constexpr int kQkHds  = 32 / TP;
+
+    const int head = blockIdx.x;
+    const int t    = blockIdx.y;
+    const int i    = threadIdx.x;
     const int ch   = head * 128 + i;
 
     auto read_in = [&](int dt) -> float {
         int tt = t - dt;
-        if (tt >= 0) return gdn_in_out[size_t(tt) * 6176 + ch];
-        return conv_hist[(3 + tt) * 4096 + ch]; // tt=-1 -> hist[2], -2 -> hist[1], -3 -> hist[0]
+        if (tt >= 0) return gdn_in_out[size_t(tt) * kIn + ch];
+        return conv_hist[(3 + tt) * kQkv + ch];
     };
 
     float h0 = read_in(3);
     float h1 = read_in(2);
     float h2 = read_in(1);
-    float x  = gdn_in_out[size_t(t) * 6176 + ch];
+    float x  = gdn_in_out[size_t(t) * kIn + ch];
 
     const float4 w = *reinterpret_cast<const float4*>(conv_w + ch * 4);
     float c = w.x * h0 + w.y * h1 + w.z * h2 + w.w * x;
     float y = c / (1.0f + expf(-c));
 
-    if (head < 16) {
+    if (head < kQkHds) {
         float ss = warp_sum(y * y);
         __shared__ float sm[4];
         int wid = i >> 5;
@@ -466,27 +475,33 @@ static __global__ void k_gdn_conv1d_silu_l2_batch_tp2(
         y *= inv_n;
     }
 
-    qkv_out[size_t(t) * 4096 + ch] = y;
+    qkv_out[size_t(t) * kQkv + ch] = y;
 }
 
-// Register-Resident Batched GDN Recurrence for T = 1..64!
-// Loads ssm_state[h_v, col, 0..127] into s_reg[4] ONCE, steps t = 0..T-1 in registers (T x less DRAM BW!).
-// If write_state == true, writes final state back in-place (used for non-speculative prefill OR commit!).
-// If write_state == false, leaves ssm_state untouched for exact rollback on speculative verify!
-// Also saves compact (qkv_out, alpha, beta) in gdn_saved_qkv/ab during verify so commit replays n_acc steps!
-// Launch: grid = dim3(16, 16), block = dim3(32, 8)
-static __global__ void k_gdn_recurrent_batch_tp2(
-    const float* __restrict__ qkv_normed, // [T, 4096]
-    const float* __restrict__ gdn_in_out, // [T, 6176] (alpha at +6144, beta at +6160)
-    const float* __restrict__ ssm_a,      // [16]
-    const float* __restrict__ ssm_dt,     // [16]
-    float* __restrict__ state,            // [16, 128, 128]
-    float* __restrict__ out,              // [T, 2048] (can be nullptr during commit!)
+// Register-Resident Batched GDN Recurrence for T = 1..256 (TP=1 or TP=2)!
+// Launch: grid = dim3(32 / TP, 16), block = dim3(32, 8)
+template <int TP = 2>
+static __global__ void k_gdn_recurrent_batch(
+    const float* __restrict__ qkv_normed, // [T, 8192/TP]
+    const float* __restrict__ gdn_in_out, // [T, 12352/TP]
+    const float* __restrict__ ssm_a,      // [32/TP]
+    const float* __restrict__ ssm_dt,     // [32/TP]
+    float* __restrict__ state,            // [32/TP, 128, 128]
+    float* __restrict__ out,              // [T, 4096/TP] (can be nullptr during commit!)
     int T,
     bool write_state
 ) {
+    constexpr int kQkv  = 8192 / TP;
+    constexpr int kIn   = 12352 / TP;
+    constexpr int kOut  = 4096 / TP;
+    constexpr int kKHds = 16 / TP;
+    constexpr int kKOff = 2048 / TP;
+    constexpr int kVOff = 4096 / TP;
+    constexpr int kAOff = 12288 / TP;
+    constexpr int kBOff = (12288 + 32) / TP;
+
     const int h_v  = blockIdx.x;
-    const int h_k  = h_v & 7;
+    const int h_k  = h_v & (kKHds - 1);
     const int col  = blockIdx.y * blockDim.y + threadIdx.y;
     const int lane = threadIdx.x;
 
@@ -499,10 +514,10 @@ static __global__ void k_gdn_recurrent_batch_tp2(
     __shared__ float s_b[kMaxPrefillT];
     const int tid = threadIdx.y * 32 + lane; // 0..255
     if (tid < T && tid < kMaxPrefillT) {
-        float a_in = gdn_in_out[size_t(tid) * 6176 + 6144 + h_v] + dt_bias;
+        float a_in = gdn_in_out[size_t(tid) * kIn + kAOff + h_v] + dt_bias;
         float sp   = (a_in > 20.0f) ? a_in : log1pf(expf(a_in));
         s_g[tid]   = expf(a_coeff * sp);
-        s_b[tid]   = 1.0f / (1.0f + expf(-gdn_in_out[size_t(tid) * 6176 + 6160 + h_v]));
+        s_b[tid]   = 1.0f / (1.0f + expf(-gdn_in_out[size_t(tid) * kIn + kBOff + h_v]));
     }
     __syncthreads();
 
@@ -512,9 +527,9 @@ static __global__ void k_gdn_recurrent_batch_tp2(
     for (int r = 0; r < 4; ++r) s_reg[r] = s_row[r * 32 + lane];
 
     for (int t = 0; t < T; ++t) {
-        const float* q = qkv_normed + size_t(t) * 4096 + h_k * 128;
-        const float* k = qkv_normed + size_t(t) * 4096 + 1024 + h_k * 128;
-        const float* v = qkv_normed + size_t(t) * 4096 + 2048 + h_v * 128;
+        const float* q = qkv_normed + size_t(t) * kQkv + h_k * 128;
+        const float* k = qkv_normed + size_t(t) * kQkv + kKOff + h_k * 128;
+        const float* v = qkv_normed + size_t(t) * kQkv + kVOff + h_v * 128;
 
         const float g_val = s_g[t];
         const float b_val = s_b[t];
@@ -541,7 +556,7 @@ static __global__ void k_gdn_recurrent_batch_tp2(
         }
         if (out != nullptr) {
             float o_col = warp_sum(o_part);
-            if (lane == 0) out[size_t(t) * 2048 + h_v * 128 + col] = o_col * q_scale;
+            if (lane == 0) out[size_t(t) * kOut + h_v * 128 + col] = o_col * q_scale;
         }
     }
 
@@ -551,23 +566,25 @@ static __global__ void k_gdn_recurrent_batch_tp2(
     }
 }
 
-// Commit n_acc accepted tokens into gdn_conv_hist[3, 4096] from saved raw gdn_in_out[T, 6176]
-// Launch: grid = 16, block = 256 (4096 channels)
-static __global__ void k_gdn_commit_conv_hist_tp2(
-    const float* __restrict__ gdn_in_out, // [T, 6176] (QKV is [0..4095])
-    float* __restrict__ conv_hist,        // [3, 4096]
+// Commit n_acc accepted tokens into gdn_conv_hist[3, 8192/TP] from saved raw gdn_in_out[T, 12352/TP]
+// Launch: grid = 32 / TP, block = 256
+template <int TP = 2>
+static __global__ void k_gdn_commit_conv_hist(
+    const float* __restrict__ gdn_in_out, // [T, 12352/TP]
+    float* __restrict__ conv_hist,        // [3, 8192/TP]
     int n_acc
 ) {
+    constexpr int kQkv = 8192 / TP;
+    constexpr int kIn  = 12352 / TP;
     const int ch = blockIdx.x * 256 + threadIdx.x;
-    if (ch >= 4096) return;
+    if (ch >= kQkv) return;
 
-    float h0 = conv_hist[0 * 4096 + ch];
-    float h1 = conv_hist[1 * 4096 + ch];
-    float h2 = conv_hist[2 * 4096 + ch];
+    float h0 = conv_hist[0 * kQkv + ch];
+    float h1 = conv_hist[1 * kQkv + ch];
+    float h2 = conv_hist[2 * kQkv + ch];
 
     auto get_tok = [&](int idx) -> float {
-        // idx is relative to start of batch: idx < 0 -> old hist, idx >= 0 -> gdn_in_out[idx]
-        if (idx >= 0) return gdn_in_out[size_t(idx) * 6176 + ch];
+        if (idx >= 0) return gdn_in_out[size_t(idx) * kIn + ch];
         if (idx == -1) return h2;
         if (idx == -2) return h1;
         return h0;
@@ -576,29 +593,35 @@ static __global__ void k_gdn_commit_conv_hist_tp2(
     float n0 = get_tok(n_acc - 3);
     float n1 = get_tok(n_acc - 2);
     float n2 = get_tok(n_acc - 1);
-    conv_hist[0 * 4096 + ch] = n0;
-    conv_hist[1 * 4096 + ch] = n1;
-    conv_hist[2 * 4096 + ch] = n2;
+    conv_hist[0 * kQkv + ch] = n0;
+    conv_hist[1 * kQkv + ch] = n1;
+    conv_hist[2 * kQkv + ch] = n2;
 }
 
-// Batched GDN Gated RMSNorm + Q8_1 Quantize: [T, 16, 128] -> attn_out_q8[T, 2048]
-// Launch: grid = dim3(16, T), block = 128
-static __global__ void k_gdn_norm_gated_sigmoid_quant_batch_tp2(
-    const float* __restrict__ in_out,     // [T, 2048]
+// Batched GDN Gated RMSNorm + Q8_1 Quantize: [T, 32/TP, 128] -> attn_out_q8[T, 4096/TP]
+// Launch: grid = dim3(32 / TP, T), block = 128
+template <int TP = 2>
+static __global__ void k_gdn_norm_gated_sigmoid_quant_batch(
+    const float* __restrict__ in_out,     // [T, 4096/TP]
     const float* __restrict__ ssm_norm,   // [128]
-    const float* __restrict__ gdn_in_out, // [T, 6176] (Z is at +4096)
-    int8_t* __restrict__ out_qs,          // [T, 2048]
-    float*  __restrict__ out_d,           // [T, 64]
+    const float* __restrict__ gdn_in_out, // [T, 12352/TP] (Z at +8192/TP)
+    int8_t* __restrict__ out_qs,          // [T, 4096/TP]
+    float*  __restrict__ out_d,           // [T, 128/TP]
     float eps
 ) {
+    constexpr int kOut  = 4096 / TP;
+    constexpr int kIn   = 12352 / TP;
+    constexpr int kZOff = 8192 / TP;
+    constexpr int kBlks = kOut / 32;
+
     const int h    = blockIdx.x;
     const int t    = blockIdx.y;
     const int i    = threadIdx.x;
     const int wid  = i >> 5;
     const int lane = i & 31;
 
-    const float* oh = in_out     + size_t(t) * 2048 + h * 128;
-    const float* zh = gdn_in_out + size_t(t) * 6176 + 4096 + h * 128;
+    const float* oh = in_out     + size_t(t) * kOut + h * 128;
+    const float* zh = gdn_in_out + size_t(t) * kIn + kZOff + h * 128;
 
     float v = oh[i];
     float ss = warp_sum(v * v);
@@ -611,24 +634,28 @@ static __global__ void k_gdn_norm_gated_sigmoid_quant_batch_tp2(
     float val = v * inv_rms * ssm_norm[i] * (1.0f / (1.0f + expf(-zh[i])));
 
     int blk = h * 4 + wid;
-    warp_quant_q8_1(val, out_qs + size_t(t) * 2048 + blk * 32, out_d + size_t(t) * 64 + blk, lane);
+    warp_quant_q8_1(val, out_qs + size_t(t) * kOut + blk * 32, out_d + size_t(t) * kBlks + blk, lane);
 }
 
 // =============================================================================
-// 4. Batched TP=2 QSA (Causal Attention for T=1..64 -> Exact Rollback-Free!)
+// 4. Batched QSA Reduce (Templated TP=1 / TP=2)
 // =============================================================================
 
 // Stage 2: Merge SPLIT_K splits + sigmoid gate + Q8_1 quantize!
-// Launch: grid = dim3(8, T), block = 256
-template <int SPLIT_K = kQsaSplitK>
-static __global__ void k_qsa_flash_reduce_gated_quant_batch_tp2(
-    const float* __restrict__ split_acc, // [T, SPLIT_K, 8, 256]
-    const float* __restrict__ split_m,   // [T, SPLIT_K, 8]
-    const float* __restrict__ split_l,   // [T, SPLIT_K, 8]
-    const float* __restrict__ gate,      // [T, 8, 256]
-    int8_t* __restrict__ out_qs,         // [T, 2048]
-    float*  __restrict__ out_d           // [T, 64]
+// Launch: grid = dim3(16 / TP, T), block = 256
+template <int SPLIT_K = kQsaSplitK, int TP = 2>
+static __global__ void k_qsa_flash_reduce_gated_quant_batch(
+    const float* __restrict__ split_acc, // [T, SPLIT_K, 16/TP, 256]
+    const float* __restrict__ split_m,   // [T, SPLIT_K, 16/TP]
+    const float* __restrict__ split_l,   // [T, SPLIT_K, 16/TP]
+    const float* __restrict__ gate,      // [T, 16/TP, 256]
+    int8_t* __restrict__ out_qs,         // [T, 4096/TP]
+    float*  __restrict__ out_d           // [T, 128/TP]
 ) {
+    constexpr int kQHds = 16 / TP;
+    constexpr int kOut  = 4096 / TP;
+    constexpr int kBlks = kOut / 32;
+
     const int qh   = blockIdx.x;
     const int qt   = blockIdx.y;
     const int d    = threadIdx.x;
@@ -638,7 +665,7 @@ static __global__ void k_qsa_flash_reduce_gated_quant_batch_tp2(
     __shared__ float s_w[SPLIT_K];
     __shared__ float s_inv_l;
     if (wid == 0) {
-        const size_t idx = (size_t(qt) * SPLIT_K + lane) * 8 + qh;
+        const size_t idx = (size_t(qt) * SPLIT_K + lane) * kQHds + qh;
         float lm = (lane < SPLIT_K) ? split_m[idx] : -1e30f;
         float ll = (lane < SPLIT_K) ? split_l[idx] : 0.0f;
         float gm = lm;
@@ -658,15 +685,15 @@ static __global__ void k_qsa_flash_reduce_gated_quant_batch_tp2(
     for (int sk = 0; sk < SPLIT_K; ++sk) {
         float w = s_w[sk];
         if (w > 0.0f) {
-            size_t idx = (size_t(qt) * SPLIT_K + sk) * 8 + qh;
+            size_t idx = (size_t(qt) * SPLIT_K + sk) * kQHds + qh;
             acc = fmaf(w, split_acc[idx * 256 + d], acc);
         }
     }
-    float g = gate[size_t(qt) * 2048 + qh * 256 + d];
+    float g = gate[size_t(qt) * kOut + qh * 256 + d];
     float val = (acc * s_inv_l) / (1.0f + expf(-g));
 
     int blk = qh * 8 + wid;
-    warp_quant_q8_1(val, out_qs + size_t(qt) * 2048 + blk * 32, out_d + size_t(qt) * 64 + blk, lane);
+    warp_quant_q8_1(val, out_qs + size_t(qt) * kOut + blk * 32, out_d + size_t(qt) * kBlks + blk, lane);
 }
 
 // =============================================================================

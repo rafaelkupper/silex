@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "model_common.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -665,8 +666,8 @@ void Qwen4Engine::capture_graphs() {
                 if (!Qwen4Config::is_qsa(il)) {
                     const int gi = Qwen4Config::gdn_idx(il);
                     const auto& lw = model_->gpu[r].layers[il];
-                    k_gdn_commit_conv_hist_tp2<<<16, 256, 0, s.copy_s>>>(s.b_gdn_in_out[gi], s.gdn_conv_hist[gi], nc);
-                    k_gdn_recurrent_batch_tp2<<<dim3(16, 16), dim3(32, 8), 0, s.copy_s>>>(
+                    k_gdn_commit_conv_hist<2><<<16, 256, 0, s.copy_s>>>(s.b_gdn_in_out[gi], s.gdn_conv_hist[gi], nc);
+                    k_gdn_recurrent_batch<2><<<dim3(16, 16), dim3(32, 8), 0, s.copy_s>>>(
                         s.b_gdn_qkv_out[gi], s.b_gdn_in_out[gi], lw.ssm_a_local, lw.ssm_dt_local,
                         s.gdn_ssm_state[gi], nullptr, nc, /*write_state=*/true);
                 } else if (max_seq_ > 2048) {
@@ -927,15 +928,15 @@ void Qwen4Engine::record_batch_rank(
             float* gdn_qkv = commit_immediately ? s.b_gdn_qkv_out[0] : s.b_gdn_qkv_out[gi];
             launch_q8_proj(std::integral_constant<int, 2048>{}, lw.gdn_in_proj,
                            s.b_cur_qs, s.b_cur_d, gdn_in, Qwen4Config::kGdnLocalInProj);
-            k_gdn_conv1d_silu_l2_batch_tp2<<<dim3(32, T), 128, 0, s.comp_s>>>(
+            k_gdn_conv1d_silu_l2_batch<2><<<dim3(32, T), 128, 0, s.comp_s>>>(
                 gdn_in, s.gdn_conv_hist[gi], lw.ssm_conv1d_local, gdn_qkv, Qwen4Config::kRmsEps);
-            k_gdn_recurrent_batch_tp2<<<dim3(16, 16), dim3(32, 8), 0, s.comp_s>>>(
+            k_gdn_recurrent_batch<2><<<dim3(16, 16), dim3(32, 8), 0, s.comp_s>>>(
                 gdn_qkv, gdn_in, lw.ssm_a_local, lw.ssm_dt_local,
                 s.gdn_ssm_state[gi], s.b_gdn_rec_out, T, commit_state_now);
             if (commit_state_now) {
-                k_gdn_commit_conv_hist_tp2<<<16, 256, 0, s.comp_s>>>(gdn_in, s.gdn_conv_hist[gi], T);
+                k_gdn_commit_conv_hist<2><<<16, 256, 0, s.comp_s>>>(gdn_in, s.gdn_conv_hist[gi], T);
             }
-            k_gdn_norm_gated_sigmoid_quant_batch_tp2<<<dim3(16, T), 128, 0, s.comp_s>>>(
+            k_gdn_norm_gated_sigmoid_quant_batch<2><<<dim3(16, T), 128, 0, s.comp_s>>>(
                 s.b_gdn_rec_out, lw.ssm_norm, gdn_in, s.b_attn_out_qs, s.b_attn_out_d, Qwen4Config::kRmsEps);
             launch_q8_proj(std::integral_constant<int, 2048>{}, lw.ssm_out_local,
                            s.b_attn_out_qs, s.b_attn_out_d, s.b_attn_partial, 2048);
@@ -1000,7 +1001,7 @@ void Qwen4Engine::record_batch_rank(
                     s.b_qsa_q, s.qsa_k_qs[qi], s.qsa_k_d[qi], s.qsa_v_qs[qi], s.qsa_v_d[qi],
                     s.d_page_table, s.b_idx_sel_blocks,
                     s.b_qsa_split_acc, s.b_qsa_split_m, s.b_qsa_split_l, s.d_bpkt);
-                k_qsa_flash_reduce_gated_quant_batch_tp2<16><<<dim3(8, T), 256, 0, s.comp_s>>>(
+                k_qsa_flash_reduce_gated_quant_batch<16, 2><<<dim3(8, T), 256, 0, s.comp_s>>>(
                     s.b_qsa_split_acc, s.b_qsa_split_m, s.b_qsa_split_l, s.b_qsa_gate,
                     s.b_attn_out_qs, s.b_attn_out_d);
             } else {
@@ -1008,7 +1009,7 @@ void Qwen4Engine::record_batch_rank(
                     s.b_qsa_q, s.qsa_k_qs[qi], s.qsa_k_d[qi], s.qsa_v_qs[qi], s.qsa_v_d[qi],
                     s.d_page_table, s.b_idx_sel_blocks,
                     s.b_qsa_split_acc, s.b_qsa_split_m, s.b_qsa_split_l, s.d_bpkt);
-                k_qsa_flash_reduce_gated_quant_batch_tp2<kQsaSplitK><<<dim3(8, T), 256, 0, s.comp_s>>>(
+                k_qsa_flash_reduce_gated_quant_batch<kQsaSplitK, 2><<<dim3(8, T), 256, 0, s.comp_s>>>(
                     s.b_qsa_split_acc, s.b_qsa_split_m, s.b_qsa_split_l, s.b_qsa_gate,
                     s.b_attn_out_qs, s.b_attn_out_d);
             }
@@ -1576,14 +1577,14 @@ void Qwen4Engine::commit_batch(int n_commit, bool sync) {
         if (use_c_graph && s.graph_commit[n_commit - 1] != nullptr) {
             Q4_CUDA_CHECK(cudaGraphLaunch(s.graph_commit[n_commit - 1], s.copy_s));
         } else {
-            k_ple_commit_hist<<<32, 256, 0, s.copy_s>>>(s.b_ple_normed, s.ple_hist, nullptr, pending_pos0_, n_commit);
+            k_ple_commit_hist<BatchInputPacket><<<32, 256, 0, s.copy_s>>>(s.b_ple_normed, s.ple_hist, nullptr, pending_pos0_, n_commit);
 
             for (int il = 0; il < Qwen4Config::kLayers; ++il) {
                 if (!Qwen4Config::is_qsa(il)) {
                     const int gi = Qwen4Config::gdn_idx(il);
                     const auto& lw = gm.layers[il];
-                    k_gdn_commit_conv_hist_tp2<<<16, 256, 0, s.copy_s>>>(s.b_gdn_in_out[gi], s.gdn_conv_hist[gi], n_commit);
-                    k_gdn_recurrent_batch_tp2<<<dim3(16, 16), dim3(32, 8), 0, s.copy_s>>>(
+                    k_gdn_commit_conv_hist<2><<<16, 256, 0, s.copy_s>>>(s.b_gdn_in_out[gi], s.gdn_conv_hist[gi], n_commit);
+                    k_gdn_recurrent_batch<2><<<dim3(16, 16), dim3(32, 8), 0, s.copy_s>>>(
                         s.b_gdn_qkv_out[gi], s.b_gdn_in_out[gi], lw.ssm_a_local, lw.ssm_dt_local,
                         s.gdn_ssm_state[gi], nullptr, n_commit, /*write_state=*/true);
                 } else if (max_seq_ > 2048) {
@@ -1664,86 +1665,45 @@ std::vector<int32_t> Qwen4Engine::generate_speculative(
     gen.push_back(anchor);
     suffix_.append(anchor);
 
-    // 2. Speculative Decode Loop (Wide-64 SuffixDrafter + DFlash2 + Exact Rejection Sampling!)
+    // 2. Speculative Decode Loop (shared run_speculative_step driver!)
     auto td0 = std::chrono::steady_clock::now();
-    std::vector<int32_t> verify_buf(kMaxVerifyT);
-    std::vector<int32_t> target_argmax(kMaxVerifyT);
-    std::vector<int32_t> draft_ids_stats(kMaxVerifyT);
-    std::vector<ShardedPosDist> pos_dists;
+    struct Ops2GPU {
+        enum : int { kMaxVerifyT = q4::kMaxVerifyT };
+        Qwen4Engine& e;
+        bool dflash2_loaded() const { return e.dflash2_.is_loaded(); }
+        bool allow_t1_greedy_fallback(bool) const { return false; }
+        void draft_dflash2(int32_t anc, const SamplingParams* sp_opt, FastRng* rng_opt,
+                           int32_t d7[7], float p7[7], DraftDist* q7) {
+            e.dflash2_.draft_block(e.pos_, anc, *e.model_, e.st_[0].comp_s, e.st_[1].comp_s,
+                                   e.st_[0].b_lm_logits, e.st_[1].b_lm_logits, d7, p7, sp_opt, rng_opt, q7);
+        }
+        int32_t step_t1_greedy(int32_t anc) { return e.step_token(anc, true).next_token; }
+        void verify_greedy(const int32_t* buf, int T, int32_t* out_argmax) {
+            e.verify_batch_greedy(buf, T, out_argmax, nullptr);
+        }
+        void verify_stochastic(const int32_t* buf, int T, const int32_t* draft_ids_stats,
+                               const SamplingParams& sp_in, std::vector<ShardedPosDist>& pos_dists) {
+            e.verify_batch_stochastic(buf, T, draft_ids_stats, sp_in.temperature, pos_dists, &sp_in);
+        }
+        void commit(int n_commit, bool sync) { e.commit_batch(n_commit, sync); }
+    } ops{*this};
 
     while (static_cast<int>(gen.size()) < max_new_tokens && pos_ + kMaxVerifyT < max_seq_) {
         const int rem = max_new_tokens - static_cast<int>(gen.size());
         const int max_k = std::min(kMaxVerifyT - 1, rem);
+        SpecStepResult step = run_speculative_step(
+            ops, suffix_, spec_policy_, anchor, max_k, sp, rng,
+            use_dflash2, use_suffix, adaptive_dflash, /*sync_commit=*/false, &stats);
 
-        // --- A. Draft step ---
-        auto dr0 = std::chrono::steady_clock::now();
-        std::vector<int32_t> draft_toks;
-        bool used_dflash2 = false;
-        if (use_suffix && max_k >= 2) {
-            draft_toks = suffix_.draft(max_k, spec_policy_.suffix_min_match(use_dflash2 && dflash2_.is_loaded()));
-            if (!draft_toks.empty()) {
-                stats.suffix_steps++;
-            }
-        }
-
-        DraftDist q7[7];
-        bool has_draft_q = false;
-        if (draft_toks.empty() && use_dflash2 && dflash2_.is_loaded() && max_k >= 2) {
-            int32_t d7[7];
-            float   p7[7];
-            dflash2_.draft_block(pos_, anchor, *model_, st_[0].comp_s, st_[1].comp_s,
-                                 st_[0].b_lm_logits, st_[1].b_lm_logits, d7, p7,
-                                 greedy ? nullptr : &sp, greedy ? nullptr : &rng, greedy ? nullptr : q7);
-            has_draft_q = (!greedy && q7[0].n > 0);
-            int k = spec_policy_.choose_k(p7, max_k, greedy, adaptive_dflash, sp.explicit_seed);
-            draft_toks.assign(d7, d7 + k);
-            stats.dflash2_steps++;
-            used_dflash2 = true;
-        }
-        const double step_dr_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dr0).count();
-        stats.draft_ms += step_dr_ms;
-
-        const int K = static_cast<int>(draft_toks.size());
-        const int T = 1 + K;
-        verify_buf[0] = anchor;
-        for (int i = 0; i < K; ++i) verify_buf[1 + i] = draft_toks[i];
-        stats.verify_steps++;
-        stats.draft_proposed += K;
-
-        // --- B. Batched Verify step ---
-        auto vr0 = std::chrono::steady_clock::now();
-        SpeculativeSampler::VerifyDecision dec;
-        if (greedy) {
-            verify_batch_greedy(verify_buf.data(), T, target_argmax.data(), nullptr);
-            dec = SpeculativeSampler::verify_greedy(target_argmax.data(), draft_toks.data(), T);
-        } else {
-            for (int i = 0; i < K; ++i) draft_ids_stats[i] = draft_toks[i];
-            draft_ids_stats[K] = -1;
-            verify_batch_stochastic(verify_buf.data(), T, draft_ids_stats.data(), sp.temperature, pos_dists, &sp);
-            dec = SpeculativeSampler::verify_stochastic(pos_dists, draft_toks.data(), nullptr, T, sp, rng,
-                                                        has_draft_q ? q7 : nullptr);
-        }
-        const double step_vr_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vr0).count();
-        stats.verify_ms += step_vr_ms;
-        if (used_dflash2) spec_policy_.observe(T, static_cast<float>(step_dr_ms), static_cast<float>(step_vr_ms));
-
-        // --- C. Commit exact accepted positions (async overlapped with next DFlash2 draft_block!) ---
-        auto cm0 = std::chrono::steady_clock::now();
-        const int n_commit = dec.n_draft_accepted + 1; // anchor + n_draft_accepted draft tokens
-        commit_batch(n_commit, /*sync=*/false);
-        stats.commit_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cm0).count();
-        stats.draft_accepted += dec.n_draft_accepted;
-
-        // Emit accepted tokens (checking for EOS)
         bool hit_eos = false;
-        for (int32_t tok : dec.accepted_tokens) {
+        for (int32_t tok : step.tokens) {
             if (is_stop(tok)) { hit_eos = true; break; }
             gen.push_back(tok);
             suffix_.append(tok);
             if (static_cast<int>(gen.size()) >= max_new_tokens) break;
         }
         if (hit_eos) break;
-        anchor = dec.accepted_tokens.back();
+        anchor = step.tokens.back();
     }
 
     stats.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
@@ -1814,21 +1774,16 @@ void Qwen4Engine::free_slot(int sid) {
 
 bool Qwen4Engine::ensure_slot_pages(int sid, int needed_tokens) {
     if (sid < 0 || sid >= max_slots_ || !slots_[sid].active) return false;
-    const int needed_pages = (std::max(1, needed_tokens) + kKvPageSize - 1) / kKvPageSize;
-    auto& pages = slots_[sid].pages;
-    if (static_cast<int>(pages.size()) >= needed_pages) return true;
-    const int add = needed_pages - static_cast<int>(pages.size());
-    if (static_cast<int>(free_pages_.size()) < add) return false;
-    const int old_n = static_cast<int>(pages.size());
-    for (int i = 0; i < add; ++i) {
-        pages.push_back(free_pages_.back());
-        free_pages_.pop_back();
+    int old_n = 0, add = 0;
+    if (!alloc_kv_slot_pages(slots_[sid].pages, free_pages_, needed_tokens, kKvPageSize, old_n, add)) {
+        return false;
     }
+    if (add == 0) return true;
     for (int r = 0; r < 2; ++r) {
         Q4_CUDA_CHECK(cudaSetDevice(r));
         Q4_CUDA_CHECK(cudaMemcpyAsync(
             st_[r].slot_page_tbl[sid] + old_n,
-            pages.data() + old_n,
+            slots_[sid].pages.data() + old_n,
             size_t(add) * sizeof(int32_t),
             cudaMemcpyHostToDevice,
             st_[r].comp_s));
@@ -1923,9 +1878,7 @@ StepResult Qwen4Engine::prefill_slot(
 }
 
 void Qwen4Engine::resync_slot0_suffix(int32_t anchor) {
-    suffix_.reset();
-    for (int32_t tok : slots_[0].history) suffix_.append(tok);
-    if (anchor >= 0) suffix_.append(anchor);
+    resync_suffix_from_history(suffix_, slots_[0].history, anchor);
 }
 
 std::vector<int32_t> Qwen4Engine::step_slot0_speculative(
@@ -1938,92 +1891,38 @@ std::vector<int32_t> Qwen4Engine::step_slot0_speculative(
     if (!ensure_slot_pages(0, pos_ + kMaxVerifyT + 16)) {
         return {};
     }
-    max_k = std::clamp(max_k, 1, kMaxVerifyT - 1);
 
-    auto dr0 = std::chrono::steady_clock::now();
-    std::vector<int32_t> draft_toks;
-    bool used_dflash2 = false;
-    if (use_suffix && max_k >= 2) {
-        draft_toks = suffix_.draft(max_k, spec_policy_.suffix_min_match(use_dflash2 && dflash2_.is_loaded()));
-        if (!draft_toks.empty() && stats) stats->suffix_steps++;
-    }
-    DraftDist q7[7];
-    bool has_draft_q = false;
-    const bool greedy = (sp.temperature <= 0.0f);
-    if (draft_toks.empty() && use_dflash2 && dflash2_.is_loaded() && max_k >= 2) {
-        int32_t d7[7];
-        float   p7[7];
-        dflash2_.draft_block(pos_, anchor, *model_, st_[0].comp_s, st_[1].comp_s,
-                             st_[0].b_lm_logits, st_[1].b_lm_logits, d7, p7,
-                             greedy ? nullptr : &sp, greedy ? nullptr : &rng, greedy ? nullptr : q7);
-        has_draft_q = (!greedy && q7[0].n > 0);
-        int k = spec_policy_.choose_k(p7, max_k, greedy, /*adaptive=*/true, sp.explicit_seed);
-        draft_toks.assign(d7, d7 + k);
-        if (stats) stats->dflash2_steps++;
-        used_dflash2 = true;
-    }
-    const double step_dr_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dr0).count();
-    if (stats) stats->draft_ms += step_dr_ms;
+    struct Ops2GPUSlot0 {
+        enum : int { kMaxVerifyT = q4::kMaxVerifyT };
+        Qwen4Engine& e;
+        bool dflash2_loaded() const { return e.dflash2_.is_loaded(); }
+        bool allow_t1_greedy_fallback(bool use_df2) const { return !use_df2; }
+        void draft_dflash2(int32_t anc, const SamplingParams* sp_opt, FastRng* rng_opt,
+                           int32_t d7[7], float p7[7], DraftDist* q7) {
+            e.dflash2_.draft_block(e.pos_, anc, *e.model_, e.st_[0].comp_s, e.st_[1].comp_s,
+                                   e.st_[0].b_lm_logits, e.st_[1].b_lm_logits, d7, p7, sp_opt, rng_opt, q7);
+        }
+        int32_t step_t1_greedy(int32_t anc) { return e.step_token(anc, true).next_token; }
+        void verify_greedy(const int32_t* buf, int T, int32_t* out_argmax) {
+            e.verify_batch_greedy(buf, T, out_argmax, nullptr);
+        }
+        void verify_stochastic(const int32_t* buf, int T, const int32_t* draft_ids_stats,
+                               const SamplingParams& sp_in, std::vector<ShardedPosDist>& pos_dists) {
+            e.verify_batch_stochastic(buf, T, draft_ids_stats, sp_in.temperature, pos_dists, &sp_in);
+        }
+        void commit(int n_commit, bool sync) { e.commit_batch(n_commit, sync); }
+    } ops{*this};
 
-    // Fast CUDA-graphed T=1 fallback when no drafter produced tokens (e.g. post-ragged suffix miss)!
-    if (draft_toks.empty() && greedy && !use_dflash2) {
-        StepResult sr = step_token(anchor, true);
-        if (stats) stats->verify_steps++;
-        slots_[0].pos = pos_;
-        slots_[0].history = history_;
-        if (sr.next_token >= 0) suffix_.append(sr.next_token);
-        return {sr.next_token};
-    }
-
-    const int K = static_cast<int>(draft_toks.size());
-    const int T = 1 + K;
-    int32_t verify_buf[kMaxVerifyT];
-    verify_buf[0] = anchor;
-    for (int i = 0; i < K; ++i) verify_buf[1 + i] = draft_toks[i];
-    if (stats) {
-        stats->verify_steps++;
-        stats->draft_proposed += K;
-    }
-
-    auto vr0 = std::chrono::steady_clock::now();
-    SpeculativeSampler::VerifyDecision dec;
-    if (greedy) {
-        int32_t target_argmax[kMaxVerifyT];
-        verify_batch_greedy(verify_buf, T, target_argmax, nullptr);
-        dec = SpeculativeSampler::verify_greedy(target_argmax, draft_toks.data(), T);
-    } else {
-        int32_t draft_ids_stats[kMaxVerifyT];
-        for (int i = 0; i < K; ++i) draft_ids_stats[i] = draft_toks[i];
-        draft_ids_stats[K] = -1;
-        static thread_local std::vector<ShardedPosDist> pos_dists;
-        verify_batch_stochastic(verify_buf, T, draft_ids_stats, sp.temperature, pos_dists, &sp);
-        dec = SpeculativeSampler::verify_stochastic(pos_dists, draft_toks.data(), nullptr, T, sp, rng,
-                                                    has_draft_q ? q7 : nullptr);
-    }
-    const double step_vr_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vr0).count();
-    if (stats) stats->verify_ms += step_vr_ms;
-    if (used_dflash2) spec_policy_.observe(T, static_cast<float>(step_dr_ms), static_cast<float>(step_vr_ms));
-
-    auto cm0 = std::chrono::steady_clock::now();
-    const int n_commit = dec.n_draft_accepted + 1;
-    commit_batch(n_commit, /*sync=*/false);
-    if (stats) {
-        stats->commit_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cm0).count();
-        stats->draft_accepted += dec.n_draft_accepted;
-    }
+    SpecStepResult step = run_speculative_step(
+        ops, suffix_, spec_policy_, anchor, max_k, sp, rng,
+        use_dflash2, use_suffix, /*adaptive_dflash=*/true, /*sync_commit=*/false, stats);
 
     slots_[0].pos = pos_;
-    if (slots_[0].history.size() + size_t(n_commit) == history_.size()) {
-        for (int i = 0; i < n_commit; ++i) {
-            slots_[0].history.push_back(history_[history_.size() - size_t(n_commit) + size_t(i)]);
-        }
-    } else {
-        slots_[0].history = history_;
+    sync_slot0_history(slots_[0].history, history_, step.used_t1_fast_path ? 0 : step.n_commit);
+    for (int32_t tok : step.tokens) {
+        if (tok >= 0) suffix_.append(tok);
     }
-    for (int32_t tok : dec.accepted_tokens) {
-        suffix_.append(tok);
-    }
-    return dec.accepted_tokens;
+    return step.tokens;
 }
 
 void Qwen4Engine::record_ragged_rank(int r, int B, bool need_sampling_stats, float inv_temp, bool force_write_logits) {
@@ -2102,11 +2001,11 @@ void Qwen4Engine::record_ragged_rank(int r, int B, bool need_sampling_stats, flo
             float* gdn_qkv = s.b_gdn_qkv_out[0];
             k_gemm_q8_dp4a_t8<4, 2048><<<dim3((Qwen4Config::kGdnLocalInProj + 3) / 4, ny), 128, 0, s.comp_s>>>(
                 lw.gdn_in_proj, s.b_cur_qs, s.b_cur_d, gdn_in, Qwen4Config::kGdnLocalInProj, B);
-            k_gdn_conv1d_silu_l2_ragged_tp2<<<dim3(32, B), 128, 0, s.comp_s>>>(
+            k_gdn_conv1d_silu_l2_ragged<2><<<dim3(32, B), 128, 0, s.comp_s>>>(
                 gdn_in, lw.ssm_conv1d_local, gdn_qkv, s.d_rpkt, gi, Qwen4Config::kRmsEps, write_state);
-            k_gdn_recurrent_ragged_tp2<<<dim3(16, 16, B), dim3(32, 8), 0, s.comp_s>>>(
+            k_gdn_recurrent_ragged<2><<<dim3(16, 16, B), dim3(32, 8), 0, s.comp_s>>>(
                 gdn_qkv, gdn_in, lw.ssm_a_local, lw.ssm_dt_local, s.b_gdn_rec_out, s.d_rpkt, gi, write_state);
-            k_gdn_norm_gated_sigmoid_quant_batch_tp2<<<dim3(16, B), 128, 0, s.comp_s>>>(
+            k_gdn_norm_gated_sigmoid_quant_batch<2><<<dim3(16, B), 128, 0, s.comp_s>>>(
                 s.b_gdn_rec_out, lw.ssm_norm, gdn_in, s.b_attn_out_qs, s.b_attn_out_d, Qwen4Config::kRmsEps);
             k_gemm_q8_dp4a_t8<4, 2048><<<dim3(2048 / 4, ny), 128, 0, s.comp_s>>>(
                 lw.ssm_out_local, s.b_attn_out_qs, s.b_attn_out_d, s.b_attn_partial, 2048, B);
@@ -2135,7 +2034,7 @@ void Qwen4Engine::record_ragged_rank(int r, int B, bool need_sampling_stats, flo
                 s.b_qsa_q, s.qsa_k_qs[qi], s.qsa_k_d[qi], s.qsa_v_qs[qi], s.qsa_v_d[qi],
                 (max_seq_ > 2048) ? s.b_idx_sel_blocks : nullptr,
                 s.b_qsa_split_acc, s.b_qsa_split_m, s.b_qsa_split_l, s.d_rpkt);
-            k_qsa_flash_reduce_gated_quant_batch_tp2<<<dim3(8, B), 256, 0, s.comp_s>>>(
+            k_qsa_flash_reduce_gated_quant_batch<kQsaSplitK, 2><<<dim3(8, B), 256, 0, s.comp_s>>>(
                 s.b_qsa_split_acc, s.b_qsa_split_m, s.b_qsa_split_l, s.b_qsa_gate,
                 s.b_attn_out_qs, s.b_attn_out_d);
             if (write_state && max_seq_ > 2048) {

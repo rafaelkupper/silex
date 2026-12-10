@@ -8,6 +8,7 @@
 #include "quant_host.hpp"
 #include "quant_soa.cuh"
 #include "sampler.hpp"
+#include "spec_driver.hpp"
 #include "spec_policy.hpp"
 #include "suffix_drafter.hpp"
 #include <cstdint>
@@ -103,6 +104,7 @@ struct Qwen4Model1GPU {
 
     uint8_t* vram_arena = nullptr;
     size_t   vram_bytes = 0;
+    std::vector<void*> quarantined_slabs;
 
     const float* out_hc_norm = nullptr;
     MatQ8_0      out_hc_down;
@@ -160,20 +162,7 @@ struct Slot1GPU {
     std::vector<int32_t> pages;
 };
 
-struct Spec1GPUStats {
-    int    prompt_tokens    = 0;
-    int    generated_tokens = 0;
-    int    verify_steps     = 0;
-    int    dflash2_steps    = 0;
-    int    suffix_steps     = 0;
-    int    draft_proposed   = 0;
-    int    draft_accepted   = 0;
-    double prefill_ms       = 0.0;
-    double decode_ms        = 0.0;
-    double draft_ms         = 0.0;
-    double verify_ms        = 0.0;
-    double commit_ms        = 0.0;
-};
+using Spec1GPUStats = SpecStats;
 
 class Qwen4Engine1GPU {
 public:

@@ -1,6 +1,7 @@
 #include "daemon_common.hpp"
 #include "engine.hpp"
 #include "model.hpp"
+#include "model_common.hpp"
 
 #include <cstdio>
 #include <cstdlib>

@@ -108,42 +108,52 @@ static __global__ void k_qsa_prep_qk_rope_paged_int8_t1(
     }
 }
 
-// Batched Paged int8 QSA Prep for T=1..256 (CUDA Graph safe: reads pos0 from pkt!)
-// Launch: grid = dim3(9, T), block = 256
+// Batched Paged int8 QSA Prep for T=1..256 (templated TP=1 / TP=2, CUDA Graph safe!)
+// Launch: grid = dim3((16/TP) + (2/TP), T), block = 256
+template <int TP = 2, typename PktT = BatchInputPacket>
 static __global__ void k_qsa_prep_qk_rope_paged_int8_batch(
-    const float* __restrict__ qkv_buf,    // [T, 4608]
+    const float* __restrict__ qkv_buf,    // [T, 9216/TP]
     const float* __restrict__ q_norm_w,   // [256]
     const float* __restrict__ k_norm_w,   // [256]
-    float*  __restrict__ q_out,           // [T, 8, 256]
-    float*  __restrict__ gate_out,        // [T, 8, 256]
-    int8_t* __restrict__ k_qs_pool,       // [max_pages * 128, 256]
-    half*   __restrict__ k_d_pool,        // [max_pages * 128, 8]
-    int8_t* __restrict__ v_qs_pool,       // [max_pages * 128, 256]
-    half*   __restrict__ v_d_pool,        // [max_pages * 128, 8]
+    float*  __restrict__ q_out,           // [T, 16/TP, 256]
+    float*  __restrict__ gate_out,        // [T, 16/TP, 256]
+    int8_t* __restrict__ k_qs_pool,       // [max_pages * 128, 2/TP, 256]
+    half*   __restrict__ k_d_pool,        // [max_pages * 128, 2/TP, 8]
+    int8_t* __restrict__ v_qs_pool,       // [max_pages * 128, 2/TP, 256]
+    half*   __restrict__ v_d_pool,        // [max_pages * 128, 2/TP, 8]
     const int32_t* __restrict__ page_tbl, // [max_pages]
-    const BatchInputPacket* __restrict__ pkt,
+    const PktT* __restrict__ pkt,
     float eps,
     float rope_base
 ) {
-    const int blk  = blockIdx.x; // 0..8
-    const int t    = blockIdx.y; // 0..T-1
+    constexpr int kQHds  = 16 / TP;
+    constexpr int kKVHds = 2 / TP;
+    constexpr int kQDim  = kQHds * 256;
+    constexpr int kQkv   = kQHds * 512 + kKVHds * 512;
+    constexpr int kKOff  = kQHds * 512;
+    constexpr int kVOff  = kKOff + kKVHds * 256;
+
+    const int blk  = blockIdx.x;
+    const int t    = blockIdx.y;
     const int d    = threadIdx.x;
     const int wid  = d >> 5;
     const int lane = d & 31;
-    const bool is_q = (blk < 8);
+    const bool is_q = (blk < kQHds);
+    const int kv_h  = (kKVHds == 1) ? 0 : (blk - kQHds);
     const int pos  = pkt->pos + t;
 
-    const float* qkv_t = qkv_buf + size_t(t) * 4608;
-    const float* src   = is_q ? (qkv_t + blk * 512) : (qkv_t + 4096);
+    const float* qkv_t = qkv_buf + size_t(t) * kQkv;
+    const float* src   = is_q ? (qkv_t + blk * 512) : (qkv_t + kKOff + kv_h * 256);
     const float* nw    = is_q ? q_norm_w : k_norm_w;
 
     const size_t phys_tok = size_t(page_tbl[pos >> 7]) * kKvPageSize + (pos & 127);
 
     if (is_q) {
-        gate_out[size_t(t) * 2048 + blk * 256 + d] = qkv_t[blk * 512 + 256 + d];
+        gate_out[size_t(t) * kQDim + blk * 256 + d] = qkv_t[blk * 512 + 256 + d];
     } else {
-        float vv = qkv_t[4352 + d];
-        warp_quant_int8_h(vv, v_qs_pool + phys_tok * 256 + wid * 32, v_d_pool + phys_tok * 8 + wid, lane);
+        const size_t v_base = (phys_tok * kKVHds + kv_h) * 256;
+        const size_t s_base = (phys_tok * kKVHds + kv_h) * 8;
+        warp_quant_int8_h(qkv_t[kVOff + kv_h * 256 + d], v_qs_pool + v_base + wid * 32, v_d_pool + s_base + wid, lane);
     }
 
     float x = src[d];
@@ -174,9 +184,11 @@ static __global__ void k_qsa_prep_qk_rope_paged_int8_batch(
     }
 
     if (is_q) {
-        q_out[size_t(t) * 2048 + blk * 256 + d] = out_v;
+        q_out[size_t(t) * kQDim + blk * 256 + d] = out_v;
     } else {
-        warp_quant_int8_h(out_v, k_qs_pool + phys_tok * 256 + wid * 32, k_d_pool + phys_tok * 8 + wid, lane);
+        const size_t k_base = (phys_tok * kKVHds + kv_h) * 256;
+        const size_t s_base = (phys_tok * kKVHds + kv_h) * 8;
+        warp_quant_int8_h(out_v, k_qs_pool + k_base + wid * 32, k_d_pool + s_base + wid, lane);
     }
 }
 
@@ -239,51 +251,63 @@ static __global__ void k_qsa_idx_prep_qk_batch(
     }
 }
 
-// Fused QSA QKV + Indexer QK Prep reading contiguous [T, 5248] buffer (-10 kernel launches!)
-// Launch: grid = dim3(14, T), block = 256 (blk 0..8 = QSA Q/K/V, blk 9..13 = Indexer Q/K using d<128)
+// Fused QSA QKV + Indexer QK Prep (templated TP=1 / TP=2, -10 kernel launches!)
+// TP=1: grid = dim3(23, T), row=9856; TP=2: grid = dim3(14, T), row=5248.
+template <int TP = 2, typename PktT = BatchInputPacket>
 static __global__ void k_qsa_prep_fused_batch(
-    const float* __restrict__ qkv_idx_buf,// [T, 5248] (QSA[0..4607], idx_Q[4608..5119], idx_K[5120..5247])
+    const float* __restrict__ qkv_idx_buf,// [T, 9216/TP + 640]
     const float* __restrict__ q_norm_w,   // [256]
     const float* __restrict__ k_norm_w,   // [256]
     const float* __restrict__ iq_norm_w,  // [128]
     const float* __restrict__ ik_norm_w,  // [128]
-    float*  __restrict__ q_out,           // [T, 8, 256]
-    float*  __restrict__ gate_out,        // [T, 8, 256]
-    int8_t* __restrict__ k_qs_pool,       // [max_pages * 128, 256]
-    half*   __restrict__ k_d_pool,        // [max_pages * 128, 8]
-    int8_t* __restrict__ v_qs_pool,       // [max_pages * 128, 256]
-    half*   __restrict__ v_d_pool,        // [max_pages * 128, 8]
+    float*  __restrict__ q_out,           // [T, 16/TP, 256]
+    float*  __restrict__ gate_out,        // [T, 16/TP, 256]
+    int8_t* __restrict__ k_qs_pool,       // [max_pages * 128, 2/TP, 256]
+    half*   __restrict__ k_d_pool,        // [max_pages * 128, 2/TP, 8]
+    int8_t* __restrict__ v_qs_pool,       // [max_pages * 128, 2/TP, 256]
+    half*   __restrict__ v_d_pool,        // [max_pages * 128, 2/TP, 8]
     int8_t* __restrict__ idx_q_qs,        // [T, 4, 128]
     float*  __restrict__ idx_q_d,         // [T, 4, 4]
     float*  __restrict__ idx_k_f32,       // [T, 128]
     const int32_t* __restrict__ page_tbl, // [max_pages]
-    const BatchInputPacket* __restrict__ pkt,
+    const PktT* __restrict__ pkt,
     float eps,
     float rope_base
 ) {
-    const int blk  = blockIdx.x; // 0..13
-    const int t    = blockIdx.y; // 0..T-1
+    constexpr int kQHds    = 16 / TP;
+    constexpr int kKVHds   = 2 / TP;
+    constexpr int kQDim    = kQHds * 256;
+    constexpr int kQkvBlks = kQHds + kKVHds;
+    constexpr int kQkv     = kQHds * 512 + kKVHds * 512;
+    constexpr int kKOff    = kQHds * 512;
+    constexpr int kVOff    = kKOff + kKVHds * 256;
+    constexpr int kRowDim  = kQkv + 640;
+
+    const int blk  = blockIdx.x;
+    const int t    = blockIdx.y;
     const int d    = threadIdx.x;
     const int wid  = d >> 5;
     const int lane = d & 31;
     const int pos  = pkt->pos + t;
-    const float* row_t = qkv_idx_buf + size_t(t) * 5248;
+    const float* row_t = qkv_idx_buf + size_t(t) * kRowDim;
 
     __shared__ float sm[8];
     __shared__ float s_norm[256];
     __shared__ float inv_rms;
 
-    if (blk < 9) {
-        const bool is_q = (blk < 8);
-        const float* src = is_q ? (row_t + blk * 512) : (row_t + 4096);
+    if (blk < kQkvBlks) {
+        const bool is_q = (blk < kQHds);
+        const int kv_h  = (kKVHds == 1) ? 0 : (blk - kQHds);
+        const float* src = is_q ? (row_t + blk * 512) : (row_t + kKOff + kv_h * 256);
         const float* nw  = is_q ? q_norm_w : k_norm_w;
         const size_t phys_tok = size_t(page_tbl[pos >> 7]) * kKvPageSize + (pos & 127);
 
         if (is_q) {
-            gate_out[size_t(t) * 2048 + blk * 256 + d] = row_t[blk * 512 + 256 + d];
+            gate_out[size_t(t) * kQDim + blk * 256 + d] = row_t[blk * 512 + 256 + d];
         } else {
-            float vv = row_t[4352 + d];
-            warp_quant_int8_h(vv, v_qs_pool + phys_tok * 256 + wid * 32, v_d_pool + phys_tok * 8 + wid, lane);
+            const size_t v_base = (phys_tok * kKVHds + kv_h) * 256;
+            const size_t s_base = (phys_tok * kKVHds + kv_h) * 8;
+            warp_quant_int8_h(row_t[kVOff + kv_h * 256 + d], v_qs_pool + v_base + wid * 32, v_d_pool + s_base + wid, lane);
         }
 
         float x = src[d];
@@ -310,16 +334,18 @@ static __global__ void k_qsa_prep_fused_batch(
             out_v = (d < 32) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
         }
         if (is_q) {
-            q_out[size_t(t) * 2048 + blk * 256 + d] = out_v;
+            q_out[size_t(t) * kQDim + blk * 256 + d] = out_v;
         } else {
-            warp_quant_int8_h(out_v, k_qs_pool + phys_tok * 256 + wid * 32, k_d_pool + phys_tok * 8 + wid, lane);
+            const size_t k_base = (phys_tok * kKVHds + kv_h) * 256;
+            const size_t s_base = (phys_tok * kKVHds + kv_h) * 8;
+            warp_quant_int8_h(out_v, k_qs_pool + k_base + wid * 32, k_d_pool + s_base + wid, lane);
         }
     } else {
         // Indexer Q (ib 0..3) and K (ib 4): 128 dims
-        const int ib = blk - 9;
+        const int ib = blk - kQkvBlks;
         const bool is_q = (ib < 4);
         if (d < 128) {
-            const float* src = row_t + 4608 + ib * 128;
+            const float* src = row_t + kQkv + ib * 128;
             float x = src[d];
             float ss = warp_sum(x * x);
             if (lane == 0) sm[wid] = ss;
@@ -328,7 +354,7 @@ static __global__ void k_qsa_prep_fused_batch(
         if (d == 0) inv_rms = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) * (1.0f / 128.0f) + eps);
         __syncthreads();
         if (d < 128) {
-            const float* src = row_t + 4608 + ib * 128;
+            const float* src = row_t + kQkv + ib * 128;
             const float* nw  = is_q ? iq_norm_w : ik_norm_w;
             s_norm[d] = src[d] * inv_rms * nw[d];
         }
@@ -1028,31 +1054,37 @@ static __global__ void k_qsa_flash_paged_int8_splitk_t1(
     }
 }
 
-// Batched Split-K Paged int8 Causal FlashDecoding (8 Q-heads share 1 CTA -> 8x less KV DRAM BW!)
-// Launch: grid = dim3(T, SPLIT_K), block = 256 (8 warps = 8 Q-heads sharing identical KV cache lines!)
-template <int SPLIT_K = kQsaSplitK>
+// Batched Split-K Paged int8 Causal FlashDecoding (templated TP=1 / TP=2, 8 Q-heads share 1 CTA!)
+// Launch: grid = dim3(T * (2/TP), SPLIT_K), block = 256
+template <int SPLIT_K = kQsaSplitK, int TP = 2, typename PktT = BatchInputPacket>
 static __global__ void k_qsa_flash_paged_int8_splitk_batch(
-    const float*   __restrict__ q,          // [T, 8, 256]
-    const int8_t*  __restrict__ k_qs_pool,
-    const half*    __restrict__ k_d_pool,
+    const float*   __restrict__ q,          // [T, 16/TP, 256]
+    const int8_t*  __restrict__ k_qs_pool,  // [max_toks, 2/TP, 256]
+    const half*    __restrict__ k_d_pool,   // [max_toks, 2/TP, 8]
     const int8_t*  __restrict__ v_qs_pool,
     const half*    __restrict__ v_d_pool,
     const int32_t* __restrict__ page_tbl,
-    const int32_t* __restrict__ sel_blocks, // [T, kIdxTopBlocks]
-    float* __restrict__ split_acc,          // [T, SPLIT_K, 8, 256]
-    float* __restrict__ split_m,            // [T, SPLIT_K, 8]
-    float* __restrict__ split_l,            // [T, SPLIT_K, 8]
-    const BatchInputPacket* __restrict__ pkt
+    const int32_t* __restrict__ sel_blocks, // [T, kIdxTopBlocks] or nullptr
+    float* __restrict__ split_acc,          // [T, SPLIT_K, 16/TP, 256]
+    float* __restrict__ split_m,            // [T, SPLIT_K, 16/TP]
+    float* __restrict__ split_l,            // [T, SPLIT_K, 16/TP]
+    const PktT* __restrict__ pkt
 ) {
-    const int qt   = blockIdx.x;
+    constexpr int kQHds  = 16 / TP;
+    constexpr int kKVHds = 2 / TP;
+    constexpr int kQDim  = kQHds * 256;
+
+    const int qt   = (kKVHds == 1) ? blockIdx.x : (blockIdx.x / kKVHds);
+    const int kv_h = (kKVHds == 1) ? 0 : (blockIdx.x % kKVHds);
     const int sk   = blockIdx.y;
-    const int qh   = threadIdx.x >> 5; // 0..7
+    const int qh_l = threadIdx.x >> 5;       // 0..7
+    const int qh   = kv_h * 8 + qh_l;        // 0..kQHds-1
     const int lane = threadIdx.x & 31;
 
     const int q_pos = pkt->pos + qt;
     const int seq_len = q_pos + 1;
     const int n_blocks = q_pos >> 2;
-    const bool sparse = (n_blocks > kIdxTopBlocks);
+    const bool sparse = (sel_blocks != nullptr) && (n_blocks > kIdxTopBlocks);
 
     const int tail_start = n_blocks * 4;
     const int sparse_end = kIdxTopBlocks * 4;
@@ -1061,7 +1093,7 @@ static __global__ void k_qsa_flash_paged_int8_splitk_batch(
     const int i0 = sk * chunk;
     const int i1 = min(n_items, i0 + chunk);
 
-    const size_t ml_idx = (size_t(qt) * SPLIT_K + sk) * 8 + qh;
+    const size_t ml_idx = (size_t(qt) * SPLIT_K + sk) * kQHds + qh;
     if (i0 >= i1) {
         if (lane == 0) {
             split_m[ml_idx] = -1e30f;
@@ -1070,7 +1102,7 @@ static __global__ void k_qsa_flash_paged_int8_splitk_batch(
         return;
     }
 
-    const float4* q4 = reinterpret_cast<const float4*>(q + size_t(qt) * 2048 + qh * 256);
+    const float4* q4 = reinterpret_cast<const float4*>(q + size_t(qt) * kQDim + qh * 256);
     float4 qa = q4[lane * 2 + 0], qb = q4[lane * 2 + 1];
     float q0 = qa.x * 0.0625f, q1 = qa.y * 0.0625f, q2 = qa.z * 0.0625f, q3 = qa.w * 0.0625f;
     float q4v = qb.x * 0.0625f, q5 = qb.y * 0.0625f, q6 = qb.z * 0.0625f, q7 = qb.w * 0.0625f;
@@ -1088,17 +1120,19 @@ static __global__ void k_qsa_flash_paged_int8_splitk_batch(
 
     for (int it0 = i0; it0 < i1; it0 += 8) {
         const int tile_n = min(8, i1 - it0);
-        if (qh < tile_n) {
-            const int it = it0 + qh;
+        if (qh_l < tile_n) {
+            const int it = it0 + qh_l;
             const int pos_t = !sparse ? it
                             : ((it < sparse_end) ? (sb[it >> 2] * 4 + (it & 3))
                                                  : (tail_start + (it - sparse_end)));
             const size_t phys_tok = size_t(page_tbl[pos_t >> 7]) * kKvPageSize + (pos_t & 127);
-            s_k[qh][lane] = __ldg(reinterpret_cast<const int2*>(k_qs_pool + phys_tok * 256) + lane);
-            s_v[qh][lane] = __ldg(reinterpret_cast<const int2*>(v_qs_pool + phys_tok * 256) + lane);
+            const size_t kv_base  = (phys_tok * kKVHds + kv_h) * 256;
+            const size_t s_base   = (phys_tok * kKVHds + kv_h) * 8;
+            s_k[qh_l][lane] = __ldg(reinterpret_cast<const int2*>(k_qs_pool + kv_base) + lane);
+            s_v[qh_l][lane] = __ldg(reinterpret_cast<const int2*>(v_qs_pool + kv_base) + lane);
             if (lane < 8) {
-                s_kd[qh][lane] = __ldg(k_d_pool + phys_tok * 8 + lane);
-                s_vd[qh][lane] = __ldg(v_d_pool + phys_tok * 8 + lane);
+                s_kd[qh_l][lane] = __ldg(k_d_pool + s_base + lane);
+                s_vd[qh_l][lane] = __ldg(v_d_pool + s_base + lane);
             }
         }
         __syncthreads();
