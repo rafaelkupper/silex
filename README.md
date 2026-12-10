@@ -30,11 +30,11 @@
 - **Zero-KL speculative decoding:** `100%`-graphed `T=2..8` greedy & stochastic verify, exact certified Leviathan/Chen rejection sampling with full-vocab fallback, DFlash2 Q8 + calibrated continuous `OPTK` + Wide-64 Suffix drafting.
 - **Custom SM86 kernels & memory:** Native `Q6_K` `lm_head`, `512`-thread `IQ4_XS` MoE, dynamic EP=2 shared-expert replication (`140` shared experts), lock-free `6.1 µs` PCIe PHB doorbell AllReduce, and `128K–256K` paged `int8` KV cache.
 
-### Live Demo — `2× RTX 3090` (`UD-IQ4_XS`, Real-Time Unedited Recording)
+### Live Demo — `2× RTX 3090` (`UD-IQ4_XS`, `128K`, `medium` Reasoning, `T=0.6`, 0-KL — Unedited)
 
 <video src="assets/silex-demo.mp4" controls muted autoplay loop playsinline width="100%"></video>
 
-*[Direct link: `assets/silex-demo.mp4`](assets/silex-demo.mp4) — Live streaming a thread-safe O(1) Python LRU cache + full pytest suite (`4,515` tokens in `11.49s`, peak `676 tok/s`, sustained `397.1 tok/s`, `123 ms` TTFT, `23/23` generated tests verified passing).*
+*[Direct link: `assets/silex-demo.mp4`](assets/silex-demo.mp4) — Real-time unedited recording of `Real Coding` (`reasoning_effort=medium`, `T=0.6`, `top_p=0.95`, `min_p=0.05`, exact `0-KL` speculative decoding): generating a thread-safe O(1) Python LRU cache with per-entry monotonic TTL, singleflight stampede protection (`get_or_load`), and a 17-test `unittest` suite — **`14,403` tokens in `37.05 s`**, sustained **`390.4 tok/s`** (peak **`752 tok/s`**), `161 ms` TTFT, `50°C` GPU. Generated `lru_cache.py` has zero bugs (`17/17` tests pass against unmodified `lru_cache.py` after fixing 3 small typos in `test_lru_cache.py`).*
 
 ---
 
