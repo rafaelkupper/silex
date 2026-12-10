@@ -11,10 +11,37 @@ coherent, and reports:
 """
 import argparse
 import concurrent.futures
+import datetime
 import json
+import os
+import subprocess
 import sys
 import time
 import urllib.request
+
+
+def collect_provenance(base_url: str, model_id: str) -> dict:
+    commit = "unknown"
+    dirty = None
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+        dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], stderr=subprocess.DEVNULL, text=True).strip())
+    except Exception:
+        pass
+    health = None
+    try:
+        with urllib.request.urlopen(f"{base_url.rstrip('/')}/health", timeout=5) as r:
+            health = json.loads(r.read().decode("utf-8"))
+    except Exception:
+        pass
+    return {
+        "git_commit": commit,
+        "git_dirty": dirty,
+        "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "model_id": model_id,
+        "silex_env": {k: v for k, v in sorted(os.environ.items()) if k.startswith("SILEX_")},
+        "server_health": health,
+    }
 
 
 PROMPTS = [
@@ -201,8 +228,9 @@ def main():
             sys.exit(1)
 
     if args.json_out:
+        payload_out = {"_meta": collect_provenance(args.url, args.model), **summary}
         with open(args.json_out, "w") as f:
-            json.dump(summary, f, indent=2)
+            json.dump(payload_out, f, indent=2)
     print("\nSUMMARY (mean):", json.dumps({k: v["mean"] for k, v in summary.items()}, indent=2), flush=True)
 
 

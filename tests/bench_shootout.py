@@ -3,9 +3,38 @@
 Measures Prose, Fresh Code, Thinking Math (T=1 pass), Wide-64 Copy-Edit, and Looped T=2.
 """
 import argparse
+import datetime
+import hashlib
 import json
+import os
+import subprocess
 import time
 import urllib.request
+
+
+def collect_provenance(base_url: str, model_id: str) -> dict:
+    commit = "unknown"
+    dirty = None
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+        dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], stderr=subprocess.DEVNULL, text=True).strip())
+    except Exception:
+        pass
+    health = None
+    try:
+        with urllib.request.urlopen(f"{base_url}/health", timeout=5) as r:
+            health = json.loads(r.read().decode("utf-8"))
+    except Exception:
+        pass
+    silex_env = {k: v for k, v in sorted(os.environ.items()) if k.startswith("SILEX_")}
+    return {
+        "git_commit": commit,
+        "git_dirty": dirty,
+        "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "model_id": model_id,
+        "silex_env": silex_env,
+        "server_health": health,
+    }
 
 
 def run_case(base_url, model_id, name, msgs, max_tok=400, temp=0.0, effort="off", loop_p=1, top_p=0.95, min_p=None, seed=None):
@@ -49,6 +78,9 @@ def run_case(base_url, model_id, name, msgs, max_tok=400, temp=0.0, effort="off"
     if vs > 0 and vr > 0:
         extra = f" | dr={dr/vs:.2f} vr={vr/vs:.2f} cm={cm/vs:.2f}ms"
     print(f"{name:<26} | mode={mode:<6} | tok={ct:4d} | dec={tps:6.1f} tok/s | wall={ct/dt:6.1f} tok/s | acc={da}/{dp} ({pct:.1f}%){extra}", flush=True)
+    msg = (res.get("choices") or [{}])[0].get("message") or {}
+    out_text = (msg.get("reasoning_content") or "") + (msg.get("content") or "")
+    out_sha = hashlib.sha256(out_text.encode("utf-8")).hexdigest()[:16]
     return {
         "name": name,
         "mode": mode,
@@ -62,6 +94,8 @@ def run_case(base_url, model_id, name, msgs, max_tok=400, temp=0.0, effort="off"
         "verify_ms": round(vr, 2),
         "commit_ms": round(cm, 2),
         "seed": seed if temp > 0.0 else None,
+        "output_sha256": out_sha,
+        "output_preview": out_text[:256],
     }
 
 
@@ -164,8 +198,9 @@ def main():
             print(f"  ==> {name:<24} MEAN({len(runs)}): dec={mean_dec:6.1f} tok/s (min={min(dec_vals):.1f}, max={max(dec_vals):.1f}) | wall={mean_wall:6.1f} tok/s", flush=True)
 
     if args.json_out:
+        payload_out = {"_meta": collect_provenance(base, args.model_id), **summary}
         with open(args.json_out, "w") as f:
-            json.dump(summary, f, indent=2)
+            json.dump(payload_out, f, indent=2)
 
 
 if __name__ == "__main__":

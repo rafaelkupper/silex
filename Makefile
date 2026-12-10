@@ -69,7 +69,7 @@ CORE_1GPU_HDRS := src/engine_1gpu.hpp src/model_common.hpp src/daemon_common.hpp
                   src/kernels_q8.cuh src/kernels_layers.cuh src/kernels_batch.cuh \
                   src/kv_cache.cuh src/gguf.hpp src/sampler.hpp src/spec_policy.hpp src/suffix_drafter.hpp
 
-$(BUILD_DIR)/test_gpu_sampler_verify: tests/test_gpu_sampler_verify.cu src/kernels_batch.cuh src/sampler.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/test_gpu_sampler_verify: tests/test_gpu_sampler_verify.cu src/kernels_batch.cuh src/kv_cache.cuh src/quant_host.hpp src/quant_soa.cuh src/sampler.hpp | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -o $@ tests/test_gpu_sampler_verify.cu
 
 $(BUILD_DIR)/test_m5_1gpu: tests/test_m5_1gpu.cu $(CORE_1GPU_SRCS) $(CORE_1GPU_HDRS) | $(BUILD_DIR)

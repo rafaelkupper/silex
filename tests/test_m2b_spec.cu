@@ -133,6 +133,7 @@ int main(int argc, char** argv) {
             sp.top_p = (temp > 0.0f) ? 0.90f : 1.0f;
             sp.min_p = (temp > 0.0f) ? 0.05f : 0.0f;
             sp.seed  = seed;
+            sp.explicit_seed = true;
             q4::SpecStats st;
             auto gen = eng.generate_speculative(prompt, max_toks, sp, use_df2 != 0, use_suf != 0, eos_id, st);
 

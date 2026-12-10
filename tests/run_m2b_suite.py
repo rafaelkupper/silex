@@ -87,10 +87,14 @@ print(p.stdout)
 if p.stderr:
     print("STDERR:", p.stderr, file=sys.stderr)
 
-# Verify seed determinism on stochastic runs
+# Verify seed determinism on stochastic runs (strictly asserted on deterministic Q8_0!)
 s1 = [l for l in p.stdout.splitlines() if "code_stoch_1" in l]
 s2 = [l for l in p.stdout.splitlines() if "code_stoch_2" in l]
 if s1 and s2:
     ids1 = s1[0].split("IDS:")[-1]
     ids2 = s2[0].split("IDS:")[-1]
-    print(f"Stochastic seed=42 determinism: {'PASS' if ids1 == ids2 else 'FAIL'} ({ids1})")
+    is_det_quant = ("Q8_0" in TRUNK_PATH) or (os.environ.get("SILEX_ASSERT_SEED_DET") == "1")
+    status = "PASS" if ids1 == ids2 else ("FAIL" if is_det_quant else "DIFF (IQ4_XS atomicAdd)")
+    print(f"Stochastic seed=42 determinism: {status} ({ids1})")
+    if is_det_quant:
+        assert ids1 == ids2, f"Deterministic Q8_0 seed=42 mismatch: {ids1} != {ids2}"

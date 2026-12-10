@@ -620,14 +620,15 @@ void test_speculative_sampler() {
 
 void test_q6k_soa_roundtrip_and_bounds() {
     // 1. Round-trip pack_q6_k_row_soa_host -> dequant_q6_k_soa_row_host vs GGML dequant_q6_k_row
+    // Use non-FP16-representable base scales so FP16 sub-block scale rounding is genuinely exercised!
     constexpr int K = 512; // 2 Q6_K superblocks
     BlockQ6_K blocks[2]{};
     FastRng rng(987654);
     for (int b = 0; b < 2; ++b) {
-        blocks[b].d = f32_to_fp16_bits_host(b == 0 ? 0.03125f : -0.015625f);
+        blocks[b].d = f32_to_fp16_bits_host(b == 0 ? 0.0033333f : -0.0071429f);
         for (int i = 0; i < 128; ++i) blocks[b].ql[i] = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
         for (int i = 0; i < 64; ++i)  blocks[b].qh[i] = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
-        for (int i = 0; i < 16; ++i)  blocks[b].scales[i] = static_cast<int8_t>((int(rng.next_u64() % 63) - 31));
+        for (int i = 0; i < 16; ++i)  blocks[b].scales[i] = static_cast<int8_t>((int(rng.next_u64() % 61) - 30));
     }
 
     float ref[K]{};
@@ -645,9 +646,10 @@ void test_q6k_soa_roundtrip_and_bounds() {
     for (int i = 0; i < K; ++i) {
         float diff = std::fabs(got[i] - ref[i]);
         if (diff > max_abs) max_abs = diff;
-        // FP16 scale rounding is <= 0.1% relative error (~1e-3 at this scale)
+        // FP16 scale rounding is <= 0.1% relative error
         CHECK(diff <= 2e-3f + 2e-3f * std::fabs(ref[i]), "Q6_K SOA roundtrip matches GGML ref");
     }
+    CHECK(max_abs > 1e-6f, "non-representable Q6_K scales must actually exercise FP16 sub-block rounding");
 
     // Verify all 64 signed 6-bit values [-32..31] survive bit packing & sign-extension bit-identically
     BlockQ6_K exact_blk{};
@@ -690,11 +692,21 @@ void test_spec_policy_stopping_time_exactness() {
     int k2 = pol.choose_k(p_high, 7, /*greedy=*/false, /*adaptive=*/true);
     CHECK(k1 == 1 && k2 == 1, "stop-at-first-peak must ignore confidences after stopping boundary");
 
-    // 2. Verify online EMA calibration adapts to arbitrary hardware timings
+    // 2. Verify online EMA calibration, deterministic-seed isolation, AND stale-arm exploration
     SpecDraftPolicy pol2(/*single_gpu=*/false, /*is_q4_moe=*/true);
-    pol2.observe(4, 0.50f, 3.00f); // fast GPU (e.g. 5090): 3ms at T=4
+    float p_mid[7] = {0.85f, 0.75f, 0.70f, 0.65f, 0.60f, 0.55f, 0.50f};
+    int k_det_before = pol2.choose_k(p_mid, 7, /*greedy=*/false, /*adaptive=*/true, /*deterministic=*/true);
+    pol2.observe(4, 0.50f, 3.00f); // fast GPU: 3ms at T=4
     CHECK(pol2.dr_ms() < 0.60f && pol2.vr_ms(4) < 3.10f && pol2.vr_ms(8) < 5.0f,
           "EMA calibration anchors curve to observed GPU latency");
+    // Spike T=8 to a huge transient outlier, then run 160 steps at T=4:
+    pol2.observe(8, 0.50f, 25.0f);
+    float spiked_v8 = pol2.vr_ms(8);
+    CHECK(spiked_v8 > 8.0f, "transient T=8 spike raises estimate");
+    for (int s = 0; s < 160; ++s) pol2.observe(4, 0.50f, 3.00f);
+    CHECK(pol2.vr_ms(8) < spiked_v8 * 0.80f, "stale-arm exploration decays unvisited inflated T=8 estimate");
+    int k_det_after = pol2.choose_k(p_mid, 7, /*greedy=*/false, /*adaptive=*/true, /*deterministic=*/true);
+    CHECK(k_det_before == k_det_after, "deterministic=true ignores EMA timing jitter");
 
     // 3. 250,000-trial Monte Carlo exactness test for adaptive stopping-time K with
     //    state-dependent p7[j] = max_v q_j(v | d_0..d_{j-1})!
@@ -800,6 +812,42 @@ void test_spec_policy_stopping_time_exactness() {
                 tv, k_hist[1], k_hist[2], k_hist[3]);
     CHECK(k_hist[1] > 0 && (k_hist[2] > 0 || k_hist[3] > 0), "adaptive K actually varies with state");
     CHECK(tv < 0.006, "adaptive stop-at-first-peak 3-token joint TV must be < 0.006 (exact 0-KL!)");
+
+    // 4. Negative control: a BIASED rule that peeks at d[1] to decide K=2 vs K=1 MUST fail TV!
+    {
+        int counts_bad[27] = {};
+        FastRng rng_bad(271828);
+        for (int t = 0; t < M; ++t) {
+            int32_t d[3];
+            DraftDist q[3];
+            q[0] = make_q(q0_p);      d[0] = sample_p(q0_p, rng_bad);
+            q[1] = make_q(q1_p[d[0]]); d[1] = sample_p(q1_p[d[0]], rng_bad);
+            q[2] = make_q(q2_p[d[1]]); d[2] = sample_p(q2_p[d[1]], rng_bad);
+            // Deliberately invalid peeking rule: include d[1] ONLY when d[1] == 0!
+            int K = (d[1] == 0) ? 2 : 1;
+            std::vector<ShardedPosDist> pd(K + 1);
+            pd[0] = d_p0;
+            pd[1] = d_p1[d[0]];
+            if (K >= 2) pd[2] = d_p2[d[1]];
+            auto dec = SpeculativeSampler::verify_stochastic(pd, d, nullptr, K + 1, sp1, rng_bad, q, 0);
+            int y[3];
+            int have = static_cast<int>(dec.accepted_tokens.size());
+            for (int i = 0; i < std::min(3, have); ++i) y[i] = dec.accepted_tokens[i];
+            if (have < 2) y[1] = sample_p(p1[y[0]], rng_bad);
+            if (have < 3) y[2] = sample_p(p2[y[1]], rng_bad);
+            counts_bad[(y[0] * 3 + y[1]) * 3 + y[2]]++;
+        }
+        double tv_bad = 0.0;
+        for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 3; ++b)
+                for (int c = 0; c < 3; ++c) {
+                    double exact = p0[a] * p1[a][b] * p2[b][c];
+                    double emp = double(counts_bad[(a * 3 + b) * 3 + c]) / double(M);
+                    tv_bad += 0.5 * std::fabs(emp - exact);
+                }
+        std::printf("       Negative-control peeking rule joint TV = %.5f (expected > 0.03)\n", tv_bad);
+        CHECK(tv_bad > 0.03, "negative control: peeking at d[1] to pick K must produce measurable bias");
+    }
     std::printf("[PASS] test_spec_policy_stopping_time_exactness\n");
 }
 

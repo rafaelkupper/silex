@@ -299,6 +299,38 @@ void test_kv_reservation_against_max_tokens() {
     std::printf("[PASS] test_kv_reservation_against_max_tokens\n");
 }
 
+void test_kv_hol_bypass_for_small_requests() {
+    // Pool has 16 pages (2048 tokens).
+    // ra takes ~9 pages (max_tokens=1000).
+    // rbig needs ~11 pages (max_tokens=1300) -> does NOT fit beside ra (7 pages left).
+    // rsmall needs ~2 pages (max_tokens=16) -> DOES fit beside ra!
+    // rsmall MUST bypass rbig and run concurrently with ra (no head-of-line blocking),
+    // and then rbig runs cleanly once ra+rsmall drain.
+    FakeEngine eng(2048, 4, 16);
+    std::string pa = write_prompt_file("hol_a", {1, 2, 3, 4});
+    std::string pb = write_prompt_file("hol_big", {5, 6, 7, 8});
+    std::string ps = write_prompt_file("hol_small", {9, 10, 11, 12});
+
+    std::string cmds =
+        "SUBMIT ra 1000 0.0 1.0 0.0 42 1 248046 " + pa + " -\n"
+        "SUBMIT rbig 1300 0.0 1.0 0.0 42 1 248046 " + pb + " -\n"
+        "SUBMIT rsmall 16 0.0 1.0 0.0 42 1 248046 " + ps + " -\n"
+        "QUIT\n";
+    std::string out = run_script_through_loop(eng, cmds);
+    auto pos_done_a = out.find("DONE ra ");
+    auto pos_tok_s  = out.find("TOK rsmall ");
+    auto pos_done_s = out.find("DONE rsmall ");
+    auto pos_tok_b  = out.find("TOK rbig ");
+    auto pos_done_b = out.find("DONE rbig ");
+    CHECK(pos_done_a != std::string::npos && pos_done_s != std::string::npos && pos_done_b != std::string::npos,
+          "all three requests completed");
+    CHECK(pos_tok_s < pos_done_a, "rsmall bypassed rbig and ran concurrently with ra (no HoL blocking)");
+    CHECK(pos_done_a < pos_tok_b, "rbig still waited for ra to release KV reservation");
+    CHECK(eng.ragged_calls >= 1, "ra and rsmall executed together in ragged batch");
+    CHECK(eng.free_kv_pages() == 16 && eng.active_slot_count() == 0, "all KV pages reclaimed");
+    std::printf("[PASS] test_kv_hol_bypass_for_small_requests\n");
+}
+
 void test_ragged_concurrent_and_suffix_recovery() {
     FakeEngine eng(2048, 4, 16);
     std::string pa = write_prompt_file("rga", {10, 11, 12});
@@ -406,6 +438,7 @@ int main() {
     test_oversized_prompt_and_bad_token_id();
     test_kv_admission_backpressure_and_drain();
     test_kv_reservation_against_max_tokens();
+    test_kv_hol_bypass_for_small_requests();
     test_ragged_concurrent_and_suffix_recovery();
     test_mid_decode_single_slot_oom_isolation();
     test_cancel_active_and_queued();

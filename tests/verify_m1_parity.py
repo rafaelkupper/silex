@@ -2,6 +2,7 @@
 """Run 48 teacher-forced top-20 logprob checkpoints + 10 greedy rollouts through test_m1_parity
 and compare directly against reference sim-llamacpp-q8-nospec.sim.json (exact Top-1, KL, JS, greedy match)."""
 
+import datetime
 import difflib
 import json
 import math
@@ -203,7 +204,17 @@ def main():
             our_gen[pid] = tok.decode(gids).strip()
             gen_tps.append(tps)
 
+    git_commit = "unknown"
+    try:
+        git_commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+    except Exception:
+        pass
     report = {
+        "_meta": {
+            "git_commit": git_commit,
+            "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "silex_env": {k: v for k, v in sorted(os.environ.items()) if k.startswith("SILEX_")},
+        },
         "trunk": os.path.basename(cmd[1]),
         "mean_raw_t1_tok_s": round(sum(gen_tps) / len(gen_tps), 2) if gen_tps else 0.0,
         "raw_t1_per_prompt": [round(x, 2) for x in gen_tps],

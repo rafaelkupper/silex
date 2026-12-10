@@ -1,4 +1,7 @@
 #include "kernels_batch.cuh"
+#include "kv_cache.cuh"
+#include "quant_host.hpp"
+#include "quant_soa.cuh"
 #include "sampler.hpp"
 
 #include <algorithm>
@@ -277,6 +280,228 @@ void test_sharded_2gpu_and_per_pos_inv_temp() {
     std::printf("[PASS] test_sharded_2gpu_and_per_pos_inv_temp (T=%d, worst_se_rel=%.2e)\n", T, worst_rel);
 }
 
+// Verify the REAL CUDA k_gemm_q6_k_soa_exact kernel against CPU GGML dequant_q6_k_row
+// using non-FP16-representable scales (exercising actual FP16 sub-block scale rounding!).
+void test_q6k_soa_gpu_kernel_vs_cpu() {
+    constexpr int N = 32;
+    constexpr int K = 2048;
+    constexpr int TB = 4;
+    constexpr int NB256 = K / 256;
+    constexpr int NB32  = K / 32;
+
+    FastRng rng(1357911);
+    std::vector<BlockQ6_K> blocks(size_t(N) * NB256);
+    std::vector<float> w_ref(size_t(N) * K);
+
+    // Non-FP16-representable base scales (0.0033333 * primes) so FP16 rounding is genuinely exercised
+    const float weird_d[4] = {0.0033333f, -0.0071429f, 0.0111111f, -0.0017391f};
+    for (int r = 0; r < N; ++r) {
+        for (int b = 0; b < NB256; ++b) {
+            auto& blk = blocks[size_t(r) * NB256 + b];
+            blk.d = f32_to_fp16_bits_host(weird_d[(r + b) & 3]);
+            for (int i = 0; i < 128; ++i) blk.ql[i] = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+            for (int i = 0; i < 64; ++i)  blk.qh[i] = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+            for (int i = 0; i < 16; ++i)  blk.scales[i] = static_cast<int8_t>(int(rng.next_u64() % 61) - 30);
+        }
+        dequant_q6_k_row(blocks.data() + size_t(r) * NB256, w_ref.data() + size_t(r) * K, K);
+    }
+
+    // Pack via host packer -> upload to GPU MatQ6_K_SOA
+    std::vector<uint8_t>  h_qs(size_t(N) * (K / 2));
+    std::vector<uint2>    h_qh(size_t(N) * NB32);
+    std::vector<uint32_t> h_d2(size_t(N) * NB32);
+    for (int r = 0; r < N; ++r) {
+        pack_q6_k_row_soa(blocks.data() + size_t(r) * NB256, K,
+                          h_qs.data() + size_t(r) * (K / 2),
+                          h_qh.data() + size_t(r) * NB32,
+                          h_d2.data() + size_t(r) * NB32);
+    }
+
+    // Quantized Q8_1 activations [TB, K]
+    std::vector<int8_t> h_xqs(size_t(TB) * K);
+    std::vector<float>  h_xd(size_t(TB) * NB32);
+    std::vector<float>  h_xf(size_t(TB) * K);
+    for (int t = 0; t < TB; ++t) {
+        for (int b = 0; b < NB32; ++b) {
+            float sc = 0.005f + 0.01f * rng.uniform();
+            h_xd[size_t(t) * NB32 + b] = sc;
+            for (int j = 0; j < 32; ++j) {
+                int8_t q = static_cast<int8_t>(int(rng.next_u64() % 255) - 127);
+                h_xqs[size_t(t) * K + b * 32 + j] = q;
+                h_xf[size_t(t) * K + b * 32 + j]  = float(q) * sc;
+            }
+        }
+    }
+
+    uint8_t* d_qs = nullptr; uint2* d_qh = nullptr; half2* d_d2 = nullptr;
+    int8_t* d_xqs = nullptr; float* d_xd = nullptr; float* d_y = nullptr;
+    CUDA_OK(cudaMalloc(&d_qs,  h_qs.size()));
+    CUDA_OK(cudaMalloc(&d_qh,  h_qh.size() * sizeof(uint2)));
+    CUDA_OK(cudaMalloc(&d_d2,  h_d2.size() * sizeof(uint32_t)));
+    CUDA_OK(cudaMalloc(&d_xqs, h_xqs.size()));
+    CUDA_OK(cudaMalloc(&d_xd,  h_xd.size() * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_y,   size_t(TB) * N * sizeof(float)));
+
+    CUDA_OK(cudaMemcpy(d_qs,  h_qs.data(),  h_qs.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_qh,  h_qh.data(),  h_qh.size() * sizeof(uint2), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_d2,  h_d2.data(),  h_d2.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_xqs, h_xqs.data(), h_xqs.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_xd,  h_xd.data(),  h_xd.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    MatQ6_K_SOA W{d_qs, d_qh, d_d2, N, K};
+    k_gemm_q6_k_soa_exact<8, K, TB><<<(N + 7) / 8, 256>>>(W, d_xqs, d_xd, d_y, N);
+    CUDA_OK(cudaDeviceSynchronize());
+
+    std::vector<float> h_y(size_t(TB) * N);
+    CUDA_OK(cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+    // Also compute CPU SOA-dequantized weights so we can verify:
+    //   (a) GPU kernel bit-unpack + q6_sext4 + dp4a matches host SOA ref to pure FP32 precision (~1e-6), AND
+    //   (b) FP16 sub-block scale rounding vs raw GGML dequant_q6_k_row is bounded (< 2e-4 of ||w||*||x||) and non-zero!
+    std::vector<float> w_soa_ref(size_t(N) * K);
+    for (int r = 0; r < N; ++r) {
+        dequant_q6_k_soa_row_host(
+            h_qs.data() + size_t(r) * (K / 2),
+            reinterpret_cast<const uint32_t*>(h_qh.data() + size_t(r) * NB32),
+            h_d2.data() + size_t(r) * NB32,
+            K, w_soa_ref.data() + size_t(r) * K);
+    }
+
+    double max_soa_rel = 0.0, max_ggml_rel = 0.0, max_ggml_abs = 0.0;
+    for (int t = 0; t < TB; ++t) {
+        double x_norm2 = 0.0;
+        for (int k = 0; k < K; ++k) x_norm2 += double(h_xf[size_t(t) * K + k]) * double(h_xf[size_t(t) * K + k]);
+        const double x_norm = std::sqrt(x_norm2);
+        for (int r = 0; r < N; ++r) {
+            double ref_ggml = 0.0, ref_soa = 0.0, w_norm2 = 0.0;
+            for (int k = 0; k < K; ++k) {
+                double wg = double(w_ref[size_t(r) * K + k]);
+                double ws = double(w_soa_ref[size_t(r) * K + k]);
+                double xv = double(h_xf[size_t(t) * K + k]);
+                ref_ggml += wg * xv;
+                ref_soa  += ws * xv;
+                w_norm2  += wg * wg;
+            }
+            const double norm_scale = std::max(1.0, std::sqrt(w_norm2) * x_norm);
+            const double got = double(h_y[size_t(t) * N + r]);
+            const double soa_rel  = std::fabs(got - ref_soa) / norm_scale;
+            const double ggml_abs = std::fabs(got - ref_ggml);
+            const double ggml_rel = ggml_abs / norm_scale;
+            if (soa_rel  > max_soa_rel)  max_soa_rel  = soa_rel;
+            if (ggml_abs > max_ggml_abs) max_ggml_abs = ggml_abs;
+            if (ggml_rel > max_ggml_rel) max_ggml_rel = ggml_rel;
+            CHECK(soa_rel < 1e-5,  "GPU k_gemm_q6_k_soa_exact matches host SOA unpack bit-unpacking to FP32 precision");
+            CHECK(ggml_rel < 2e-4, "GPU k_gemm_q6_k_soa_exact matches raw GGML Q6_K within FP16 scale tolerance");
+        }
+    }
+    CHECK(max_ggml_abs > 1e-4, "non-representable scales genuinely exercise FP16 sub-block rounding");
+
+    cudaFree(d_qs); cudaFree(d_qh); cudaFree(d_d2);
+    cudaFree(d_xqs); cudaFree(d_xd); cudaFree(d_y);
+    std::printf("[PASS] test_q6k_soa_gpu_kernel_vs_cpu (N=%d, K=%d, TB=%d, soa_rel=%.2e, ggml_rel=%.2e, ggml_abs=%.3e)\n",
+                N, K, TB, max_soa_rel, max_ggml_rel, max_ggml_abs);
+}
+
+// Direct GPU verification of 256-token prefill sparse top-512 block selection vs
+// token-by-token 1-tok decode selection (must be 100% bit-identical across all 1,024 sparse queries!).
+void test_prefill_vs_decode_top512_selection() {
+    constexpr int SEQ = 3072; // 12 chunks of 256 tokens; sparse kicks in for pos >= 2048 (1,024 sparse queries)
+    constexpr int CHUNK = 256;
+    constexpr int MAX_PAGES = (SEQ + 127) / 128 + 2;
+    constexpr int MAX_BLKS = MAX_PAGES * kIdxBlocksPerPg;
+
+    FastRng rng(20261210);
+    // Synthetic quantized indexer queries [SEQ, 4, 128] + scales [SEQ, 4, 4] and FP32 indexer keys [SEQ, 128]
+    std::vector<int8_t> h_q_qs(size_t(SEQ) * 512);
+    std::vector<float>  h_q_d(size_t(SEQ) * 16);
+    std::vector<float>  h_k_f32(size_t(SEQ) * 128);
+    for (int t = 0; t < SEQ; ++t) {
+        for (int i = 0; i < 16; ++i) h_q_d[size_t(t) * 16 + i] = 0.01f + 0.02f * rng.uniform();
+        for (int i = 0; i < 512; ++i) h_q_qs[size_t(t) * 512 + i] = static_cast<int8_t>(int(rng.next_u64() % 255) - 127);
+        for (int i = 0; i < 128; ++i) h_k_f32[size_t(t) * 128 + i] = -1.5f + 3.0f * rng.uniform();
+    }
+    std::vector<int32_t> h_ptbl(MAX_PAGES);
+    for (int i = 0; i < MAX_PAGES; ++i) h_ptbl[i] = i;
+
+    int8_t *d_q_qs = nullptr, *d_kpool_qs = nullptr;
+    float  *d_q_d = nullptr, *d_k_f32 = nullptr, *d_ktail = nullptr, *d_scores = nullptr;
+    half   *d_kpool_d = nullptr;
+    int32_t *d_ptbl = nullptr, *d_pos = nullptr, *d_sel = nullptr;
+
+    CUDA_OK(cudaMalloc(&d_q_qs,     h_q_qs.size()));
+    CUDA_OK(cudaMalloc(&d_q_d,      h_q_d.size() * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_k_f32,    h_k_f32.size() * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_ktail,    4 * 128 * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_kpool_qs, size_t(MAX_BLKS) * 128));
+    CUDA_OK(cudaMalloc(&d_kpool_d,  size_t(MAX_BLKS) * 4 * sizeof(half)));
+    CUDA_OK(cudaMalloc(&d_ptbl,     MAX_PAGES * sizeof(int32_t)));
+    CUDA_OK(cudaMalloc(&d_pos,      sizeof(int32_t)));
+    CUDA_OK(cudaMalloc(&d_scores,   size_t(64) * MAX_BLKS * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_sel,      size_t(SEQ) * kIdxTopBlocks * sizeof(int32_t)));
+
+    CUDA_OK(cudaMemcpy(d_q_qs,  h_q_qs.data(),  h_q_qs.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_q_d,   h_q_d.data(),   h_q_d.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_k_f32, h_k_f32.data(), h_k_f32.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_ptbl,  h_ptbl.data(),  h_ptbl.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    auto run_mode = [&](int chunk_sz, bool pre_commit, std::vector<int32_t>& out_sel) {
+        CUDA_OK(cudaMemset(d_ktail,    0, 4 * 128 * sizeof(float)));
+        CUDA_OK(cudaMemset(d_kpool_qs, 0, size_t(MAX_BLKS) * 128));
+        CUDA_OK(cudaMemset(d_kpool_d,  0, size_t(MAX_BLKS) * 4 * sizeof(half)));
+        CUDA_OK(cudaMemset(d_sel,      0, size_t(SEQ) * kIdxTopBlocks * sizeof(int32_t)));
+        for (int pos0 = 0; pos0 < SEQ; pos0 += chunk_sz) {
+            const int T = std::min(chunk_sz, SEQ - pos0);
+            CUDA_OK(cudaMemcpy(d_pos, &pos0, sizeof(int32_t), cudaMemcpyHostToDevice));
+            if (pre_commit) {
+                k_qsa_idx_commit_kpool<<<1, 128>>>(
+                    d_k_f32 + size_t(pos0) * 128, d_ktail, d_kpool_qs, d_kpool_d, d_ptbl, d_pos, 0, T, true);
+            }
+            const int committed_add = pre_commit ? T : 0;
+            for (int qoff = 0; qoff < T; qoff += 64) {
+                const int nq = std::min(64, T - qoff);
+                k_qsa_idx_score_blocks<<<dim3((MAX_BLKS + 255) / 256, (nq + 7) / 8), 256>>>(
+                    d_q_qs + size_t(pos0 + qoff) * 512, d_q_d + size_t(pos0 + qoff) * 16,
+                    d_kpool_qs, d_kpool_d, d_ptbl, d_pos, d_scores, MAX_BLKS, nq, qoff, committed_add);
+                k_qsa_idx_select_top512<<<nq, 512>>>(
+                    d_scores, d_pos, d_sel + size_t(pos0 + qoff) * kIdxTopBlocks, MAX_BLKS, qoff);
+            }
+            if (!pre_commit) {
+                k_qsa_idx_commit_kpool<<<1, 128>>>(
+                    d_k_f32 + size_t(pos0) * 128, d_ktail, d_kpool_qs, d_kpool_d, d_ptbl, d_pos, 0, T, true);
+            }
+        }
+        CUDA_OK(cudaDeviceSynchronize());
+        out_sel.resize(size_t(SEQ) * kIdxTopBlocks);
+        CUDA_OK(cudaMemcpy(out_sel.data(), d_sel, out_sel.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    };
+
+    std::vector<int32_t> sel_decode, sel_prefill_fixed, sel_prefill_old;
+    run_mode(1,     /*pre_commit=*/false, sel_decode);
+    run_mode(CHUNK, /*pre_commit=*/true,  sel_prefill_fixed);
+    run_mode(CHUNK, /*pre_commit=*/false, sel_prefill_old); // negative control (old bug)
+
+    int mismatches_fixed = 0;
+    int mismatches_old   = 0;
+    // Sparse selection activates when (pos >> 2) > 512, i.e., pos >= 2052!
+    for (int pos = 2052; pos < SEQ; ++pos) {
+        const int32_t* ref = sel_decode.data() + size_t(pos) * kIdxTopBlocks;
+        const int32_t* fix = sel_prefill_fixed.data() + size_t(pos) * kIdxTopBlocks;
+        const int32_t* old = sel_prefill_old.data() + size_t(pos) * kIdxTopBlocks;
+        for (int k = 0; k < kIdxTopBlocks; ++k) {
+            if (fix[k] != ref[k]) mismatches_fixed++;
+            if (old[k] != ref[k]) mismatches_old++;
+        }
+    }
+    CHECK(mismatches_fixed == 0, "256-tok prefill top-512 block selection MUST be 100% bit-identical to 1-tok decode");
+    CHECK(mismatches_old > 1000, "negative control: old post-score commit diverges on 256-tok prefill chunks");
+
+    cudaFree(d_q_qs); cudaFree(d_q_d); cudaFree(d_k_f32); cudaFree(d_ktail);
+    cudaFree(d_kpool_qs); cudaFree(d_kpool_d); cudaFree(d_ptbl);
+    cudaFree(d_pos); cudaFree(d_scores); cudaFree(d_sel);
+    std::printf("[PASS] test_prefill_vs_decode_top512_selection (fixed_mismatches=%d / %d, old_bug_mismatches=%d)\n",
+                mismatches_fixed, (SEQ - 2052) * kIdxTopBlocks, mismatches_old);
+}
+
 } // namespace
 
 int main() {
@@ -289,6 +514,8 @@ int main() {
     CUDA_OK(cudaSetDevice(dev_count > 1 ? 1 : 0)); // run on clean GPU 1 when available
     test_full_vocab_uniform_temp();
     test_sharded_2gpu_and_per_pos_inv_temp();
+    test_q6k_soa_gpu_kernel_vs_cpu();
+    test_prefill_vs_decode_top512_selection();
     if (g_failures > 0) {
         std::fprintf(stderr, "\nFAILED: %d check(s) failed\n", g_failures);
         return 1;
