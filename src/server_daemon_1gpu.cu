@@ -43,7 +43,13 @@ int main(int argc, char** argv) {
         else if (a == "--max-seq") max_seq = std::atoi(next().c_str());
         else if (a == "--max-slots") max_slots = std::atoi(next().c_str());
         else if (a == "--gpu-id") gpu_id = std::atoi(next().c_str());
-        else if (a == "--loop-adapter") { (void)next(); }
+        else if (a == "--loop-adapter") {
+            std::string lp = next();
+            if (!lp.empty() && lp != "-") {
+                std::fprintf(stderr, "[daemon-1gpu] ERROR: --loop-adapter is only supported on 2-GPU silex-daemon (got '%s')\n", lp.c_str());
+                return 1;
+            }
+        }
     }
     if (trunk_path.empty() || ple_path.empty()) {
         std::fprintf(stderr, "Usage: %s --trunk <iq4xs.gguf> --ple <ple.gguf> [--gpu-id 0] [--max-slots 16] [options]\n", argv[0]);

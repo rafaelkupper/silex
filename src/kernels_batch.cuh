@@ -1313,11 +1313,13 @@ static __global__ void k_logits_stats_and_topk(
     float*   __restrict__ out_sum_exp,        // [T] (sum of exp((l - max)*inv_temp))
     float*   __restrict__ out_draft_logit,    // [T] (-1e30 if not on this shard)
     float*   __restrict__ out_topk_val,       // [T, kSampleTopK]
-    int32_t* __restrict__ out_topk_idx        // [T, kSampleTopK]
+    int32_t* __restrict__ out_topk_idx,       // [T, kSampleTopK]
+    const float* __restrict__ inv_temps = nullptr // optional [T] per-slot inv_temp override
 ) {
     const int t   = blockIdx.x;
     const int tid = threadIdx.x;
     const float* lg = logits + size_t(t) * N_local;
+    const float it = (inv_temps != nullptr) ? inv_temps[t] : inv_temp;
 
     // 1. Exact local max
     float lm = -1e30f;
@@ -1331,9 +1333,9 @@ static __global__ void k_logits_stats_and_topk(
     }
     const float gmax = s_red[0];
 
-    // 2. Exact local sum_exp at temperature
+    // 2. Exact local sum_exp at per-slot temperature
     float lse = 0.0f;
-    for (int i = tid; i < N_local; i += 256) lse += expf((lg[i] - gmax) * inv_temp);
+    for (int i = tid; i < N_local; i += 256) lse += expf((lg[i] - gmax) * it);
     s_red[tid] = lse;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {

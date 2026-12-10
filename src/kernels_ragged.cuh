@@ -22,8 +22,9 @@ struct RaggedSlotDesc {
 };
 
 struct alignas(16) RaggedBatchPacket {
-    int32_t B; // active slots (1..8)
+    int32_t B; // active slots (1..16)
     int32_t pad[3];
+    float inv_temp[kMaxBatchSlots];
     RaggedSlotDesc slots[kMaxBatchSlots];
     float emb[kMaxBatchSlots * 2048];
     float ple[kMaxBatchSlots * 2048];

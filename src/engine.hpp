@@ -38,7 +38,8 @@ struct RankStateGPU {
     cudaGraphExec_t graph_verify16      = nullptr;
     cudaGraphExec_t graph_prefill256 = nullptr;
     cudaGraphExec_t graph_commit[8]  = {}; // n_commit = 1..8 on copy_s (overlapped with DFlash2!)
-    cudaGraphExec_t graph_ragged[kMaxBatchSlots + 1] = {}; // lazy-captured B=1..16 greedy ragged CUDA Graphs!
+    cudaGraphExec_t graph_ragged[kMaxBatchSlots + 1]       = {}; // lazy-captured B=1..16 greedy ragged CUDA Graphs!
+    cudaGraphExec_t graph_ragged_stoch[kMaxBatchSlots + 1] = {}; // lazy-captured B=1..16 stochastic ragged (WRITE_LOGITS=true)!
 
     // Device copy of per-step input packet (T=1), batch packet (T=1..256), & ragged packet (B=1..8)
     StepInputPacket*   d_pkt   = nullptr;
@@ -295,6 +296,7 @@ public:
     bool decode_slots_ragged(const int* sids, const int32_t* toks, int B,
                              const SamplingParams* sps, FastRng* rngs,
                              int32_t* out_next_toks);
+    void resync_slot0_suffix(int32_t anchor);
 
     int  seq_pos() const { return pos_; }
     int  slot_pos(int sid) const { return slots_[sid].pos; }
@@ -309,7 +311,7 @@ private:
     void record_batch_rank(int r, int T, bool commit_immediately, bool compute_logits,
                            bool need_sampling_stats, const int32_t* draft_ids_for_stats,
                            float inv_temp, bool capture_taps, bool force_write_logits = false);
-    void record_ragged_rank(int r, int B, bool need_sampling_stats, float inv_temp);
+    void record_ragged_rank(int r, int B, bool need_sampling_stats, float inv_temp, bool force_write_logits = false);
     void capture_graphs();
 
     // Internal batched forward pass (commit_immediately = true for prefill, false for speculative verify!)

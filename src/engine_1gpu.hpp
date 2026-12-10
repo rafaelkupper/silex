@@ -137,6 +137,7 @@ struct Ragged1GPUSlotDesc {
 struct alignas(16) Ragged1GPUPacket {
     int32_t B;
     int32_t pad[3];
+    float inv_temp[kMaxBatchSlots1GPU];
     Ragged1GPUSlotDesc slots[kMaxBatchSlots1GPU];
     float emb[kMaxBatchSlots1GPU * 2048];
     float ple[kMaxBatchSlots1GPU * 2048];
@@ -194,6 +195,7 @@ public:
         const int* sids, const int32_t* toks, int B,
         const SamplingParams* sps, FastRng* rngs,
         int32_t* out_next_toks);
+    void resync_slot0_suffix(int32_t anchor);
 
     std::vector<int32_t> generate_speculative(
         const std::vector<int32_t>& prompt,
@@ -224,7 +226,7 @@ private:
     void commit_batch(int n_commit, bool sync = true);
     void capture_graphs();
     void bind_slot_as_active(int sid);
-    void record_ragged(int B, bool need_sampling_stats, float inv_temp);
+    void record_ragged(int B, bool need_sampling_stats, float inv_temp, bool force_write_logits = false);
 
     Qwen4Model1GPU* model_ = nullptr;
     int  dev_id_ = 1;
@@ -251,10 +253,13 @@ private:
     cudaGraphExec_t g_v4_  = nullptr;
     cudaGraphExec_t g_v6_  = nullptr;
     cudaGraphExec_t g_v8_  = nullptr;
+    cudaGraphExec_t g_v4_stoch_ = nullptr; // T=4 verify with logits materialized (stochastic sampling)
+    cudaGraphExec_t g_v6_stoch_ = nullptr; // T=6 verify with logits materialized (stochastic sampling)
     cudaGraphExec_t g_v8_stoch_ = nullptr; // T=8 verify with logits materialized (stochastic sampling)
     cudaGraphExec_t g_v16_ = nullptr;
     cudaGraphExec_t g_commit_[9] = {}; // CUDA-graphed commit_batch for n_commit = 1..8!
-    cudaGraphExec_t g_ragged_[kMaxBatchSlots1GPU + 1] = {}; // lazy-captured B=1..16 greedy ragged graphs!
+    cudaGraphExec_t g_ragged_[kMaxBatchSlots1GPU + 1]       = {}; // lazy-captured B=1..16 greedy ragged graphs!
+    cudaGraphExec_t g_ragged_stoch_[kMaxBatchSlots1GPU + 1] = {}; // lazy-captured B=1..16 stochastic ragged graphs!
 
     DFlash2Drafter dflash2_;
     SuffixDrafter  suffix_;

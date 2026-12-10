@@ -29,6 +29,10 @@ struct DaemonPendingReq {
     int32_t eos_id = 248046;
     std::string ids_path;
     std::string sve_path;
+    bool files_loaded = false;
+    std::vector<int32_t> prompt_ids;
+    std::vector<float> img_embs;
+    int n_img = 0;
 };
 
 template <typename StatsT>
@@ -42,6 +46,7 @@ struct DaemonActiveReq {
     int32_t eos_id = 248046;
     int32_t anchor = -1;
     bool switched_to_ragged = false;
+    bool suffix_dirty = false;
     bool errored = false;
     SamplingParams sp;
     FastRng rng{42};
@@ -117,7 +122,7 @@ inline bool is_stop_tok(int32_t tok, int32_t eos_id) {
 //                               const float* img, int n_img, const SamplingParams& sp,
 //                               FastRng& rng, bool& out_of_kv);
 template <typename Engine, typename Traits>
-void run_daemon_loop(Engine& engine) {
+void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = stdout) {
     using StatsT = typename Traits::Stats;
     using ActiveReq = DaemonActiveReq<StatsT>;
 
@@ -129,7 +134,7 @@ void run_daemon_loop(Engine& engine) {
 
     std::thread stdin_thread([&]() {
         std::string line;
-        while (std::getline(std::cin, line)) {
+        while (std::getline(in, line)) {
             if (line.empty()) continue;
             if (line == "QUIT") {
                 quit.store(true);
@@ -145,7 +150,7 @@ void run_daemon_loop(Engine& engine) {
                     cancelled_rids.insert(rid);
                     for (auto it = pending.begin(); it != pending.end(); ) {
                         if (it->rid == rid) {
-                            if (!it->ids_path.empty()) std::remove(it->ids_path.c_str());
+                            if (!it->files_loaded && !it->ids_path.empty()) std::remove(it->ids_path.c_str());
                             it = pending.erase(it);
                         } else {
                             ++it;
@@ -163,6 +168,8 @@ void run_daemon_loop(Engine& engine) {
                     >> req.sp.temperature >> req.sp.top_p >> req.sp.min_p
                     >> req.sp.seed >> req.loop_passes >> req.eos_id
                     >> req.ids_path >> req.sve_path;
+                int top_k = 0;
+                if (iss >> top_k) req.sp.top_k = top_k;
                 if (!req.rid.empty()) {
                     std::lock_guard<std::mutex> lk(q_mtx);
                     pending.push_back(std::move(req));
@@ -180,20 +187,20 @@ void run_daemon_loop(Engine& engine) {
         double dec_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - r.t_decode0).count();
         double tok_s = (r.generated > 0 && dec_ms > 0.0) ? (1000.0 * r.generated / dec_ms) : 0.0;
-        std::printf(
+        std::fprintf(out,
             "DONE %s {\"prompt_tokens\":%d,\"generated_tokens\":%d,\"prefill_ms\":%.2f,"
             "\"decode_ms\":%.2f,\"tok_s\":%.2f,\"loop_passes\":%d,\"mode\":\"%s\","
             "\"dflash2_steps\":%d,\"suffix_steps\":%d,\"draft_accepted\":%d,\"draft_proposed\":%d}\n",
             r.rid.c_str(), r.prompt_tokens, r.generated, r.prefill_ms, dec_ms, tok_s,
             r.loop_passes, mode,
             r.stats.dflash2_steps, r.stats.suffix_steps, r.stats.draft_accepted, r.stats.draft_proposed);
-        std::fflush(stdout);
+        std::fflush(out);
         engine.free_slot(r.sid);
     };
 
     auto fail_req = [&](ActiveReq& r, const char* msg) {
-        std::printf("ERR %s %s\n", r.rid.c_str(), msg);
-        std::fflush(stdout);
+        std::fprintf(out, "ERR %s %s\n", r.rid.c_str(), msg);
+        std::fflush(out);
         engine.free_slot(r.sid);
     };
 
@@ -227,7 +234,7 @@ void run_daemon_loop(Engine& engine) {
             }
         }
 
-        // 2. Admit queued requests into free slots (up to max_slots)
+        // 2. Admit queued requests into free slots (up to max_slots), with KV headroom backpressure
         while (true) {
             reap_cancelled();
             if (static_cast<int>(active.size()) >= engine.max_slots()) break;
@@ -245,25 +252,50 @@ void run_daemon_loop(Engine& engine) {
                 }
             }
             if (was_cancelled) {
-                if (!pr.ids_path.empty()) std::remove(pr.ids_path.c_str());
+                if (!pr.files_loaded && !pr.ids_path.empty()) std::remove(pr.ids_path.c_str());
                 continue;
             }
 
-            std::vector<int32_t> prompt_ids;
-            std::vector<float> img_embs;
-            int n_img = 0;
-            std::string rerr;
-            if (!read_ids_file(pr.ids_path, prompt_ids, rerr) ||
-                !read_sve1_file(pr.sve_path, img_embs, n_img, rerr)) {
-                std::printf("ERR %s %s\n", pr.rid.c_str(), rerr.c_str());
-                std::fflush(stdout);
+            if (!pr.files_loaded) {
+                std::string rerr;
+                if (!read_ids_file(pr.ids_path, pr.prompt_ids, rerr) ||
+                    !read_sve1_file(pr.sve_path, pr.img_embs, pr.n_img, rerr)) {
+                    std::fprintf(out, "ERR %s %s\n", pr.rid.c_str(), rerr.c_str());
+                    std::fflush(out);
+                    continue;
+                }
+                pr.files_loaded = true;
+            }
+
+            // Hard reject prompts that can never fit max_seq (mapped to HTTP 400 by server.py)
+            const int prompt_len = static_cast<int>(pr.prompt_ids.size());
+            if (prompt_len <= 0 || prompt_len + Traits::kMaxVerifyT + 64 > engine.max_seq()) {
+                std::fprintf(out, "ERR %s invalid prompt: exceeds max_seq (%d tokens, max_seq=%d)\n",
+                             pr.rid.c_str(), prompt_len, engine.max_seq());
+                std::fflush(out);
+                continue;
+            }
+
+            // KV page admission reservation: if active requests are running and free KV pages cannot
+            // cover this request's prompt + decode headroom, defer in pending instead of causing OOM!
+            const int prompt_pages  = (prompt_len + Traits::kMaxVerifyT + 64 + 127) / 128;
+            const int headroom_toks = std::min(std::max(1, pr.max_tokens), 512);
+            const int reserve_pages = std::max(prompt_pages, (prompt_len + headroom_toks + 127) / 128);
+            if (!active.empty() && engine.free_kv_pages() < reserve_pages) {
+                std::lock_guard<std::mutex> lk(q_mtx);
+                pending.push_front(std::move(pr));
+                break;
+            }
+            if (active.empty() && engine.free_kv_pages() < prompt_pages) {
+                std::fprintf(out, "ERR %s KV cache pool exhausted during prefill\n", pr.rid.c_str());
+                std::fflush(out);
                 continue;
             }
 
             int sid = Traits::alloc_slot(engine, pr.loop_passes);
             if (sid < 0) {
-                std::printf("ERR %s no free slots available\n", pr.rid.c_str());
-                std::fflush(stdout);
+                std::fprintf(out, "ERR %s no free slots available\n", pr.rid.c_str());
+                std::fflush(out);
                 continue;
             }
 
@@ -271,7 +303,7 @@ void run_daemon_loop(Engine& engine) {
             ar.rid = pr.rid;
             ar.sid = sid;
             ar.max_tokens = std::max(1, pr.max_tokens);
-            ar.prompt_tokens = static_cast<int>(prompt_ids.size());
+            ar.prompt_tokens = prompt_len;
             ar.loop_passes = (pr.loop_passes >= 2 && Traits::has_loop(engine)) ? 2 : 1;
             ar.eos_id = pr.eos_id;
             ar.sp = pr.sp;
@@ -280,8 +312,8 @@ void run_daemon_loop(Engine& engine) {
             auto tp0 = std::chrono::steady_clock::now();
             bool out_of_kv = false;
             int32_t first_tok = Traits::prefill_slot(
-                engine, sid, prompt_ids.data(), static_cast<int>(prompt_ids.size()),
-                n_img > 0 ? img_embs.data() : nullptr, n_img,
+                engine, sid, pr.prompt_ids.data(), prompt_len,
+                pr.n_img > 0 ? pr.img_embs.data() : nullptr, pr.n_img,
                 ar.sp, ar.rng, out_of_kv);
             ar.prefill_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tp0).count();
@@ -297,8 +329,8 @@ void run_daemon_loop(Engine& engine) {
             }
             ar.anchor = first_tok;
             ar.generated = 1;
-            std::printf("TOK %s %d\n", ar.rid.c_str(), ar.anchor);
-            std::fflush(stdout);
+            std::fprintf(out, "TOK %s %d\n", ar.rid.c_str(), ar.anchor);
+            std::fflush(out);
             if (ar.generated >= ar.max_tokens) {
                 finish_req(ar, "single_tok");
                 continue;
@@ -310,12 +342,19 @@ void run_daemon_loop(Engine& engine) {
         if (active.empty()) continue;
 
         // 3. Fast single-stream speculative path (Wide-64 Suffix + DFlash2 + CUDA Graphs)
-        if (active.size() == 1 && active[0].sid == 0 && active[0].loop_passes == 1 && !active[0].switched_to_ragged) {
+        // Even after returning from ragged to B=1 on slot 0, recover Wide-64 suffix speculation!
+        if (active.size() == 1 && active[0].sid == 0 && active[0].loop_passes == 1) {
             auto& req = active[0];
+            if (req.suffix_dirty) {
+                engine.resync_slot0_suffix(req.anchor);
+                req.suffix_dirty = false;
+            }
+            const bool use_df2 = !req.switched_to_ragged && engine.has_dflash2();
+            const char* mode_tag = req.switched_to_ragged ? "spec_suffix" : "spec";
             int rem = req.max_tokens - req.generated;
             int max_k = std::min(Traits::kMaxVerifyT - 1, rem);
             if (engine.slot_pos(0) + Traits::kMaxVerifyT >= engine.max_seq()) {
-                finish_req(req, "spec");
+                finish_req(req, mode_tag);
                 active.clear();
                 continue;
             }
@@ -325,7 +364,7 @@ void run_daemon_loop(Engine& engine) {
                 continue;
             }
             auto emitted = engine.step_slot0_speculative(
-                req.anchor, max_k, req.sp, req.rng, engine.has_dflash2(), /*use_suffix=*/true, &req.stats);
+                req.anchor, max_k, req.sp, req.rng, use_df2, /*use_suffix=*/true, &req.stats);
             if (emitted.empty()) {
                 fail_req(req, "KV cache pool exhausted during speculative step");
                 active.clear();
@@ -336,12 +375,12 @@ void run_daemon_loop(Engine& engine) {
                 if (is_stop_tok(tok, req.eos_id)) { done = true; break; }
                 req.generated++;
                 req.anchor = tok;
-                std::printf("TOK %s %d\n", req.rid.c_str(), tok);
+                std::fprintf(out, "TOK %s %d\n", req.rid.c_str(), tok);
                 if (req.generated >= req.max_tokens) { done = true; break; }
             }
-            std::fflush(stdout);
+            std::fflush(out);
             if (done) {
-                finish_req(req, "spec");
+                finish_req(req, mode_tag);
                 active.clear();
             }
             continue;
@@ -349,7 +388,10 @@ void run_daemon_loop(Engine& engine) {
 
         // 4. Ragged continuous batching decode step (grouped by loop_passes = 1 vs 2)
         if (active.size() >= 2) {
-            for (auto& r : active) r.switched_to_ragged = true;
+            for (auto& r : active) {
+                r.switched_to_ragged = true;
+                r.suffix_dirty = true;
+            }
         }
         const int max_lp = Traits::has_loop(engine) ? 2 : 1;
         for (int lp = 1; lp <= max_lp; ++lp) {
@@ -394,10 +436,10 @@ void run_daemon_loop(Engine& engine) {
                 } else {
                     req.anchor = nt;
                     req.generated++;
-                    std::printf("TOK %s %d\n", req.rid.c_str(), nt);
+                    std::fprintf(out, "TOK %s %d\n", req.rid.c_str(), nt);
                 }
             }
-            std::fflush(stdout);
+            std::fflush(out);
         }
 
         // 5. Reap errored & finished requests and free their KV pages immediately!
