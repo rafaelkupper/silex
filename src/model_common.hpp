@@ -65,17 +65,31 @@ inline bool unpack_gguf_rows_to_soa_q8_checked(
               " must be a positive multiple of 32 for tensor " + t->name;
         return false;
     }
-    const size_t nb32 = size_t(cols / 32);
-    if (t->type == GgmlType::Q8_0) {
-        const BlockQ8_0* src = reinterpret_cast<const BlockQ8_0*>(t->data) + start_row * nb32;
-        unpack_q8_0_blocks_to_soa(src, n_rows * nb32, dst_qs, dst_d);
-        return true;
-    }
     if (!is_supported_q8_source_type(t->type)) {
         auto info = ggml_type_info(t->type);
         err = "Unsupported GgmlType (" + std::string(info.name) + ", id=" +
               std::to_string(uint32_t(t->type)) + ") for tensor '" + t->name + "'";
         return false;
+    }
+    const auto tinfo = ggml_type_info(t->type);
+    if (tinfo.block_size == 0 || (uint64_t(cols) % tinfo.block_size) != 0) {
+        err = "unpack_gguf_rows_to_soa_q8: cols=" + std::to_string(cols) +
+              " misaligned with block_size for tensor " + t->name;
+        return false;
+    }
+    const uint64_t row_bytes = (uint64_t(cols) / tinfo.block_size) * uint64_t(tinfo.type_size);
+    const uint64_t end_row   = uint64_t(start_row) + uint64_t(n_rows);
+    if (end_row < uint64_t(start_row) || row_bytes == 0 || end_row > t->nbytes / row_bytes) {
+        err = "unpack_gguf_rows_to_soa_q8: tensor '" + t->name + "' too small (" +
+              std::to_string(t->nbytes) + " bytes) for rows [" + std::to_string(start_row) +
+              ", " + std::to_string(end_row) + ") x " + std::to_string(cols);
+        return false;
+    }
+    const size_t nb32 = size_t(cols / 32);
+    if (t->type == GgmlType::Q8_0) {
+        const BlockQ8_0* src = reinterpret_cast<const BlockQ8_0*>(t->data) + start_row * nb32;
+        unpack_q8_0_blocks_to_soa(src, n_rows * nb32, dst_qs, dst_d);
+        return true;
     }
     const bool is_kquant = (t->type == GgmlType::Q4_K || t->type == GgmlType::Q5_K ||
                             t->type == GgmlType::Q6_K || t->type == GgmlType::IQ4_XS);
@@ -152,6 +166,31 @@ inline const GgufTensor* require_gguf_tensor(
         return nullptr;
     }
     return t;
+}
+
+// Validate a raw GGUF tensor's byte size (and optional dtype) before memcpy/reinterpret_cast.
+inline bool check_gguf_tensor_bytes(
+    const GgufTensor* t,
+    uint64_t expected_bytes,
+    std::string& err,
+    GgmlType* expected_type = nullptr
+) {
+    if (!t || !t->data) {
+        err = "null GGUF tensor";
+        return false;
+    }
+    if (expected_type && t->type != *expected_type) {
+        err = "Tensor '" + t->name + "' dtype mismatch: got " +
+              std::string(ggml_type_info(t->type).name) + ", expected " +
+              std::string(ggml_type_info(*expected_type).name);
+        return false;
+    }
+    if (t->nbytes < expected_bytes) {
+        err = "Tensor '" + t->name + "' size too small: got " + std::to_string(t->nbytes) +
+              " bytes, expected >= " + std::to_string(expected_bytes);
+        return false;
+    }
+    return true;
 }
 
 // Range-checked host token embedding lookup (0 <= tok < vocab_size).

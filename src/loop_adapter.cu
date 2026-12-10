@@ -59,20 +59,22 @@ bool parse_safetensors_header(const std::string& hdr, std::unordered_map<std::st
         if (pos >= hdr.size() || hdr[pos] != ':') return false;
         pos++;
         skip_ws();
-        if (hdr[pos] != '{') return false;
+        if (pos >= hdr.size() || hdr[pos] != '{') return false;
         size_t depth = 1;
         size_t obj_start = pos++;
         while (pos < hdr.size() && depth > 0) {
             if (hdr[pos] == '"') {
                 pos++;
                 while (pos < hdr.size() && hdr[pos] != '"') {
-                    if (hdr[pos] == '\\') pos++;
+                    if (hdr[pos] == '\\' && pos + 1 < hdr.size()) pos++;
                     pos++;
                 }
+                if (pos >= hdr.size()) return false;
             } else if (hdr[pos] == '{') depth++;
             else if (hdr[pos] == '}') depth--;
             pos++;
         }
+        if (depth != 0) return false;
         size_t obj_end = pos;
         if (key != "__metadata__") {
             std::string sub = hdr.substr(obj_start, obj_end - obj_start);
@@ -80,19 +82,22 @@ bool parse_safetensors_header(const std::string& hdr, std::unordered_map<std::st
             auto dt_p = sub.find("\"dtype\"");
             if (dt_p != std::string::npos) {
                 auto q1 = sub.find('"', dt_p + 7);
-                auto q2 = sub.find('"', q1 + 1);
+                auto q2 = (q1 != std::string::npos) ? sub.find('"', q1 + 1) : std::string::npos;
                 if (q1 != std::string::npos && q2 != std::string::npos) t.dtype = sub.substr(q1 + 1, q2 - q1 - 1);
             }
             auto off_p = sub.find("\"data_offsets\"");
-            if (off_p != std::string::npos) {
-                auto lb = sub.find('[', off_p);
-                auto cm = sub.find(',', lb);
-                auto rb = sub.find(']', cm);
-                if (lb != std::string::npos && cm != std::string::npos && rb != std::string::npos) {
-                    t.lo = std::stoull(sub.substr(lb + 1, cm - lb - 1));
-                    t.hi = std::stoull(sub.substr(cm + 1, rb - cm - 1));
-                }
+            if (off_p == std::string::npos) return false;
+            auto lb = sub.find('[', off_p);
+            auto cm = (lb != std::string::npos) ? sub.find(',', lb) : std::string::npos;
+            auto rb = (cm != std::string::npos) ? sub.find(']', cm) : std::string::npos;
+            if (lb == std::string::npos || cm == std::string::npos || rb == std::string::npos) return false;
+            try {
+                t.lo = std::stoull(sub.substr(lb + 1, cm - lb - 1));
+                t.hi = std::stoull(sub.substr(cm + 1, rb - cm - 1));
+            } catch (const std::exception&) {
+                return false;
             }
+            if (t.hi < t.lo) return false;
             out[key] = t;
         }
         skip_ws();
@@ -236,25 +241,34 @@ static __global__ void k_loop_mixer_up_add(
 } // namespace
 
 bool LoopAdapter::load(const std::string& path, int n_gpus, std::string& err) {
+    if (n_gpus < 1 || n_gpus > 2) { err = "LoopAdapter supports 1 or 2 GPUs"; return false; }
     auto t0 = std::chrono::steady_clock::now();
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) { err = "LoopAdapter open failed: " + path; return false; }
     struct stat st{};
-    if (::fstat(fd, &st) != 0) { ::close(fd); err = "fstat failed"; return false; }
+    if (::fstat(fd, &st) != 0 || st.st_size < 8) { ::close(fd); err = "fstat failed or safetensors file too small"; return false; }
     size_t sz = static_cast<size_t>(st.st_size);
     void* p = ::mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
     if (p == MAP_FAILED) { ::close(fd); err = "mmap failed"; return false; }
+    auto unmap_and_close = [&]() { ::munmap(p, sz); ::close(fd); };
     const uint8_t* base = static_cast<const uint8_t*>(p);
 
     uint64_t hlen = 0;
     std::memcpy(&hlen, base, 8);
-    if (8 + hlen > sz) { ::munmap(p, sz); ::close(fd); err = "corrupt safetensors header"; return false; }
-    std::string hdr(reinterpret_cast<const char*>(base + 8), hlen);
+    if (hlen > (16ULL << 20) || 8ULL + hlen > sz) {
+        unmap_and_close();
+        err = "corrupt safetensors header";
+        return false;
+    }
+    std::string hdr(reinterpret_cast<const char*>(base + 8), static_cast<size_t>(hlen));
     const uint8_t* data = base + 8 + hlen;
+    const size_t data_size = sz - 8 - static_cast<size_t>(hlen);
 
     std::unordered_map<std::string, StTensor> tensors;
     if (!parse_safetensors_header(hdr, tensors)) {
-        ::munmap(p, sz); ::close(fd); err = "failed parsing safetensors JSON"; return false;
+        unmap_and_close();
+        err = "failed parsing safetensors JSON";
+        return false;
     }
 
     auto align256 = [](size_t x) { return (x + 255) & ~size_t(255); };
@@ -262,46 +276,64 @@ bool LoopAdapter::load(const std::string& path, int n_gpus, std::string& err) {
     std::vector<Item> items;
     size_t total_bytes = 0;
 
-    auto req_h = [&](const std::string& name, const half** dst0, const half** dst1) -> bool {
+    auto req_h = [&](const std::string& name, size_t exp_elems, const half** dst0, const half** dst1) -> bool {
         auto it = tensors.find(name);
         if (it == tensors.end()) { err = "LoopAdapter missing tensor: " + name; return false; }
-        size_t n_elems = (it->second.hi - it->second.lo) / 2;
+        if (it->second.lo > it->second.hi || it->second.hi > data_size) {
+            err = "LoopAdapter tensor out of bounds: " + name;
+            return false;
+        }
+        if (it->second.dtype != "BF16") {
+            err = "LoopAdapter tensor '" + name + "' expected BF16, got " + it->second.dtype;
+            return false;
+        }
+        size_t nbytes = it->second.hi - it->second.lo;
+        if (nbytes != exp_elems * 2) {
+            err = "LoopAdapter tensor '" + name + "' size mismatch: got " + std::to_string(nbytes) +
+                  ", expected " + std::to_string(exp_elems * 2);
+            return false;
+        }
         size_t off = align256(total_bytes);
-        total_bytes = off + n_elems * sizeof(half);
-        items.push_back({&it->second, {dst0, dst1}, off, n_elems});
+        total_bytes = off + exp_elems * sizeof(half);
+        items.push_back({&it->second, {dst0, dst1}, off, exp_elems});
         return true;
     };
 
     for (int i = 0; i < 16; ++i) {
         std::string ls = std::to_string(kCoreStart + i);
-        if (!req_h("core_lora.pass_1." + ls + ".attn_a.weight", &gpu_[0].core_p1_attn[i].a, &gpu_[1].core_p1_attn[i].a)) return false;
-        if (!req_h("core_lora.pass_1." + ls + ".attn_b.weight", &gpu_[0].core_p1_attn[i].b, &gpu_[1].core_p1_attn[i].b)) return false;
-        if (!req_h("core_lora.pass_1." + ls + ".mlp_a.weight",  &gpu_[0].core_p1_mlp[i].a,  &gpu_[1].core_p1_mlp[i].a))  return false;
-        if (!req_h("core_lora.pass_1." + ls + ".mlp_b.weight",  &gpu_[0].core_p1_mlp[i].b,  &gpu_[1].core_p1_mlp[i].b))  return false;
-        if (!req_h("core_lora.pass_2." + ls + ".attn_a.weight", &gpu_[0].core_p2_attn[i].a, &gpu_[1].core_p2_attn[i].a)) return false;
-        if (!req_h("core_lora.pass_2." + ls + ".attn_b.weight", &gpu_[0].core_p2_attn[i].b, &gpu_[1].core_p2_attn[i].b)) return false;
-        if (!req_h("core_lora.pass_2." + ls + ".mlp_a.weight",  &gpu_[0].core_p2_mlp[i].a,  &gpu_[1].core_p2_mlp[i].a))  return false;
-        if (!req_h("core_lora.pass_2." + ls + ".mlp_b.weight",  &gpu_[0].core_p2_mlp[i].b,  &gpu_[1].core_p2_mlp[i].b))  return false;
-        if (!req_h("mixers." + ls + ".norm.weight",  &gpu_[0].mixers[i].norm,  &gpu_[1].mixers[i].norm))  return false;
-        if (!req_h("mixers." + ls + ".mix_a.weight", &gpu_[0].mixers[i].mix_a, &gpu_[1].mixers[i].mix_a)) return false;
-        if (!req_h("mixers." + ls + ".mix_b.weight", &gpu_[0].mixers[i].mix_b, &gpu_[1].mixers[i].mix_b)) return false;
-        if (!req_h("mixers." + ls + ".gate.weight",  &gpu_[0].mixers[i].gate,  &gpu_[1].mixers[i].gate))  return false;
+        if (!req_h("core_lora.pass_1." + ls + ".attn_a.weight", kRankLora * 2048ULL, &gpu_[0].core_p1_attn[i].a, &gpu_[1].core_p1_attn[i].a)) { unmap_and_close(); return false; }
+        if (!req_h("core_lora.pass_1." + ls + ".attn_b.weight", 2048ULL * kRankLora, &gpu_[0].core_p1_attn[i].b, &gpu_[1].core_p1_attn[i].b)) { unmap_and_close(); return false; }
+        if (!req_h("core_lora.pass_1." + ls + ".mlp_a.weight",  kRankLora * 2048ULL, &gpu_[0].core_p1_mlp[i].a,  &gpu_[1].core_p1_mlp[i].a))  { unmap_and_close(); return false; }
+        if (!req_h("core_lora.pass_1." + ls + ".mlp_b.weight",  2048ULL * kRankLora, &gpu_[0].core_p1_mlp[i].b,  &gpu_[1].core_p1_mlp[i].b))  { unmap_and_close(); return false; }
+        if (!req_h("core_lora.pass_2." + ls + ".attn_a.weight", kRankLora * 2048ULL, &gpu_[0].core_p2_attn[i].a, &gpu_[1].core_p2_attn[i].a)) { unmap_and_close(); return false; }
+        if (!req_h("core_lora.pass_2." + ls + ".attn_b.weight", 2048ULL * kRankLora, &gpu_[0].core_p2_attn[i].b, &gpu_[1].core_p2_attn[i].b)) { unmap_and_close(); return false; }
+        if (!req_h("core_lora.pass_2." + ls + ".mlp_a.weight",  kRankLora * 2048ULL, &gpu_[0].core_p2_mlp[i].a,  &gpu_[1].core_p2_mlp[i].a))  { unmap_and_close(); return false; }
+        if (!req_h("core_lora.pass_2." + ls + ".mlp_b.weight",  2048ULL * kRankLora, &gpu_[0].core_p2_mlp[i].b,  &gpu_[1].core_p2_mlp[i].b))  { unmap_and_close(); return false; }
+        if (!req_h("mixers." + ls + ".norm.weight",  8192ULL,           &gpu_[0].mixers[i].norm,  &gpu_[1].mixers[i].norm))  { unmap_and_close(); return false; }
+        if (!req_h("mixers." + ls + ".mix_a.weight", kRankMix * 8192ULL,&gpu_[0].mixers[i].mix_a, &gpu_[1].mixers[i].mix_a)) { unmap_and_close(); return false; }
+        if (!req_h("mixers." + ls + ".mix_b.weight", 8192ULL * kRankMix,&gpu_[0].mixers[i].mix_b, &gpu_[1].mixers[i].mix_b)) { unmap_and_close(); return false; }
+        if (!req_h("mixers." + ls + ".gate.weight",  8192ULL,           &gpu_[0].mixers[i].gate,  &gpu_[1].mixers[i].gate))  { unmap_and_close(); return false; }
     }
     for (int i = 0; i < 12; ++i) {
         std::string ls = std::to_string(kCodaStart + i);
-        if (!req_h("coda_lora.compact."   + ls + ".attn_a.weight", &gpu_[0].coda_compact_attn[i].a, &gpu_[1].coda_compact_attn[i].a)) return false;
-        if (!req_h("coda_lora.compact."   + ls + ".attn_b.weight", &gpu_[0].coda_compact_attn[i].b, &gpu_[1].coda_compact_attn[i].b)) return false;
-        if (!req_h("coda_lora.compact."   + ls + ".mlp_a.weight",  &gpu_[0].coda_compact_mlp[i].a,  &gpu_[1].coda_compact_mlp[i].a))  return false;
-        if (!req_h("coda_lora.compact."   + ls + ".mlp_b.weight",  &gpu_[0].coda_compact_mlp[i].b,  &gpu_[1].coda_compact_mlp[i].b))  return false;
-        if (!req_h("coda_lora.universal." + ls + ".attn_a.weight", &gpu_[0].coda_univ_attn[i].a,    &gpu_[1].coda_univ_attn[i].a))    return false;
-        if (!req_h("coda_lora.universal." + ls + ".attn_b.weight", &gpu_[0].coda_univ_attn[i].b,    &gpu_[1].coda_univ_attn[i].b))    return false;
-        if (!req_h("coda_lora.universal." + ls + ".mlp_a.weight",  &gpu_[0].coda_univ_mlp[i].a,     &gpu_[1].coda_univ_mlp[i].a))     return false;
-        if (!req_h("coda_lora.universal." + ls + ".mlp_b.weight",  &gpu_[0].coda_univ_mlp[i].b,     &gpu_[1].coda_univ_mlp[i].b))     return false;
+        if (!req_h("coda_lora.compact."   + ls + ".attn_a.weight", kRankLora * 2048ULL, &gpu_[0].coda_compact_attn[i].a, &gpu_[1].coda_compact_attn[i].a)) { unmap_and_close(); return false; }
+        if (!req_h("coda_lora.compact."   + ls + ".attn_b.weight", 2048ULL * kRankLora, &gpu_[0].coda_compact_attn[i].b, &gpu_[1].coda_compact_attn[i].b)) { unmap_and_close(); return false; }
+        if (!req_h("coda_lora.compact."   + ls + ".mlp_a.weight",  kRankLora * 2048ULL, &gpu_[0].coda_compact_mlp[i].a,  &gpu_[1].coda_compact_mlp[i].a))  { unmap_and_close(); return false; }
+        if (!req_h("coda_lora.compact."   + ls + ".mlp_b.weight",  2048ULL * kRankLora, &gpu_[0].coda_compact_mlp[i].b,  &gpu_[1].coda_compact_mlp[i].b))  { unmap_and_close(); return false; }
+        if (!req_h("coda_lora.universal." + ls + ".attn_a.weight", kRankLora * 2048ULL, &gpu_[0].coda_univ_attn[i].a,    &gpu_[1].coda_univ_attn[i].a))    { unmap_and_close(); return false; }
+        if (!req_h("coda_lora.universal." + ls + ".attn_b.weight", 2048ULL * kRankLora, &gpu_[0].coda_univ_attn[i].b,    &gpu_[1].coda_univ_attn[i].b))    { unmap_and_close(); return false; }
+        if (!req_h("coda_lora.universal." + ls + ".mlp_a.weight",  kRankLora * 2048ULL, &gpu_[0].coda_univ_mlp[i].a,     &gpu_[1].coda_univ_mlp[i].a))     { unmap_and_close(); return false; }
+        if (!req_h("coda_lora.universal." + ls + ".mlp_b.weight",  2048ULL * kRankLora, &gpu_[0].coda_univ_mlp[i].b,     &gpu_[1].coda_univ_mlp[i].b))     { unmap_and_close(); return false; }
     }
 
     float omegas[12] = {};
     auto oit = tensors.find("meta.cd_omega");
     if (oit != tensors.end()) {
+        if (oit->second.lo > oit->second.hi || oit->second.hi > data_size || (oit->second.hi - oit->second.lo) < 12 * 2) {
+            unmap_and_close();
+            err = "LoopAdapter meta.cd_omega out of bounds";
+            return false;
+        }
         const uint16_t* src = reinterpret_cast<const uint16_t*>(data + oit->second.lo);
         for (int i = 0; i < 12; ++i) omegas[i] = bf16_to_f32_h(src[i]);
     }

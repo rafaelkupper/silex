@@ -50,12 +50,12 @@ struct DaemonActiveReq {
     double prefill_ms = 0.0;
 };
 
-inline bool read_ids_file(const std::string& path, std::vector<int32_t>& out, std::string& err) {
+inline bool read_ids_file(const std::string& path, std::vector<int32_t>& out, std::string& err, int32_t vocab_size = 248320) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) { err = "cannot open ids file: " + path; return false; }
     std::streamsize sz = f.tellg();
-    if (sz <= 0 || (sz % 4) != 0) {
-        err = "invalid ids file size";
+    if (sz <= 0 || (sz % 4) != 0 || sz > (16LL << 20)) {
+        err = "invalid prompt: invalid ids file size";
         std::remove(path.c_str());
         return false;
     }
@@ -65,6 +65,12 @@ inline bool read_ids_file(const std::string& path, std::vector<int32_t>& out, st
     bool ok = bool(f);
     std::remove(path.c_str());
     if (!ok) { err = "failed reading ids file"; return false; }
+    for (int32_t tok : out) {
+        if (tok < 0 || tok >= vocab_size) {
+            err = "invalid prompt: token id out of range (" + std::to_string(tok) + ")";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -79,17 +85,21 @@ inline bool read_sve1_file(const std::string& path, std::vector<float>& out, int
     f.read(magic, 4);
     f.read(reinterpret_cast<char*>(hdr), 16);
     if (!f || std::memcmp(magic, "SVE1", 4) != 0) {
-        err = "bad SVE1 magic in " + path;
+        err = "invalid prompt: bad SVE1 magic in " + path;
         return false;
     }
     if (hdr[3] != 2048u) {
-        err = "SVE1 n_embd mismatch: expected 2048";
+        err = "invalid prompt: SVE1 n_embd mismatch: expected 2048";
+        return false;
+    }
+    if (hdr[0] > 65536u) {
+        err = "invalid prompt: SVE1 n_tokens exceeds limit";
         return false;
     }
     n_img = static_cast<int>(hdr[0]);
     out.resize(size_t(n_img) * 2048ULL);
     f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size() * sizeof(float)));
-    if (!f) { err = "truncated SVE1 payload"; return false; }
+    if (!f) { err = "invalid prompt: truncated SVE1 payload"; return false; }
     return true;
 }
 

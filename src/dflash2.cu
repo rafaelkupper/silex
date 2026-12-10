@@ -905,7 +905,7 @@ bool DFlash2Drafter::load_impl(const std::string& pack_path, int dev_id, bool si
     fd_ = ::open(pack_path.c_str(), O_RDONLY);
     if (fd_ < 0) { err = "DFlash2 open failed: " + pack_path; return false; }
     struct stat st{};
-    if (::fstat(fd_, &st) != 0) { ::close(fd_); fd_ = -1; err = "fstat failed"; return false; }
+    if (::fstat(fd_, &st) != 0 || st.st_size < 12) { ::close(fd_); fd_ = -1; err = "fstat failed or DF2P file too small"; return false; }
     mmap_size_ = static_cast<size_t>(st.st_size);
     void* p = ::mmap(nullptr, mmap_size_, PROT_READ, MAP_PRIVATE, fd_, 0);
     if (p == MAP_FAILED) { ::close(fd_); fd_ = -1; err = "mmap failed"; return false; }
@@ -919,41 +919,62 @@ bool DFlash2Drafter::load_impl(const std::string& pack_path, int dev_id, bool si
     uint32_t ver = 0, hlen = 0;
     std::memcpy(&ver,  mmap_base_ + 4, 4);
     std::memcpy(&hlen, mmap_base_ + 8, 4);
-    if (ver != 1 || 12 + size_t(hlen) > mmap_size_) {
-        err = "Unsupported DF2P header";
+    if (ver != 1 || hlen > (16u << 20) || 12ULL + size_t(hlen) > mmap_size_) {
+        err = "Unsupported or truncated DF2P header";
         destroy();
         return false;
     }
 
     const uint8_t* data_base = mmap_base_ + 12 + hlen;
+    const size_t data_size   = mmap_size_ - (12 + size_t(hlen));
     struct TensorDesc { std::string dtype; size_t rows, cols, off, nbytes; };
     std::unordered_map<std::string, TensorDesc> tensors;
 
     std::string hdr(reinterpret_cast<const char*>(mmap_base_ + 12), hlen);
     std::istringstream iss(hdr);
     std::string line;
-    while (std::getline(iss, line)) {
-        if (line.empty() || line == "end") continue;
-        std::istringstream ls(line);
-        std::string kind;
-        ls >> kind;
-        if (kind == "cfg") {
-            std::string k, v;
-            ls >> k >> v;
-            if (k == "mask_token") mask_token_id = std::stoi(v);
-            else if (k == "rope_theta") rope_theta = std::stof(v);
-            else if (k == "eps") rms_eps = std::stof(v);
-        } else if (kind == "t") {
-            std::string name;
-            TensorDesc td;
-            ls >> name >> td.dtype >> td.rows >> td.cols >> td.off >> td.nbytes;
-            tensors[name] = td;
+    try {
+        while (std::getline(iss, line)) {
+            if (line.empty() || line == "end") continue;
+            std::istringstream ls(line);
+            std::string kind;
+            ls >> kind;
+            if (kind == "cfg") {
+                std::string k, v;
+                if (!(ls >> k >> v)) { err = "Malformed DF2P cfg line"; destroy(); return false; }
+                if (k == "mask_token") mask_token_id = std::stoi(v);
+                else if (k == "rope_theta") rope_theta = std::stof(v);
+                else if (k == "eps") rms_eps = std::stof(v);
+            } else if (kind == "t") {
+                std::string name;
+                TensorDesc td{};
+                if (!(ls >> name >> td.dtype >> td.rows >> td.cols >> td.off >> td.nbytes)) {
+                    err = "Malformed DF2P tensor line";
+                    destroy();
+                    return false;
+                }
+                if (td.off > data_size || td.nbytes > data_size - td.off) {
+                    err = "DF2P tensor out of file bounds: " + name;
+                    destroy();
+                    return false;
+                }
+                tensors[name] = td;
+            }
         }
+    } catch (const std::exception& ex) {
+        err = std::string("DF2P header parse error: ") + ex.what();
+        destroy();
+        return false;
     }
 
-    auto req = [&](const std::string& name) -> const TensorDesc* {
+    auto req = [&](const std::string& name, size_t min_bytes = 0) -> const TensorDesc* {
         auto it = tensors.find(name);
         if (it == tensors.end()) { err = "DFlash2 missing tensor: " + name; return nullptr; }
+        if (min_bytes > 0 && it->second.nbytes < min_bytes) {
+            err = "DFlash2 tensor '" + name + "' too small: got " + std::to_string(it->second.nbytes) +
+                  ", expected >= " + std::to_string(min_bytes);
+            return nullptr;
+        }
         return &it->second;
     };
 
@@ -963,6 +984,13 @@ bool DFlash2Drafter::load_impl(const std::string& pack_path, int dev_id, bool si
     if (!t_pred || !t_succ || !t_fc) { destroy(); return false; }
     is_q4_0_    = (t_fc->dtype == "q4_0");
     cb_is_q4_0_ = (t_pred->dtype == "q4_0");
+    const size_t exp_cb_bytes = cb_is_q4_0_ ? (size_t(Qwen4Config::kVocab) * (256 / 32) * sizeof(BlockQ4_0))
+                                            : (size_t(Qwen4Config::kVocab) * 256ULL * sizeof(uint16_t));
+    if (t_pred->nbytes < exp_cb_bytes || t_succ->nbytes < exp_cb_bytes) {
+        err = "DFlash2 codebook tensor truncated";
+        destroy();
+        return false;
+    }
     h_pred_cb_     = reinterpret_cast<const uint16_t*>(data_base + t_pred->off);
     h_succ_cb_     = reinterpret_cast<const uint16_t*>(data_base + t_succ->off);
     h_pred_cb_raw_ = data_base + t_pred->off;
@@ -989,8 +1017,8 @@ bool DFlash2Drafter::load_impl(const std::string& pack_path, int dev_id, bool si
     size_t total = 0;
     auto align256 = [](size_t x) { return (x + 255) & ~size_t(255); };
 
-    auto add_f32 = [&](const std::string& name, const float** dst) -> bool {
-        const TensorDesc* td = req(name);
+    auto add_f32 = [&](const std::string& name, const float** dst, size_t exp_elems) -> bool {
+        const TensorDesc* td = req(name, exp_elems * sizeof(float));
         if (!td) return false;
         size_t off = align256(total);
         raws.push_back({data_base + td->off, td->nbytes, reinterpret_cast<void**>(const_cast<float**>(dst)), off});
@@ -998,7 +1026,8 @@ bool DFlash2Drafter::load_impl(const std::string& pack_path, int dev_id, bool si
         return true;
     };
     auto add_mat = [&](const std::string& name, size_t rows, size_t cols, MatQ8_0* dst8, MatQ4_0* dst4) -> bool {
-        const TensorDesc* td = req(name);
+        const size_t blk_sz = is_q4_0_ ? sizeof(BlockQ4_0) : sizeof(BlockQ8_0);
+        const TensorDesc* td = req(name, rows * (cols / 32) * blk_sz);
         if (!td) return false;
         if (is_q4_0_) {
             size_t qoff = align256(total); total = qoff + rows * (cols / 2);
@@ -1019,28 +1048,29 @@ bool DFlash2Drafter::load_impl(const std::string& pack_path, int dev_id, bool si
     };
 
     if (!add_mat("fc.weight", 2048, 10240, &fc_, &fc_q4_)) { destroy(); return false; }
-    if (!add_f32("hidden_norm.weight", &hidden_norm_)) { destroy(); return false; }
-    if (!add_f32("norm.weight", &final_norm_)) { destroy(); return false; }
+    if (!add_f32("hidden_norm.weight", &hidden_norm_, 2048)) { destroy(); return false; }
+    if (!add_f32("norm.weight", &final_norm_, 2048)) { destroy(); return false; }
     if (!add_mat("candidate_selector.hidden_projection.weight", 256, 2048, &sel_hidden_proj_, &sel_hidden_proj_q4_)) { destroy(); return false; }
 
     for (int l = 0; l < kLayers; ++l) {
         std::string p = "layers." + std::to_string(l) + ".";
         auto& lw = layers_[l];
-        if (!add_f32(p + "input_layernorm.weight", &lw.input_ln)) { destroy(); return false; }
-        if (!add_f32(p + "post_attention_layernorm.weight", &lw.post_attn_ln)) { destroy(); return false; }
-        if (!add_f32(p + "self_attn.q_norm.weight", &lw.q_norm)) { destroy(); return false; }
-        if (!add_f32(p + "self_attn.k_norm.weight", &lw.k_norm)) { destroy(); return false; }
-        if (!add_f32(p + "attention_conv.base_kernel", &lw.attn_conv_bk)) { destroy(); return false; }
-        if (!add_f32(p + "mlp_conv.base_kernel", &lw.mlp_conv_bk)) { destroy(); return false; }
+        if (!add_f32(p + "input_layernorm.weight", &lw.input_ln, 2048)) { destroy(); return false; }
+        if (!add_f32(p + "post_attention_layernorm.weight", &lw.post_attn_ln, 2048)) { destroy(); return false; }
+        if (!add_f32(p + "self_attn.q_norm.weight", &lw.q_norm, 128)) { destroy(); return false; }
+        if (!add_f32(p + "self_attn.k_norm.weight", &lw.k_norm, 128)) { destroy(); return false; }
+        if (!add_f32(p + "attention_conv.base_kernel", &lw.attn_conv_bk, 4 * 2048)) { destroy(); return false; }
+        if (!add_f32(p + "mlp_conv.base_kernel", &lw.mlp_conv_bk, 4 * 2048)) { destroy(); return false; }
         if (!add_mat(p + "self_attn.o_proj.weight", 2048, 2048, &lw.o_proj, &lw.o_proj_q4)) { destroy(); return false; }
         if (!add_mat(p + "attention_conv.kernel_projection.weight", 512, 2048, &lw.attn_conv_kp, &lw.attn_conv_kp_q4)) { destroy(); return false; }
         if (!add_mat(p + "mlp_conv.kernel_projection.weight", 512, 2048, &lw.mlp_conv_kp, &lw.mlp_conv_kp_q4)) { destroy(); return false; }
         if (!add_mat(p + "mlp.down_proj.weight", 2048, 6144, &lw.mlp_down, &lw.mlp_down_q4)) { destroy(); return false; }
 
         // Fuse Q[2048] + K[256] + V[256] -> qkv_proj[2560, 2048]
-        const TensorDesc* tq = req(p + "self_attn.q_proj.weight");
-        const TensorDesc* tk = req(p + "self_attn.k_proj.weight");
-        const TensorDesc* tv = req(p + "self_attn.v_proj.weight");
+        const size_t blk_sz = is_q4_0_ ? sizeof(BlockQ4_0) : sizeof(BlockQ8_0);
+        const TensorDesc* tq = req(p + "self_attn.q_proj.weight", 2048ULL * 64 * blk_sz);
+        const TensorDesc* tk = req(p + "self_attn.k_proj.weight", 256ULL  * 64 * blk_sz);
+        const TensorDesc* tv = req(p + "self_attn.v_proj.weight", 256ULL  * 64 * blk_sz);
         if (!tq || !tk || !tv) { destroy(); return false; }
         if (is_q4_0_) {
             size_t qoff = align256(total); total = qoff + 2560ULL * 1024;
@@ -1067,8 +1097,8 @@ bool DFlash2Drafter::load_impl(const std::string& pack_path, int dev_id, bool si
         }
 
         // Interleave mlp.gate_proj + mlp.up_proj -> [12288, 2048]
-        const TensorDesc* tg = req(p + "mlp.gate_proj.weight");
-        const TensorDesc* tu = req(p + "mlp.up_proj.weight");
+        const TensorDesc* tg = req(p + "mlp.gate_proj.weight", 6144ULL * 64 * blk_sz);
+        const TensorDesc* tu = req(p + "mlp.up_proj.weight",   6144ULL * 64 * blk_sz);
         if (!tg || !tu) { destroy(); return false; }
         if (is_q4_0_) {
             size_t qoff = align256(total); total = qoff + 12288ULL * 1024;

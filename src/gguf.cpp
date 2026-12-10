@@ -2,11 +2,34 @@
 
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace q4 {
+
+namespace {
+
+constexpr uint64_t kMaxGgufStringBytes = 16ULL << 20; // 16 MiB
+constexpr uint32_t kMaxGgufTensorDims  = 8u;
+constexpr uint64_t kMaxGgufKvEntries   = 1ULL << 20;
+constexpr uint64_t kMaxGgufTensors     = 1ULL << 20;
+constexpr int      kMaxGgufArrayDepth  = 16;
+
+inline bool add_checked(uint64_t a, uint64_t b, uint64_t& out) {
+    if (a > std::numeric_limits<uint64_t>::max() - b) return false;
+    out = a + b;
+    return true;
+}
+
+inline bool mul_checked(uint64_t a, uint64_t b, uint64_t& out) {
+    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
+    out = a * b;
+    return true;
+}
+
+} // namespace
 
 GgmlTypeInfo ggml_type_info(GgmlType t) {
     switch (t) {
@@ -55,13 +78,14 @@ struct Cursor {
 
     bool read_string(std::string& out) {
         uint64_t len = 0;
-        if (!read(len) || !need(len)) return false;
-        out.assign(reinterpret_cast<const char*>(ptr), len);
+        if (!read(len) || len > kMaxGgufStringBytes || !need(static_cast<size_t>(len))) return false;
+        out.assign(reinterpret_cast<const char*>(ptr), static_cast<size_t>(len));
         ptr += len;
         return true;
     }
 
-    bool skip_val(uint32_t vtype) {
+    bool skip_val(uint32_t vtype, int depth = 0) {
+        if (depth > kMaxGgufArrayDepth) return false;
         static const size_t scalar_sz[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
         if (vtype < 13 && scalar_sz[vtype] > 0) {
             if (!need(scalar_sz[vtype])) return false;
@@ -69,21 +93,25 @@ struct Cursor {
             return true;
         }
         if (vtype == 8) {
-            std::string tmp;
-            return read_string(tmp);
+            uint64_t len = 0;
+            if (!read(len) || len > kMaxGgufStringBytes || !need(static_cast<size_t>(len))) return false;
+            ptr += len;
+            return true;
         }
         if (vtype == 9) {
             uint32_t et = 0;
             uint64_t cnt = 0;
             if (!read(et) || !read(cnt)) return false;
             if (et < 13 && scalar_sz[et] > 0) {
-                size_t bytes = scalar_sz[et] * cnt;
-                if (!need(bytes)) return false;
+                uint64_t bytes = 0;
+                if (!mul_checked(scalar_sz[et], cnt, bytes) || !need(static_cast<size_t>(bytes))) return false;
                 ptr += bytes;
                 return true;
             }
+            // Non-scalar arrays must have at least 1 byte per element in the remaining buffer.
+            if (cnt > uint64_t(end - ptr)) return false;
             for (uint64_t i = 0; i < cnt; ++i) {
-                if (!skip_val(et)) return false;
+                if (!skip_val(et, depth + 1)) return false;
             }
             return true;
         }
@@ -148,6 +176,11 @@ bool GgufFile::open(const std::string& path, std::string& err) {
         close();
         return false;
     }
+    if (n_kv > kMaxGgufKvEntries || n_tensors > kMaxGgufTensors || n_tensors > file_size_ / 16) {
+        err = "unreasonable GGUF header counts";
+        close();
+        return false;
+    }
 
     uint64_t alignment = 32;
     for (uint64_t i = 0; i < n_kv; ++i) {
@@ -158,18 +191,18 @@ bool GgufFile::open(const std::string& path, std::string& err) {
             close();
             return false;
         }
-        if (vtype == 0) { uint8_t v; if (!cur.read(v)) { close(); return false; } kv_[key] = uint64_t(v); }
-        else if (vtype == 1) { int8_t v; if (!cur.read(v)) { close(); return false; } kv_[key] = int64_t(v); }
-        else if (vtype == 2) { uint16_t v; if (!cur.read(v)) { close(); return false; } kv_[key] = uint64_t(v); }
-        else if (vtype == 3) { int16_t v; if (!cur.read(v)) { close(); return false; } kv_[key] = int64_t(v); }
-        else if (vtype == 4) { uint32_t v; if (!cur.read(v)) { close(); return false; } kv_[key] = uint64_t(v); }
-        else if (vtype == 5) { int32_t v; if (!cur.read(v)) { close(); return false; } kv_[key] = int64_t(v); }
-        else if (vtype == 6) { float v; if (!cur.read(v)) { close(); return false; } kv_[key] = double(v); }
-        else if (vtype == 7) { uint8_t v; if (!cur.read(v)) { close(); return false; } kv_[key] = (v != 0); }
-        else if (vtype == 8) { std::string v; if (!cur.read_string(v)) { close(); return false; } kv_[key] = std::move(v); }
-        else if (vtype == 10) { uint64_t v; if (!cur.read(v)) { close(); return false; } kv_[key] = v; }
-        else if (vtype == 11) { int64_t v; if (!cur.read(v)) { close(); return false; } kv_[key] = v; }
-        else if (vtype == 12) { double v; if (!cur.read(v)) { close(); return false; } kv_[key] = v; }
+        if (vtype == 0) { uint8_t v; if (!cur.read(v)) { err = "truncated kv"; close(); return false; } kv_[key] = uint64_t(v); }
+        else if (vtype == 1) { int8_t v; if (!cur.read(v)) { err = "truncated kv"; close(); return false; } kv_[key] = int64_t(v); }
+        else if (vtype == 2) { uint16_t v; if (!cur.read(v)) { err = "truncated kv"; close(); return false; } kv_[key] = uint64_t(v); }
+        else if (vtype == 3) { int16_t v; if (!cur.read(v)) { err = "truncated kv"; close(); return false; } kv_[key] = int64_t(v); }
+        else if (vtype == 4) { uint32_t v; if (!cur.read(v)) { err = "truncated kv"; close(); return false; } kv_[key] = uint64_t(v); }
+        else if (vtype == 5) { int32_t v; if (!cur.read(v)) { err = "truncated kv"; close(); return false; } kv_[key] = int64_t(v); }
+        else if (vtype == 6) { float v; if (!cur.read(v)) { err = "truncated kv"; close(); return false; } kv_[key] = double(v); }
+        else if (vtype == 7) { uint8_t v; if (!cur.read(v)) { err = "truncated kv"; close(); return false; } kv_[key] = (v != 0); }
+        else if (vtype == 8) { std::string v; if (!cur.read_string(v)) { err = "truncated kv"; close(); return false; } kv_[key] = std::move(v); }
+        else if (vtype == 10) { uint64_t v; if (!cur.read(v)) { err = "truncated kv"; close(); return false; } kv_[key] = v; }
+        else if (vtype == 11) { int64_t v; if (!cur.read(v)) { err = "truncated kv"; close(); return false; } kv_[key] = v; }
+        else if (vtype == 12) { double v; if (!cur.read(v)) { err = "truncated kv"; close(); return false; } kv_[key] = v; }
         else {
             if (!cur.skip_val(vtype)) {
                 err = "failed skipping array kv: " + key;
@@ -178,11 +211,17 @@ bool GgufFile::open(const std::string& path, std::string& err) {
             }
         }
         if (key == "general.alignment") {
-            alignment = uint64_t(get_i64("general.alignment", 32));
+            int64_t a = get_i64("general.alignment", 32);
+            if (a <= 0 || a > (1LL << 20) || (a & (a - 1)) != 0) {
+                err = "invalid general.alignment in GGUF";
+                close();
+                return false;
+            }
+            alignment = uint64_t(a);
         }
     }
 
-    tensors_.reserve(n_tensors);
+    tensors_.reserve(static_cast<size_t>(n_tensors));
     for (uint64_t i = 0; i < n_tensors; ++i) {
         GgufTensor t;
         uint32_t nd = 0, dtype = 0;
@@ -191,9 +230,20 @@ bool GgufFile::open(const std::string& path, std::string& err) {
             close();
             return false;
         }
+        if (nd == 0 || nd > kMaxGgufTensorDims) {
+            err = "invalid tensor rank (nd=" + std::to_string(nd) + ") for " + t.name;
+            close();
+            return false;
+        }
         t.dims.resize(nd);
+        uint64_t nelem = 1;
         for (uint32_t d = 0; d < nd; ++d) {
             if (!cur.read(t.dims[d])) { err = "truncated dims"; close(); return false; }
+            if (t.dims[d] == 0 || !mul_checked(nelem, t.dims[d], nelem)) {
+                err = "tensor dimension overflow or zero dim: " + t.name;
+                close();
+                return false;
+            }
         }
         if (!cur.read(dtype) || !cur.read(t.offset)) {
             err = "truncated tensor type/offset";
@@ -202,20 +252,39 @@ bool GgufFile::open(const std::string& path, std::string& err) {
         }
         t.type = static_cast<GgmlType>(dtype);
         auto info = ggml_type_info(t.type);
-        t.nbytes = (t.nelements() / info.block_size) * info.type_size;
+        if (info.block_size == 0 || (nelem % info.block_size) != 0 ||
+            !mul_checked(nelem / info.block_size, info.type_size, t.nbytes)) {
+            err = "tensor size overflow or misaligned block size: " + t.name;
+            close();
+            return false;
+        }
         index_[t.name] = tensors_.size();
         tensors_.push_back(std::move(t));
     }
 
     uint64_t pos = uint64_t(cur.ptr - base_);
-    data_offset_ = (pos + alignment - 1) & ~(alignment - 1);
+    uint64_t aligned_tmp = 0;
+    if (!add_checked(pos, alignment - 1, aligned_tmp)) {
+        err = "data_offset overflow";
+        close();
+        return false;
+    }
+    data_offset_ = aligned_tmp & ~(alignment - 1);
+    if (data_offset_ > file_size_) {
+        err = "data_offset exceeds file size";
+        close();
+        return false;
+    }
     for (auto& t : tensors_) {
-        if (data_offset_ + t.offset + t.nbytes > file_size_) {
+        uint64_t start = 0, end = 0;
+        if (!add_checked(data_offset_, t.offset, start) ||
+            !add_checked(start, t.nbytes, end) ||
+            end > file_size_) {
             err = "tensor out of file bounds: " + t.name;
             close();
             return false;
         }
-        t.data = base_ + data_offset_ + t.offset;
+        t.data = base_ + start;
     }
     return true;
 }

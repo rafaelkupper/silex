@@ -340,6 +340,11 @@ bool Qwen4Model::load(const std::string& trunk_path,
         err = "per_layer_token_embd.weight must be Q8_0 (pass the Q8_0 PLE shard, e.g. Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf)";
         return false;
     }
+    const uint64_t ple_total_rows = ple_head_offset[15] + ple_head_vocab[15];
+    if (!check_gguf_tensor_bytes(t_ple, ple_total_rows * (Qwen4Config::kPleHeadDim / 32) * sizeof(BlockQ8_0), err)) {
+        return false;
+    }
+    if (!check_gguf_tensor_bytes(t_oh_n, 8192ULL * sizeof(float), err)) return false;
 
     h_token_embd     = reinterpret_cast<const BlockQ8_0*>(t_embd->data);
     h_token_embd_raw = t_embd->data;
@@ -418,9 +423,10 @@ bool Qwen4Model::load(const std::string& trunk_path,
             std::string p = "blk." + std::to_string(il) + ".";
             auto& lw = gpu[r].layers[il];
 
-            auto add_raw_t = [&](const std::string& suf, auto** dst) -> bool {
+            auto add_raw_t = [&](const std::string& suf, size_t min_bytes, auto** dst) -> bool {
                 const GgufTensor* t = req(trunk_gguf, p + suf);
                 if (!t) return false;
+                if (min_bytes > 0 && !check_gguf_tensor_bytes(t, min_bytes, err)) return false;
                 ab[r].add_raw(t->data, t->nbytes, dst);
                 return true;
             };
@@ -434,6 +440,7 @@ bool Qwen4Model::load(const std::string& trunk_path,
                 const GgufTensor* ti = req(trunk_gguf, p + "hc_" + kind + "_inject.weight");
                 const GgufTensor* tu = req(trunk_gguf, p + "hc_" + kind + "_up.weight");
                 if (!tn || !td || !ti || !tu) return false;
+                if (!check_gguf_tensor_bytes(tn, 8192ULL * sizeof(float), err)) return false;
 
                 ab[r].add_raw(tn->data, tn->nbytes, norm_dst);
                 // Fused [256 + 4, 8192]
@@ -476,6 +483,10 @@ bool Qwen4Model::load(const std::string& trunk_path,
                 const GgufTensor* t_norm  = req(trunk_gguf, p + "ssm_norm.weight");
                 const GgufTensor* t_sout  = req(trunk_gguf, p + "ssm_out.weight");
                 if (!t_qkv || !t_gate || !t_alpha || !t_beta || !t_a || !t_dt || !t_conv || !t_norm || !t_sout) return false;
+                if (!check_gguf_tensor_bytes(t_a,    32ULL * sizeof(float), err) ||
+                    !check_gguf_tensor_bytes(t_dt,   32ULL * sizeof(float), err) ||
+                    !check_gguf_tensor_bytes(t_conv, 8192ULL * 4 * sizeof(float), err) ||
+                    !check_gguf_tensor_bytes(t_norm, 128ULL * sizeof(float), err)) return false;
 
                 // Fused gdn_in_proj [6176, 2048] (Q[1024] + K[1024] + V[2048] + Z[2048] + alpha[16] + beta[16])
                 // Supports Q8_0 or Q5_K!
@@ -549,6 +560,8 @@ bool Qwen4Model::load(const std::string& trunk_path,
                 const GgufTensor* t_kn   = req(trunk_gguf, p + "attn_k_norm.weight");
                 const GgufTensor* t_aout = req(trunk_gguf, p + "attn_output.weight");
                 if (!t_q || !t_k || !t_v || !t_qn || !t_kn || !t_aout) return false;
+                if (!check_gguf_tensor_bytes(t_qn, 256ULL * sizeof(float), err) ||
+                    !check_gguf_tensor_bytes(t_kn, 256ULL * sizeof(float), err)) return false;
 
                 // Fused qsa_qkv_proj [4608, 2048] (Q+gate[4096] + K[256] + V[256])
                 ab[r].add_q8_custom(Qwen4Config::kQsaLocalQKV, 2048, &lw.qsa_qkv_proj,
@@ -580,6 +593,8 @@ bool Qwen4Model::load(const std::string& trunk_path,
                 const GgufTensor* t_iqn = req(trunk_gguf, p + "indexer.q_norm.weight");
                 const GgufTensor* t_ikn = req(trunk_gguf, p + "indexer.k_norm.weight");
                 if (!t_iq || !t_ik || !t_iqn || !t_ikn) return false;
+                if (!check_gguf_tensor_bytes(t_iqn, 128ULL * sizeof(float), err) ||
+                    !check_gguf_tensor_bytes(t_ikn, 128ULL * sizeof(float), err)) return false;
                 ab[r].add_q8_custom(Qwen4Config::kQsaIdxQK, 2048, &lw.idx_qk_proj,
                     [t_iq, t_ik](int8_t* qs, uint16_t* d) {
                         unpack_gguf_rows_to_soa_q8(t_iq, 0, 512, 2048, qs + 0,           d + 0);
@@ -598,20 +613,20 @@ bool Qwen4Model::load(const std::string& trunk_path,
                         unpack_gguf_rows_to_soa_q8(t_pk, 0, 8192, 2048, qs, d);
                         unpack_gguf_rows_to_soa_q8(t_pv, 0, 2048, 2048, qs + 8192ULL * 2048, d + 8192ULL * 64);
                     });
-                if (!add_raw_t("ple_norm_key.weight", &lw.ple_norm_key)) return false;
-                if (!add_raw_t("ple_norm_query.weight", &lw.ple_norm_query)) return false;
-                if (!add_raw_t("ple_norm_conv.weight", &lw.ple_norm_conv)) return false;
-                if (!add_raw_t("ple_conv1d.weight", &lw.ple_conv1d)) return false;
+                if (!add_raw_t("ple_norm_key.weight",   8192ULL * sizeof(float),     &lw.ple_norm_key)) return false;
+                if (!add_raw_t("ple_norm_query.weight", 8192ULL * sizeof(float),     &lw.ple_norm_query)) return false;
+                if (!add_raw_t("ple_norm_conv.weight",  8192ULL * sizeof(float),     &lw.ple_norm_conv)) return false;
+                if (!add_raw_t("ple_conv1d.weight",     8192ULL * 4 * sizeof(uint16_t), &lw.ple_conv1d)) return false;
             }
 
             // MoE router + Shared expert (replicated; interleave gate & up rows [512, 2, 2048]!)
-            if (!add_raw_t("ffn_gate_inp.weight", &lw.ffn_gate_inp)) return false;
+            if (!add_raw_t("ffn_gate_inp.weight", 256ULL * 2048 * sizeof(float), &lw.ffn_gate_inp)) return false;
             {
                 const GgufTensor* t_gi = req(trunk_gguf, p + "ffn_gate_inp.weight");
                 if (!t_gi) return false;
                 ab[r].add_q8_tensor(t_gi, 0, 256, 2048, &lw.ffn_gate_inp_q8);
             }
-            if (!add_raw_t("ffn_gate_inp_shexp.weight", &lw.ffn_gate_inp_shexp)) return false;
+            if (!add_raw_t("ffn_gate_inp_shexp.weight", 2048ULL * sizeof(float), &lw.ffn_gate_inp_shexp)) return false;
             {
                 const GgufTensor* t_sg = req(trunk_gguf, p + "ffn_gate_shexp.weight");
                 const GgufTensor* t_su = req(trunk_gguf, p + "ffn_up_shexp.weight");
@@ -645,6 +660,12 @@ bool Qwen4Model::load(const std::string& trunk_path,
                 const size_t ecnt  = size_t(gpu[r].exp_count);
 
                 if (is_q4_moe) {
+                    GgmlType exp_iq4 = GgmlType::IQ4_XS, exp_q4k = GgmlType::Q4_K;
+                    if (!check_gguf_tensor_bytes(t_eg, 256ULL * 512 * 8 * sizeof(BlockIQ4_XS), err, &exp_iq4) ||
+                        !check_gguf_tensor_bytes(t_eu, 256ULL * 512 * 8 * sizeof(BlockIQ4_XS), err, &exp_iq4) ||
+                        !check_gguf_tensor_bytes(t_ed, 256ULL * 2048 * 2 * sizeof(BlockQ4_K),  err, &exp_q4k)) {
+                        return false;
+                    }
                     constexpr size_t gu_sb_per_exp = 512ULL * 8;  // [512, 2048/256] BlockIQ4_XS
                     constexpr size_t dn_sb_per_exp = 2048ULL * 2; // [2048, 512/256] BlockQ4_K
                     ab[r].add_iq4_custom(ecnt * 1024, 2048, &lw.ffn_gate_up_exps_iq4,
@@ -671,6 +692,12 @@ bool Qwen4Model::load(const std::string& trunk_path,
                             }
                         });
                 } else {
+                    GgmlType exp_q8 = GgmlType::Q8_0;
+                    if (!check_gguf_tensor_bytes(t_eg, 256ULL * 512 * 64 * sizeof(BlockQ8_0),  err, &exp_q8) ||
+                        !check_gguf_tensor_bytes(t_eu, 256ULL * 512 * 64 * sizeof(BlockQ8_0),  err, &exp_q8) ||
+                        !check_gguf_tensor_bytes(t_ed, 256ULL * 2048 * 16 * sizeof(BlockQ8_0), err, &exp_q8)) {
+                        return false;
+                    }
                     constexpr size_t gu_blocks_per_exp = 512ULL * 64; // [512, 2048]
                     constexpr size_t dn_blocks_per_exp = 2048ULL * 16; // [2048, 512]
                     ab[r].add_q8_custom(ecnt * 1024, 2048, &lw.ffn_gate_up_exps_local,

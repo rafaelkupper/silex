@@ -838,6 +838,11 @@ bool Qwen4Model1GPU::load(
         err = "per_layer_token_embd.weight must be Q8_0 (pass the Q8_0 PLE shard, e.g. Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf)";
         return false;
     }
+    const uint64_t ple_total_rows = ple_head_offset[15] + ple_head_vocab[15];
+    if (!check_gguf_tensor_bytes(t_ple, ple_total_rows * (Qwen4Config::kPleHeadDim / 32) * sizeof(BlockQ8_0), err)) {
+        return false;
+    }
+    if (!check_gguf_tensor_bytes(t_oh_n, 8192ULL * sizeof(float), err)) return false;
 
     h_token_embd_raw = t_embd->data;
     token_embd_type  = t_embd->type;
@@ -915,6 +920,7 @@ bool Qwen4Model1GPU::load(
             const GgufTensor* ti = req(trunk_gguf, p + "hc_" + kind + "_inject.weight");
             const GgufTensor* tu = req(trunk_gguf, p + "hc_" + kind + "_up.weight");
             if (!tn || !td || !ti || !tu) return false;
+            if (!check_gguf_tensor_bytes(tn, 8192ULL * sizeof(float), err)) return false;
             add_raw(tn->data, tn->nbytes, norm_d);
             add_q8(260, 8192, down_d, [td, ti](int8_t* qs, uint16_t* d) {
                 convert_gguf_rows_to_soa_q8(td, 0, 256, 8192, qs, d);
@@ -946,6 +952,10 @@ bool Qwen4Model1GPU::load(
             const GgufTensor* tnc = req(trunk_gguf, p + "ple_norm_conv.weight");
             const GgufTensor* tcv = req(trunk_gguf, p + "ple_conv1d.weight");
             if (!tpk || !tpv || !tnk || !tnq || !tnc || !tcv) return false;
+            if (!check_gguf_tensor_bytes(tnk, 8192ULL * sizeof(float), err) ||
+                !check_gguf_tensor_bytes(tnq, 8192ULL * sizeof(float), err) ||
+                !check_gguf_tensor_bytes(tnc, 8192ULL * sizeof(float), err) ||
+                !check_gguf_tensor_bytes(tcv, 8192ULL * 4 * sizeof(uint16_t), err)) return false;
             add_q8(10240, 2048, &lw.ple_key_val, [tpk, tpv](int8_t* qs, uint16_t* d) {
                 convert_gguf_rows_to_soa_q8(tpk, 0, 8192, 2048, qs, d);
                 convert_gguf_rows_to_soa_q8(tpv, 0, 2048, 2048, qs + 8192ULL * 2048, d + 8192ULL * 64);
@@ -967,6 +977,10 @@ bool Qwen4Model1GPU::load(
             const GgufTensor* tsn  = req(trunk_gguf, p + "ssm_norm.weight");
             const GgufTensor* tso  = req(trunk_gguf, p + "ssm_out.weight");
             if (!tqkv || !tg || !ta || !tb || !tsa || !tsdt || !tsc || !tsn || !tso) return false;
+            if (!check_gguf_tensor_bytes(tsa,  32ULL * sizeof(float), err) ||
+                !check_gguf_tensor_bytes(tsdt, 32ULL * sizeof(float), err) ||
+                !check_gguf_tensor_bytes(tsc,  8192ULL * 4 * sizeof(float), err) ||
+                !check_gguf_tensor_bytes(tsn,  128ULL * sizeof(float), err)) return false;
 
             add_q8(12352, 2048, &lw.gdn_in_proj, [tqkv, tg, ta, tb](int8_t* qs, uint16_t* d) {
                 convert_gguf_rows_to_soa_q8(tqkv, 0, 8192, 2048, qs,                   d);
@@ -987,6 +1001,8 @@ bool Qwen4Model1GPU::load(
             const GgufTensor* tkn = req(trunk_gguf, p + "attn_k_norm.weight");
             const GgufTensor* to  = req(trunk_gguf, p + "attn_output.weight");
             if (!tq || !tk || !tv || !tqn || !tkn || !to) return false;
+            if (!check_gguf_tensor_bytes(tqn, 256ULL * sizeof(float), err) ||
+                !check_gguf_tensor_bytes(tkn, 256ULL * sizeof(float), err)) return false;
 
             add_q8(9216, 2048, &lw.qsa_qkv_proj, [tq, tk, tv](int8_t* qs, uint16_t* d) {
                 convert_gguf_rows_to_soa_q8(tq, 0, 8192, 2048, qs,                  d);
@@ -1003,6 +1019,8 @@ bool Qwen4Model1GPU::load(
             const GgufTensor* t_iqn = req(trunk_gguf, p + "indexer.q_norm.weight");
             const GgufTensor* t_ikn = req(trunk_gguf, p + "indexer.k_norm.weight");
             if (!t_iq || !t_ik || !t_iqn || !t_ikn) return false;
+            if (!check_gguf_tensor_bytes(t_iqn, 128ULL * sizeof(float), err) ||
+                !check_gguf_tensor_bytes(t_ikn, 128ULL * sizeof(float), err)) return false;
             add_q8(Qwen4Config::kQsaIdxQK, 2048, &lw.idx_qk_proj, [t_iq, t_ik](int8_t* qs, uint16_t* d) {
                 convert_gguf_rows_to_soa_q8(t_iq, 0, 512, 2048, qs,                  d);
                 convert_gguf_rows_to_soa_q8(t_ik, 0, 128, 2048, qs + 512ULL * 2048, d + 512ULL * 64);
@@ -1021,6 +1039,10 @@ bool Qwen4Model1GPU::load(
             err = "1-GPU UD-IQ4_XS mode requires IQ4_XS gate/up_exps and Q4_K down_exps";
             return false;
         }
+        if (!check_gguf_tensor_bytes(tgi, 256ULL * 2048 * sizeof(float), err) ||
+            !check_gguf_tensor_bytes(tge, 256ULL * 512 * 8 * sizeof(BlockIQ4_XS), err) ||
+            !check_gguf_tensor_bytes(tue, 256ULL * 512 * 8 * sizeof(BlockIQ4_XS), err) ||
+            !check_gguf_tensor_bytes(tde, 256ULL * 2048 * 2 * sizeof(BlockQ4_K), err)) return false;
         add_raw(tgi->data, tgi->nbytes, &lw.ffn_gate_inp);
         add_q8_tensor(tgi, 256, 2048, &lw.ffn_gate_inp_q8);
         {
@@ -1045,6 +1067,7 @@ bool Qwen4Model1GPU::load(
         const GgufTensor* tsd  = req(trunk_gguf, p + "ffn_down_shexp.weight");
         const GgufTensor* tsgi = req(trunk_gguf, p + "ffn_gate_inp_shexp.weight");
         if (!tsg || !tsu || !tsd || !tsgi) return false;
+        if (!check_gguf_tensor_bytes(tsgi, 2048ULL * sizeof(float), err)) return false;
         add_q8(1024, 2048, &lw.ffn_gate_up_shexp, [tsg, tsu](int8_t* qs, uint16_t* d) {
             std::vector<int8_t> gq(512 * 2048), uq(512 * 2048);
             std::vector<uint16_t> gd(512 * 64), ud(512 * 64);
