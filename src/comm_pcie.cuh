@@ -40,16 +40,17 @@ struct PhbAllReduce2 {
     half* h_buf = nullptr;
     half* d_buf[2] = {nullptr, nullptr};
 
-    // Monotonic sequence counters per GPU per slot (cache-line padded to avoid false sharing)
+    // Monotonic 64-bit sequence counters per GPU per slot (cache-line padded to avoid false sharing;
+    // never wraps in practical uptime).
     struct alignas(128) FlagLine {
-        uint32_t seq;
-        uint32_t pad[31];
+        uint64_t seq;
+        uint64_t pad[15];
     };
     FlagLine* h_flags = nullptr;
     FlagLine* d_flags[2] = {nullptr, nullptr};
 
-    // Device-side step counter per GPU (incremented inside kernel so CUDA Graphs work!)
-    uint32_t* d_step[2] = {nullptr, nullptr};
+    // Device-side 64-bit step counter per GPU (incremented inside kernel so CUDA Graphs work!)
+    uint64_t* d_step[2] = {nullptr, nullptr};
 
     int dev_ids[2] = {0, 1};
 
@@ -70,8 +71,8 @@ struct PhbAllReduce2 {
             Q4_CUDA_CHECK(cudaSetDevice(dev_ids[r]));
             Q4_CUDA_CHECK(cudaHostGetDevicePointer(&d_buf[r], h_buf, 0));
             Q4_CUDA_CHECK(cudaHostGetDevicePointer(&d_flags[r], h_flags, 0));
-            Q4_CUDA_CHECK(cudaMalloc(&d_step[r], sizeof(uint32_t)));
-            Q4_CUDA_CHECK(cudaMemset(d_step[r], 0, sizeof(uint32_t)));
+            Q4_CUDA_CHECK(cudaMalloc(&d_step[r], sizeof(uint64_t)));
+            Q4_CUDA_CHECK(cudaMemset(d_step[r], 0, sizeof(uint64_t)));
         }
     }
 
@@ -80,7 +81,7 @@ struct PhbAllReduce2 {
         std::memset(h_flags, 0, flag_bytes);
         for (int r = 0; r < 2; ++r) {
             Q4_CUDA_CHECK(cudaSetDevice(dev_ids[r]));
-            Q4_CUDA_CHECK(cudaMemset(d_step[r], 0, sizeof(uint32_t)));
+            Q4_CUDA_CHECK(cudaMemset(d_step[r], 0, sizeof(uint64_t)));
         }
     }
 
@@ -97,15 +98,29 @@ struct PhbAllReduce2 {
     }
 };
 
-// System-scope atomic/release-acquire helpers (SM86 PTX)
-__device__ __forceinline__ void st_release_sys_u32(uint32_t* ptr, uint32_t val) {
-    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+// System-scope 64-bit release-acquire helpers (SM86 PTX) with bounded peer-fault timeout (~10s @ ~1.7 GHz)
+static constexpr int64_t kPhbSpinTimeoutCycles = 20000000000LL;
+
+__device__ __forceinline__ void st_release_sys_u64(uint64_t* ptr, uint64_t val) {
+    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
 }
 
-__device__ __forceinline__ uint32_t ld_acquire_sys_u32(const uint32_t* ptr) {
-    uint32_t val;
-    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
+__device__ __forceinline__ uint64_t ld_acquire_sys_u64(const uint64_t* ptr) {
+    uint64_t val;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
     return val;
+}
+
+__device__ __forceinline__ void phb_wait_peer_u64(const uint64_t* peer_flag, uint64_t step, uint32_t sleep_ns = 0) {
+    const int64_t t0 = clock64();
+    while (ld_acquire_sys_u64(peer_flag) < step) {
+        if ((clock64() - t0) > kPhbSpinTimeoutCycles) {
+            __trap(); // Peer GPU faulted/timed out; abort cleanly instead of hanging forever
+        }
+        if (sleep_ns > 0) {
+            asm volatile("nanosleep.u32 %0;" :: "r"(sleep_ns));
+        }
+    }
 }
 
 // Single-kernel zero-copy PHB AllReduce (all-in-one: push + spin-wait + reduce).
@@ -116,13 +131,13 @@ static __global__ void k_phb_allreduce_fused_fp16(
     half* __restrict__ dst,
     half* __restrict__ mapped_buf,
     PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
-    uint32_t* __restrict__ step_ptr,
+    uint64_t* __restrict__ step_ptr,
     int rank,
     int count_half // must be multiple of 8
 ) {
     const int tid = threadIdx.x;
     const int nthreads = blockDim.x;
-    const uint32_t step = *step_ptr + 1;
+    const uint64_t step = *step_ptr + 1;
     const int slot = int(step % PhbAllReduce2::kSlots);
     const int peer = 1 - rank;
 
@@ -134,26 +149,19 @@ static __global__ void k_phb_allreduce_fused_fp16(
         mapped_buf + (size_t(slot) * 2 + peer) * PhbAllReduce2::kMaxElems);
     uint4* dst4 = reinterpret_cast<uint4*>(dst);
 
-    // 1. Write local partial sum to mapped pinned RAM (coalesced 16B posted PCIe writes)
     for (int i = tid; i < nvec; i += nthreads) {
         my_stage[i] = src4[i];
     }
+    __threadfence_system();
     __syncthreads();
 
-    // 2. System fence + publish sequence number for peer, then spin-wait for peer
     if (tid == 0) {
-        __threadfence_system();
-        st_release_sys_u32(&mapped_flags[slot * 2 + rank].seq, step);
-        const uint32_t* peer_flag = &mapped_flags[slot * 2 + peer].seq;
-        while (ld_acquire_sys_u32(peer_flag) < step) {
-            // brief nanosleep reduces PCIe read polling pressure on PHB root complex
-            asm volatile("nanosleep.u32 64;");
-        }
+        st_release_sys_u64(&mapped_flags[slot * 2 + rank].seq, step);
+        phb_wait_peer_u64(&mapped_flags[slot * 2 + peer].seq, step, 64);
         *step_ptr = step;
     }
     __syncthreads();
 
-    // 3. Read peer partial sum from pinned RAM + accumulate in FP32/FP16x2 -> dst
     for (int i = tid; i < nvec; i += nthreads) {
         uint4 a = src4[i];
         uint4 b = __ldcv(peer_stage + i);
@@ -169,19 +177,17 @@ static __global__ void k_phb_allreduce_fused_fp16(
     }
 }
 
-// Split-phase Part 1 (Push): fire on copy_stream right after routed MoE finishes,
-// while compute_stream concurrently executes moe_shared_exp!
 static __global__ void k_phb_push_fp16(
     const half* __restrict__ src,
     half* __restrict__ mapped_buf,
     PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
-    uint32_t* __restrict__ step_ptr,
+    uint64_t* __restrict__ step_ptr,
     int rank,
     int count_half
 ) {
     const int tid = threadIdx.x;
     const int nthreads = blockDim.x;
-    const uint32_t step = *step_ptr + 1;
+    const uint64_t step = *step_ptr + 1;
     const int slot = int(step % PhbAllReduce2::kSlots);
 
     const int nvec = count_half >> 3;
@@ -192,37 +198,32 @@ static __global__ void k_phb_push_fp16(
     for (int i = tid; i < nvec; i += nthreads) {
         my_stage[i] = src4[i];
     }
+    __threadfence_system();
     __syncthreads();
     if (tid == 0) {
-        __threadfence_system();
-        st_release_sys_u32(&mapped_flags[slot * 2 + rank].seq, step);
+        st_release_sys_u64(&mapped_flags[slot * 2 + rank].seq, step);
         *step_ptr = step;
     }
 }
 
-// Split-phase Part 2 (Wait + Fused Reduce + Shared-Expert Epilogue):
-// Runs on compute_stream AFTER moe_shared_exp finishes, hiding PCIe RTT behind compute!
 static __global__ void k_phb_wait_add_shared_fp16(
     const half* __restrict__ routed_local,
     const half* __restrict__ shared_out,
     half* __restrict__ dst,
     const half* __restrict__ mapped_buf,
     const PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
-    const uint32_t* __restrict__ step_ptr,
+    const uint64_t* __restrict__ step_ptr,
     int rank,
     int count_half
 ) {
     const int tid = threadIdx.x;
     const int nthreads = blockDim.x;
-    const uint32_t step = *step_ptr;
+    const uint64_t step = *step_ptr;
     const int slot = int(step % PhbAllReduce2::kSlots);
     const int peer = 1 - rank;
 
     if (tid == 0) {
-        const uint32_t* peer_flag = &mapped_flags[slot * 2 + peer].seq;
-        while (ld_acquire_sys_u32(peer_flag) < step) {
-            asm volatile("nanosleep.u32 64;");
-        }
+        phb_wait_peer_u64(&mapped_flags[slot * 2 + peer].seq, step, 64);
     }
     __syncthreads();
 
@@ -255,13 +256,13 @@ static __global__ void k_phb_push_f32(
     const float* __restrict__ src,
     float* __restrict__ mapped_buf,
     PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
-    uint32_t* __restrict__ step_ptr,
+    uint64_t* __restrict__ step_ptr,
     int rank,
     int count_f32
 ) {
     const int tid = threadIdx.x;
     const int nthreads = blockDim.x;
-    const uint32_t step = *step_ptr + 1;
+    const uint64_t step = *step_ptr + 1;
     const int slot = int(step % PhbAllReduce2::kSlots);
 
     const int nvec = count_f32 >> 2; // 4 floats = 16 bytes
@@ -272,48 +273,11 @@ static __global__ void k_phb_push_f32(
     for (int i = tid; i < nvec; i += nthreads) {
         my_stage[i] = src4[i];
     }
+    __threadfence_system();
     __syncthreads();
     if (tid == 0) {
-        __threadfence_system();
-        st_release_sys_u32(&mapped_flags[slot * 2 + rank].seq, step);
+        st_release_sys_u64(&mapped_flags[slot * 2 + rank].seq, step);
         *step_ptr = step;
-    }
-}
-
-static __global__ void k_phb_wait_add_shared_f32(
-    const float* __restrict__ routed_local,
-    const float* __restrict__ shared_out,
-    float* __restrict__ dst,
-    const float* __restrict__ mapped_buf,
-    const PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
-    const uint32_t* __restrict__ step_ptr,
-    int rank,
-    int count_f32
-) {
-    const int tid = threadIdx.x;
-    const int nthreads = blockDim.x;
-    const uint32_t step = *step_ptr;
-    const int slot = int(step % PhbAllReduce2::kSlots);
-    const int peer = 1 - rank;
-
-    if (tid == 0) {
-        const uint32_t* peer_flag = &mapped_flags[slot * 2 + peer].seq;
-        while (ld_acquire_sys_u32(peer_flag) < step) {
-            asm volatile("nanosleep.u32 64;");
-        }
-    }
-    __syncthreads();
-
-    const int nvec = count_f32 >> 2;
-    const float4* loc4 = reinterpret_cast<const float4*>(routed_local);
-    const float4* peer4 = reinterpret_cast<const float4*>(
-        mapped_buf + (size_t(slot) * 2 + peer) * (PhbAllReduce2::kMaxElems / 2));
-    const float4* sh4 = reinterpret_cast<const float4*>(shared_out);
-    float4* dst4 = reinterpret_cast<float4*>(dst);
-
-    for (int i = tid; i < nvec; i += nthreads) {
-        float4 a = loc4[i], b = __ldcv(peer4 + i), s = sh4[i];
-        dst4[i] = make_float4(a.x + b.x + s.x, a.y + b.y + s.y, a.z + b.z + s.z, a.w + b.w + s.w);
     }
 }
 
@@ -384,12 +348,12 @@ static __global__ void k_phb_allreduce_hc_combine_f32(
     float*  __restrict__ next_hc_xn_d,       // [256]
     float* __restrict__ mapped_buf,
     PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
-    uint32_t* __restrict__ step_ptr,
+    uint64_t* __restrict__ step_ptr,
     int rank,
     float eps
 ) {
     const int tid = threadIdx.x;
-    const uint32_t step = *step_ptr + 1;
+    const uint64_t step = *step_ptr + 1;
     const int slot = int(step % PhbAllReduce2::kSlots);
     const int peer = 1 - rank;
 
@@ -403,15 +367,12 @@ static __global__ void k_phb_allreduce_hc_combine_f32(
     for (int i = tid; i < nvec; i += 256) {
         my_stage[i] = loc4[i];
     }
+    __threadfence_system();
     __syncthreads();
 
     if (tid == 0) {
-        __threadfence_system();
-        st_release_sys_u32(&mapped_flags[slot * 2 + rank].seq, step);
-        const uint32_t* peer_flag = &mapped_flags[slot * 2 + peer].seq;
-        while (ld_acquire_sys_u32(peer_flag) < step) {
-            asm volatile("nanosleep.u32 32;");
-        }
+        st_release_sys_u64(&mapped_flags[slot * 2 + rank].seq, step);
+        phb_wait_peer_u64(&mapped_flags[slot * 2 + peer].seq, step, 32);
         *step_ptr = step;
     }
     __syncthreads();
@@ -473,20 +434,17 @@ static __global__ void k_phb_wait_add_shared_hc_combine_f32(
     float*  __restrict__ next_hc_xn_d,      // [256]
     const float* __restrict__ mapped_buf,
     const PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
-    const uint32_t* __restrict__ step_ptr,
+    const uint64_t* __restrict__ step_ptr,
     int rank,
     float eps
 ) {
     const int tid = threadIdx.x;
-    const uint32_t step = *step_ptr;
+    const uint64_t step = *step_ptr;
     const int slot = int(step % PhbAllReduce2::kSlots);
     const int peer = 1 - rank;
 
     if (tid == 0) {
-        const uint32_t* peer_flag = &mapped_flags[slot * 2 + peer].seq;
-        while (ld_acquire_sys_u32(peer_flag) < step) {
-            asm volatile("nanosleep.u32 32;");
-        }
+        phb_wait_peer_u64(&mapped_flags[slot * 2 + peer].seq, step, 32);
     }
     __syncthreads();
 

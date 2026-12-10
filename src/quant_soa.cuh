@@ -1,6 +1,7 @@
 #pragma once
 
-#include "quant_k.cuh"
+#include "kernels_q8.cuh"
+#include "quant_host.hpp"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>

@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "model_common.hpp"
 #include "comm_pcie.cuh"
 
 #include <algorithm>
@@ -14,85 +15,6 @@
 namespace q4 {
 
 namespace {
-
-inline float f16_bits_to_f32_host(uint16_t h) {
-    uint32_t sign = uint32_t(h & 0x8000u) << 16;
-    uint32_t exp  = (h >> 10) & 0x1Fu;
-    uint32_t mant = h & 0x03FFu;
-    uint32_t f;
-    if (exp == 0) {
-        if (mant == 0) {
-            f = sign;
-        } else {
-            exp = 1;
-            while ((mant & 0x0400u) == 0) { mant <<= 1; --exp; }
-            mant &= 0x03FFu;
-            f = sign | ((exp + 112) << 23) | (mant << 13);
-        }
-    } else if (exp == 31) {
-        f = sign | 0x7F800000u | (mant << 13);
-    } else {
-        f = sign | ((exp + 112) << 23) | (mant << 13);
-    }
-    float out;
-    std::memcpy(&out, &f, sizeof(out));
-    return out;
-}
-
-inline void dequant_q8_0_row(const BlockQ8_0* row, int n_blocks, float* dst) {
-    for (int b = 0; b < n_blocks; ++b) {
-        float d = f16_bits_to_f32_host(row[b].d_bits);
-        const int8_t* qs = row[b].qs;
-        float* o = dst + b * 32;
-        for (int i = 0; i < 32; ++i) o[i] = d * float(qs[i]);
-    }
-}
-
-inline uint16_t f32_to_f16_bits_host(float f) {
-    __half h = __float2half(f);
-    uint16_t bits;
-    std::memcpy(&bits, &h, 2);
-    return bits;
-}
-
-inline void quantize_tensor_to_soa(const GgufTensor* t, size_t rows, size_t cols, int8_t* qs, uint16_t* d) {
-    const size_t n_blocks = rows * (cols / 32);
-    if (t->type == GgmlType::Q8_0) {
-        const BlockQ8_0* src = reinterpret_cast<const BlockQ8_0*>(t->data);
-        for (size_t b = 0; b < n_blocks; ++b) {
-            d[b] = src[b].d_bits;
-            std::memcpy(qs + b * 32, src[b].qs, 32);
-        }
-        return;
-    }
-    auto read_f = [&](size_t idx) -> float {
-        if (t->type == GgmlType::BF16) {
-            uint16_t b = reinterpret_cast<const uint16_t*>(t->data)[idx];
-            uint32_t u = uint32_t(b) << 16;
-            float f; std::memcpy(&f, &u, 4);
-            return f;
-        } else if (t->type == GgmlType::F16) {
-            return f16_bits_to_f32_host(reinterpret_cast<const uint16_t*>(t->data)[idx]);
-        } else {
-            return reinterpret_cast<const float*>(t->data)[idx];
-        }
-    };
-    for (size_t blk = 0; blk < n_blocks; ++blk) {
-        float vals[32];
-        float amax = 0.0f;
-        for (int i = 0; i < 32; ++i) {
-            vals[i] = read_f(blk * 32 + i);
-            amax = std::max(amax, std::fabs(vals[i]));
-        }
-        float scale = amax * (1.0f / 127.0f);
-        float inv   = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-        d[blk] = f32_to_f16_bits_host(scale);
-        for (int i = 0; i < 32; ++i) {
-            int q = int(std::lrintf(vals[i] * inv));
-            qs[blk * 32 + i] = int8_t(std::clamp(q, -127, 127));
-        }
-    }
-}
 
 static __global__ void k_vram_check_pattern_u64(
     const uint64_t* __restrict__ ptr,
@@ -173,19 +95,6 @@ static size_t quarantine_bad_vram(int dev_id, std::vector<void*>& quarantined) {
     return clean_bytes;
 }
 
-inline void unpack_q8_0_blocks_to_soa(
-    const BlockQ8_0* src,
-    size_t n_blocks,
-    int8_t* dst_qs,
-    uint16_t* dst_d
-) {
-    for (size_t b = 0; b < n_blocks; ++b) {
-        dst_d[b] = src[b].d_bits;
-        std::memcpy(dst_qs + b * 32, src[b].qs, 32);
-    }
-}
-
-// Universal row converter: handles Q8_0 (zero-copy fast path), Q4_K, Q5_K, Q6_K, IQ4_XS, F32, BF16 -> SOA Q8_0!
 inline void unpack_gguf_rows_to_soa_q8(
     const GgufTensor* t,
     size_t start_row,
@@ -194,57 +103,10 @@ inline void unpack_gguf_rows_to_soa_q8(
     int8_t* dst_qs,
     uint16_t* dst_d
 ) {
-    const size_t nb32 = size_t(cols / 32);
-    if (t->type == GgmlType::Q8_0) {
-        const BlockQ8_0* src = reinterpret_cast<const BlockQ8_0*>(t->data) + start_row * nb32;
-        unpack_q8_0_blocks_to_soa(src, n_rows * nb32, dst_qs, dst_d);
-        return;
-    }
-    std::vector<float> row_f(cols);
-    const size_t nb256 = size_t(cols / 256);
-    for (size_t r = 0; r < n_rows; ++r) {
-        const size_t gr = start_row + r;
-        switch (t->type) {
-            case GgmlType::F32:
-                std::memcpy(row_f.data(), reinterpret_cast<const float*>(t->data) + gr * cols, cols * sizeof(float));
-                break;
-            case GgmlType::BF16: {
-                const uint16_t* s = reinterpret_cast<const uint16_t*>(t->data) + gr * cols;
-                for (int i = 0; i < cols; ++i) {
-                    uint32_t u = uint32_t(s[i]) << 16;
-                    std::memcpy(&row_f[i], &u, 4);
-                }
-                break;
-            }
-            case GgmlType::Q4_K:
-                dequant_q4_k_row(reinterpret_cast<const BlockQ4_K*>(t->data) + gr * nb256, row_f.data(), cols);
-                break;
-            case GgmlType::Q5_K:
-                dequant_q5_k_row(reinterpret_cast<const BlockQ5_K*>(t->data) + gr * nb256, row_f.data(), cols);
-                break;
-            case GgmlType::Q6_K:
-                dequant_q6_k_row(reinterpret_cast<const BlockQ6_K*>(t->data) + gr * nb256, row_f.data(), cols);
-                break;
-            case GgmlType::IQ4_XS:
-                dequant_iq4_xs_row(reinterpret_cast<const BlockIQ4_XS*>(t->data) + gr * nb256, row_f.data(), cols);
-                break;
-            default:
-                std::memset(row_f.data(), 0, cols * sizeof(float));
-                break;
-        }
-        for (size_t b = 0; b < nb32; ++b) {
-            const float* x = row_f.data() + b * 32;
-            float amax = 0.0f;
-            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[i]));
-            float scale = amax * (1.0f / 127.0f);
-            float inv   = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-            dst_d[r * nb32 + b] = f32_to_f16_bits_host(scale);
-            int8_t* q = dst_qs + r * cols + b * 32;
-            for (int i = 0; i < 32; ++i) {
-                int v = int(std::lrintf(x[i] * inv));
-                q[i] = int8_t(std::clamp(v, -127, 127));
-            }
-        }
+    std::string err;
+    if (!unpack_gguf_rows_to_soa_q8_checked(t, start_row, n_rows, cols, dst_qs, dst_d, err)) {
+        std::fprintf(stderr, "[silex] FATAL weight unpack error: %s\n", err.c_str());
+        std::abort();
     }
 }
 
@@ -351,17 +213,30 @@ struct ArenaBuilder {
     }
 
     // Upload everything into a single clean VRAM arena (quarantine_bad_vram already ran before!).
-    bool upload(int dev_id, uint8_t** arena_out, size_t* bytes_out) {
+    bool upload(int dev_id, uint8_t** arena_out, size_t* bytes_out, std::string& err) {
         Q4_CUDA_CHECK(cudaSetDevice(dev_id));
         uint8_t* base = nullptr;
-        Q4_CUDA_CHECK(cudaMalloc(&base, total));
+        cudaError_t alloc_err = cudaMalloc(&base, total);
+        if (alloc_err != cudaSuccess) {
+            err = "GPU" + std::to_string(dev_id) + " cudaMalloc(" + std::to_string(total) +
+                  " B) failed: " + cudaGetErrorString(alloc_err);
+            return false;
+        }
 
         uint32_t* d_err = nullptr;
         Q4_CUDA_CHECK(cudaMalloc(&d_err, sizeof(uint32_t)));
         uint32_t arena_errs = test_vram_region_gpu(base, total, d_err);
         Q4_CUDA_CHECK(cudaFree(d_err));
         if (arena_errs > 0) {
-            std::fprintf(stderr, "[silex] WARNING: GPU%d arena reported %u bit errors after quarantine!\n",
+            if (!allow_unverified_vram()) {
+                cudaFree(base);
+                err = "GPU" + std::to_string(dev_id) + " arena reported " + std::to_string(arena_errs) +
+                      " VRAM bit errors after quarantine (refusing to serve corrupted weights; "
+                      "set SILEX_ALLOW_UNVERIFIED_VRAM=1 to override)";
+                return false;
+            }
+            std::fprintf(stderr, "[silex] WARNING: GPU%d arena reported %u bit errors after quarantine "
+                                 "(continuing because SILEX_ALLOW_UNVERIFIED_VRAM=1)\n",
                          dev_id, arena_errs);
         }
 
@@ -450,13 +325,17 @@ bool Qwen4Model::load(const std::string& trunk_path,
         return t;
     };
 
-    const GgufTensor* t_embd = req(trunk_gguf, "token_embd.weight");
-    const GgufTensor* t_ple  = req(ple_gguf, "per_layer_token_embd.weight");
-    const GgufTensor* t_out  = req(trunk_gguf, "output.weight");
+    const GgufTensor* t_embd = require_gguf_tensor(trunk_gguf, "token_embd.weight", err, Qwen4Config::kEmbd, Qwen4Config::kVocab);
+    const GgufTensor* t_ple  = require_gguf_tensor(ple_gguf, "per_layer_token_embd.weight", err, Qwen4Config::kPleHeadDim);
+    const GgufTensor* t_out  = require_gguf_tensor(trunk_gguf, "output.weight", err, Qwen4Config::kEmbd, Qwen4Config::kVocab);
     const GgufTensor* t_oh_n = req(trunk_gguf, "output_hc_norm.weight");
     const GgufTensor* t_oh_d = req(trunk_gguf, "output_hc_down.weight");
     const GgufTensor* t_oh_u = req(trunk_gguf, "output_hc_up.weight");
     if (!t_embd || !t_ple || !t_out || !t_oh_n || !t_oh_d || !t_oh_u) return false;
+    if (!is_supported_embd_type(t_embd->type)) {
+        err = std::string("Unsupported token_embd.weight type: ") + ggml_type_info(t_embd->type).name;
+        return false;
+    }
     if (t_ple->type != GgmlType::Q8_0) {
         err = "per_layer_token_embd.weight must be Q8_0 (pass the Q8_0 PLE shard, e.g. Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf)";
         return false;
@@ -703,8 +582,8 @@ bool Qwen4Model::load(const std::string& trunk_path,
                 if (!t_iq || !t_ik || !t_iqn || !t_ikn) return false;
                 ab[r].add_q8_custom(Qwen4Config::kQsaIdxQK, 2048, &lw.idx_qk_proj,
                     [t_iq, t_ik](int8_t* qs, uint16_t* d) {
-                        quantize_tensor_to_soa(t_iq, 512, 2048, qs + 0,           d + 0);
-                        quantize_tensor_to_soa(t_ik, 128, 2048, qs + 512ULL*2048, d + 512ULL*64);
+                        unpack_gguf_rows_to_soa_q8(t_iq, 0, 512, 2048, qs + 0,           d + 0);
+                        unpack_gguf_rows_to_soa_q8(t_ik, 0, 128, 2048, qs + 512ULL*2048, d + 512ULL*64);
                     });
                 ab[r].add_raw(t_iqn->data, t_iqn->nbytes, &lw.idx_q_norm);
                 ab[r].add_raw(t_ikn->data, t_ikn->nbytes, &lw.idx_k_norm);
@@ -837,8 +716,10 @@ bool Qwen4Model::load(const std::string& trunk_path,
         prefault_sink.fetch_add(acc, std::memory_order_relaxed);
     };
 
-    std::thread th0([&] { ab[0].upload(0, &gpu[0].vram_arena, &gpu[0].vram_bytes); });
-    std::thread th1([&] { ab[1].upload(1, &gpu[1].vram_arena, &gpu[1].vram_bytes); });
+    bool ok0 = false, ok1 = false;
+    std::string err0, err1;
+    std::thread th0([&] { ok0 = ab[0].upload(0, &gpu[0].vram_arena, &gpu[0].vram_bytes, err0); });
+    std::thread th1([&] { ok1 = ab[1].upload(1, &gpu[1].vram_arena, &gpu[1].vram_bytes, err1); });
     std::thread pf_emb([&] { prefault_range(t_embd->data, t_embd->nbytes, 0, 1); });
     std::thread pf_ple[4];
     for (int i = 0; i < 4; ++i) {
@@ -849,6 +730,11 @@ bool Qwen4Model::load(const std::string& trunk_path,
     pf_emb.join();
     for (int i = 0; i < 4; ++i) pf_ple[i].join();
     (void)prefault_sink.load();
+    if (!ok0 || !ok1) {
+        err = !ok0 ? err0 : err1;
+        destroy();
+        return false;
+    }
 
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("[silex] Loaded %s SOA TP=2/EP=2 (%d/%d experts) in %.2f s | "
@@ -877,45 +763,16 @@ void Qwen4Model::destroy() {
 }
 
 void Qwen4Model::lookup_token_embd(int32_t tok, float* out_f32) const {
-    if (token_embd_type == GgmlType::Q8_0) {
-        constexpr int n_blocks = Qwen4Config::kEmbd / 32; // 64
-        dequant_q8_0_row(h_token_embd + size_t(tok) * n_blocks, n_blocks, out_f32);
-    } else if (token_embd_type == GgmlType::Q5_K) {
-        constexpr int nb256 = Qwen4Config::kEmbd / 256; // 8
-        dequant_q5_k_row(reinterpret_cast<const BlockQ5_K*>(h_token_embd_raw) + size_t(tok) * nb256, out_f32, Qwen4Config::kEmbd);
-    } else if (token_embd_type == GgmlType::Q6_K) {
-        constexpr int nb256 = Qwen4Config::kEmbd / 256;
-        dequant_q6_k_row(reinterpret_cast<const BlockQ6_K*>(h_token_embd_raw) + size_t(tok) * nb256, out_f32, Qwen4Config::kEmbd);
-    } else if (token_embd_type == GgmlType::Q4_K) {
-        constexpr int nb256 = Qwen4Config::kEmbd / 256;
-        dequant_q4_k_row(reinterpret_cast<const BlockQ4_K*>(h_token_embd_raw) + size_t(tok) * nb256, out_f32, Qwen4Config::kEmbd);
-    } else {
-        std::memset(out_f32, 0, Qwen4Config::kEmbd * sizeof(float));
+    if (!lookup_token_embd_host(h_token_embd_raw, token_embd_type, tok,
+                                Qwen4Config::kVocab, Qwen4Config::kEmbd, out_f32)) {
+        std::fprintf(stderr, "[silex] WARNING: out-of-range token id %d (vocab=%d)\n", tok, Qwen4Config::kVocab);
     }
 }
 
 void Qwen4Model::lookup_ple_embd(int32_t tok_cur, int32_t tok_prev1, int32_t tok_prev2, float* out_f32) const {
-    constexpr int32_t eos = Qwen4Config::kPleEosId;
-    int64_t ctx[3];
-    ctx[0] = tok_cur;
-    bool cut = (tok_prev1 < 0 || tok_prev1 == eos);
-    ctx[1] = cut ? eos : tok_prev1;
-    cut = cut || (tok_prev2 < 0 || tok_prev2 == eos);
-    ctx[2] = cut ? eos : tok_prev2;
-
-    constexpr int head_blocks = Qwen4Config::kPleHeadDim / 32; // 4 blocks = 128 elems
-    for (int n = 2; n <= 3; ++n) {
-        uint64_t mixed = uint64_t(ctx[0]) * ple_mult[0];
-        for (int j = 1; j < n; ++j) {
-            mixed ^= uint64_t(ctx[j]) * ple_mult[j];
-        }
-        const int base = (n - 2) * 8;
-        for (int g = 0; g < 8; ++g) {
-            const int h_i = base + g;
-            const uint64_t row = (mixed % ple_head_vocab[h_i]) + ple_head_offset[h_i];
-            dequant_q8_0_row(h_ple_table + row * head_blocks, head_blocks, out_f32 + h_i * Qwen4Config::kPleHeadDim);
-        }
-    }
+    lookup_ple_embd_host(h_ple_table, ple_mult, ple_head_vocab, ple_head_offset,
+                         tok_cur, tok_prev1, tok_prev2,
+                         Qwen4Config::kVocab, Qwen4Config::kPleEosId, Qwen4Config::kPleHeadDim, out_f32);
 }
 
 } // namespace q4

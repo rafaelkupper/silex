@@ -1,6 +1,7 @@
 CUDA_HOME ?= /usr/local/cuda
 NVCC      ?= $(CUDA_HOME)/bin/nvcc
 CXX       ?= g++
+PYTHON    ?= python3
 ARCH      ?= sm_86
 
 CXXFLAGS  := -O3 -std=c++20 -Wall -Wextra -Isrc
@@ -8,7 +9,7 @@ NVCCFLAGS := -O3 -std=c++20 -arch=$(ARCH) -Isrc --use_fast_math -Xcompiler -Wall
 
 BUILD_DIR ?= build
 
-.PHONY: all daemons tests m0 m1 m2b m3 m4 m5 clean
+.PHONY: all daemons tests test-cpu m0 m1 m2b m3 m4 m5 clean
 
 all: daemons tests
 
@@ -26,11 +27,19 @@ $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
 CORE_SRCS := src/engine.cu src/model.cu src/dflash2.cu src/loop_adapter.cu src/gguf.cpp
-CORE_HDRS := src/engine.hpp src/model.hpp src/dflash2.hpp src/loop_adapter.hpp \
+CORE_HDRS := src/engine.hpp src/model.hpp src/model_common.hpp src/daemon_common.hpp \
+             src/dflash2.hpp src/loop_adapter.hpp \
              src/kernels_q8.cuh src/kernels_layers.cuh src/kernels_batch.cuh \
              src/kernels_ragged.cuh src/kernels_tc.cuh src/kv_cache.cuh \
-             src/quant_k.cuh src/quant_soa.cuh src/comm_pcie.cuh \
+             src/quant_host.hpp src/quant_soa.cuh src/comm_pcie.cuh \
              src/gguf.hpp src/sampler.hpp src/suffix_drafter.hpp
+
+$(BUILD_DIR)/test_host_unit: tests/test_host_unit.cpp src/gguf.cpp src/gguf.hpp src/quant_host.hpp src/model_common.hpp src/sampler.hpp src/suffix_drafter.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -o $@ tests/test_host_unit.cpp src/gguf.cpp
+
+test-cpu: $(BUILD_DIR)/test_host_unit
+	$(BUILD_DIR)/test_host_unit
+	$(PYTHON) -m unittest discover -s tests -p 'test_*_unit.py' -v
 
 $(BUILD_DIR)/bench_pcie_allreduce: tests/bench_pcie_allreduce.cu src/comm_pcie.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -o $@ tests/bench_pcie_allreduce.cu -lpthread
@@ -51,7 +60,8 @@ $(BUILD_DIR)/silex-daemon: src/server_daemon.cu $(CORE_SRCS) $(CORE_HDRS) | $(BU
 	$(NVCC) $(NVCCFLAGS) -o $@ src/server_daemon.cu $(CORE_SRCS) -lpthread
 
 CORE_1GPU_SRCS := src/engine_1gpu.cu src/model.cu src/dflash2.cu src/gguf.cpp
-CORE_1GPU_HDRS := src/engine_1gpu.hpp src/quant_k.cuh src/quant_soa.cuh src/dflash2.hpp \
+CORE_1GPU_HDRS := src/engine_1gpu.hpp src/model_common.hpp src/daemon_common.hpp \
+                  src/quant_host.hpp src/quant_soa.cuh src/dflash2.hpp \
                   src/kernels_q8.cuh src/kernels_layers.cuh src/kernels_batch.cuh \
                   src/kv_cache.cuh src/gguf.hpp src/sampler.hpp src/suffix_drafter.hpp
 

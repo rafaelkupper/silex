@@ -8,17 +8,20 @@ import time
 import urllib.request
 
 
-def run_case(base_url, model_id, name, msgs, max_tok=400, temp=0.0, effort="off", loop_p=1):
+def run_case(base_url, model_id, name, msgs, max_tok=400, temp=0.0, effort="off", loop_p=1, top_p=0.95, min_p=None):
     payload = {
         "model": model_id,
         "messages": msgs,
         "max_tokens": max_tok,
         "temperature": temp,
+        "top_p": top_p,
         "reasoning_effort": effort,
         "chat_template_kwargs": {"enable_thinking": (effort != "off")},
         "loop_passes": loop_p,
         "stream": False,
     }
+    if min_p is not None:
+        payload["min_p"] = min_p
     req = urllib.request.Request(
         f"{base_url}/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
@@ -103,9 +106,22 @@ def main():
     run_case(base, args.model_id, "strata_code_cpp_512", [{"role": "user", "content": s_cpp}], max_tok=512, temp=0.0, effort="off")
     run_case(base, args.model_id, "strata_math_think_512", [{"role": "user", "content": s_math}], max_tok=512, temp=0.0, effort="medium", loop_p=1)
 
-    # 6. Looped T=2 Thinking (Strata baseline: 99.0 tok/s)
+    # 6. Real-world day-to-day coding (medium reasoning effort, sampled temp=0.6 / top_p=0.95 / min_p=0.05)
+    real_coding_p = (
+        "Implement a production-grade async TypeScript sliding-window rate limiter middleware "
+        "with per-key burst limits, an atomic Redis Lua script, graceful in-memory fallback on "
+        "Redis timeout, and unit tests covering race conditions and clock skew."
+    )
+    run_case(base, args.model_id, "real_coding_med_samp_t1",
+             [{"role": "user", "content": real_coding_p}],
+             max_tok=4096, temp=0.6, top_p=0.95, min_p=0.05, effort="medium", loop_p=1)
+
+    # 7. Looped T=2 Thinking (Strata baseline: 99.0 tok/s) & Real Coding T=2
     if args.test_loop:
         run_case(base, args.model_id, "looped_t2_think_256", [{"role": "user", "content": math1}], max_tok=256, temp=0.0, effort="medium", loop_p=2)
+        run_case(base, args.model_id, "real_coding_med_samp_t2",
+                 [{"role": "user", "content": real_coding_p}],
+                 max_tok=4096, temp=0.6, top_p=0.95, min_p=0.05, effort="medium", loop_p=2)
 
 
 if __name__ == "__main__":

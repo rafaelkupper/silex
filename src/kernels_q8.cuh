@@ -1,17 +1,11 @@
 #pragma once
 
+#include "quant_host.hpp"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 
 namespace q4 {
-
-// Exact GGML Q8_0 block (disk/GGUF format): 2-byte FP16 scale + 32 int8 weights = 34 bytes / 32 elems
-struct __attribute__((packed)) BlockQ8_0 {
-    uint16_t d_bits; // IEEE-754 half
-    int8_t qs[32];
-};
-static_assert(sizeof(BlockQ8_0) == 34, "BlockQ8_0 must be 34 bytes");
 
 // GPU-resident 16-byte-aligned SOA Q8_0 weight matrix (exact same VRAM footprint: 32 + 2 = 34 B / 32 elems!)
 struct MatQ8_0 {
@@ -149,54 +143,6 @@ __global__ void k_gemv_q8_dp4a(
     if (lane == 0) y[row] = sum;
 }
 
-// Split-K=4 1-CTA-per-row SM86 __dp4a GEMV for tall-skinny wide-K matrices like hc_down_inj [260, 8192]!
-// 260 CTAs x 4 warps = 1040 warps -> saturates all 82 SMs at > 800 GB/s!
-// Launch: grid = N, block = 128 (4 warps per row!)
-template <int K>
-__global__ void k_gemv_q8_dp4a_splitk4(
-    MatQ8_0 W,
-    const int8_t* __restrict__ x_qs,
-    const float*  __restrict__ x_d,
-    float* __restrict__ y
-) {
-    constexpr int n_blocks = K >> 5;         // 256 for K=8192
-    constexpr int blk_per_w = n_blocks >> 2; // 64 blocks per warp
-    const int row  = blockIdx.x;
-    const int wid  = threadIdx.x >> 5;       // 0..3
-    const int lane = threadIdx.x & 31;
-
-    const int b_start = wid * blk_per_w;
-    const int b_end   = b_start + blk_per_w;
-    const int b0      = b_start + (lane >> 1);
-    const int hb      = lane & 1;
-
-    const int4* w4 = reinterpret_cast<const int4*>(W.qs + size_t(row) * K);
-    const half* wd = W.d + size_t(row) * n_blocks;
-    const int4* x4 = reinterpret_cast<const int4*>(x_qs);
-
-    float acc = 0.0f;
-    #pragma unroll
-    for (int b = b0; b < b_end; b += 16) {
-        const int vec_idx = (b << 1) | hb;
-        int4 wv = __ldcs(w4 + vec_idx);
-        int4 xv = __ldg(x4 + vec_idx);
-        int isum = __dp4a(wv.x, xv.x, 0);
-        isum = __dp4a(wv.y, xv.y, isum);
-        isum = __dp4a(wv.z, xv.z, isum);
-        isum = __dp4a(wv.w, xv.w, isum);
-        float scale = __half2float(__ldg(wd + b)) * __ldg(x_d + b);
-        acc = fmaf(scale, static_cast<float>(isum), acc);
-    }
-    acc = warp_sum(acc);
-
-    __shared__ float sm[4];
-    if (lane == 0) sm[wid] = acc;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        y[row] = sm[0] + sm[1] + sm[2] + sm[3];
-    }
-}
-
 // Fused HC Up + Mix + Q8_1 Quantize (4-stream loads pipelined in parallel!)
 // Launch: grid = 64 (32 dims per CTA = 1 exact Q8_1 block!), block = 256 (16 half-warps)
 static __global__ void k_hc_up_mix_quant_dp4a(
@@ -276,46 +222,6 @@ static __global__ void k_hc_up_mix_quant_dp4a(
         float v = s_cur[tid];
         cur_out[d_base + tid] = v;
         warp_quant_q8_1(v, cur_qs + d_base, cur_d + blockIdx.x, tid);
-    }
-}
-
-// Split-K=4 1-CTA-per-row F32 GEMV for MoE Router [256, 2048] -> saturates 82 SMs at > 800 GB/s!
-// Launch: grid = 256, block = 128 (4 warps/row, K = 2048 = 512 float4s -> 128 float4s/warp = 4/thread!)
-static __global__ void k_gemv_f32_splitk4_2048(
-    const float* __restrict__ W, // [256, 2048]
-    const float* __restrict__ x, // [2048]
-    float* __restrict__ y        // [256]
-) {
-    const int row  = blockIdx.x;
-    const int wid  = threadIdx.x >> 5; // 0..3
-    const int lane = threadIdx.x & 31;
-
-    const float4* wr = reinterpret_cast<const float4*>(W + size_t(row) * 2048);
-    const float4* xr = reinterpret_cast<const float4*>(x);
-
-    const int base = wid * 128 + lane;
-    float4 w0 = __ldcs(wr + base + 0);
-    float4 w1 = __ldcs(wr + base + 32);
-    float4 w2 = __ldcs(wr + base + 64);
-    float4 w3 = __ldcs(wr + base + 96);
-
-    float4 x0 = __ldg(xr + base + 0);
-    float4 x1 = __ldg(xr + base + 32);
-    float4 x2 = __ldg(xr + base + 64);
-    float4 x3 = __ldg(xr + base + 96);
-
-    float acc = 0.0f;
-    acc = fmaf(w0.x, x0.x, acc); acc = fmaf(w0.y, x0.y, acc); acc = fmaf(w0.z, x0.z, acc); acc = fmaf(w0.w, x0.w, acc);
-    acc = fmaf(w1.x, x1.x, acc); acc = fmaf(w1.y, x1.y, acc); acc = fmaf(w1.z, x1.z, acc); acc = fmaf(w1.w, x1.w, acc);
-    acc = fmaf(w2.x, x2.x, acc); acc = fmaf(w2.y, x2.y, acc); acc = fmaf(w2.z, x2.z, acc); acc = fmaf(w2.w, x2.w, acc);
-    acc = fmaf(w3.x, x3.x, acc); acc = fmaf(w3.y, x3.y, acc); acc = fmaf(w3.z, x3.z, acc); acc = fmaf(w3.w, x3.w, acc);
-
-    acc = warp_sum(acc);
-    __shared__ float sm[4];
-    if (lane == 0) sm[wid] = acc;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        y[row] = sm[0] + sm[1] + sm[2] + sm[3];
     }
 }
 
@@ -503,84 +409,6 @@ static __global__ void k_moe_ep2_down_dp4a(
     }
     float total = warp_sum(lane_acc);
     if (lane == 0) partial_out_f32[row] = total;
-}
-
-// Paired-Warp Shared Expert Gate + Up + SiLU + Scalar Gate (CTA 0)!
-// Launch: grid = 512 / 4 = 128, block = 256 (8 warps = 4 rows/CTA)
-static __global__ void k_shexp_gate_up_silu_f32_dp4a(
-    MatQ8_0 W_gate_up,                      // [1024, 2048] (row 2*r=gate, 2*r+1=up)
-    const float*  __restrict__ w_shexp_gate,// [2048]
-    const float*  __restrict__ x_f32,       // [2048]
-    const int8_t* __restrict__ x_qs,        // [2048]
-    const float*  __restrict__ x_d,         // [64]
-    float* __restrict__ mid_f32,            // [512]
-    float* __restrict__ out_scalar_gate     // [1]
-) {
-    const int tid  = threadIdx.x;
-    const int wid  = tid >> 5;
-    const int lane = tid & 31;
-    const int pair = wid >> 1;
-    const int is_up = wid & 1;
-    const int row  = blockIdx.x * 4 + pair;
-
-    const size_t full_row = size_t(row) * 2 + is_up;
-    float val = q8_soa_row_dot_warp_ldg<2048>(
-        W_gate_up.qs + full_row * 2048,
-        W_gate_up.d  + full_row * 64,
-        x_qs, x_d, lane);
-
-    __shared__ float s_gu[8];
-    if (lane == 0) s_gu[wid] = val;
-    __syncthreads();
-
-    if (tid < 4) {
-        float g = s_gu[tid * 2 + 0];
-        float u = s_gu[tid * 2 + 1];
-        mid_f32[blockIdx.x * 4 + tid] = (g / (1.0f + expf(-g))) * u;
-    }
-
-    if (blockIdx.x == 0) {
-        float acc = 0.0f;
-        const float4* w4 = reinterpret_cast<const float4*>(w_shexp_gate);
-        const float4* xf4 = reinterpret_cast<const float4*>(x_f32);
-        for (int i = tid; i < 512; i += 256) {
-            float4 wv = w4[i], xv = xf4[i];
-            acc = fmaf(wv.x, xv.x, acc);
-            acc = fmaf(wv.y, xv.y, acc);
-            acc = fmaf(wv.z, xv.z, acc);
-            acc = fmaf(wv.w, xv.w, acc);
-        }
-        acc = warp_sum(acc);
-        __shared__ float sm[8];
-        if (lane == 0) sm[wid] = acc;
-        __syncthreads();
-        if (tid == 0) {
-            float s = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) s += sm[i];
-            *out_scalar_gate = 1.0f / (1.0f + expf(-s));
-        }
-    }
-}
-
-// Zero-Smem L1-Direct Shared Expert Down Projection (1 warp/row!)
-// Launch: grid = 2048 / 4 = 512, block = 128
-static __global__ void k_shexp_down_gated_dp4a(
-    MatQ8_0 W_down,
-    const int8_t* __restrict__ mid_qs, // [512]
-    const float*  __restrict__ mid_d,  // [16]
-    const float*  __restrict__ scalar_gate,
-    float* __restrict__ out_f32
-) {
-    const int wid  = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int row  = blockIdx.x * 4 + wid;
-
-    float v = q8_soa_row_dot_warp_ldg<512>(
-        W_down.qs + size_t(row) * 512,
-        W_down.d  + size_t(row) * 16,
-        mid_qs, mid_d, lane);
-    if (lane == 0) out_f32[row] = v * (*scalar_gate);
 }
 
 // Sharded LM-Head SM86 __dp4a GEMV + local logits + block argmax (L1-direct, 872+ GB/s!)

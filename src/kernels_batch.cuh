@@ -605,159 +605,6 @@ static __global__ void k_gdn_norm_gated_sigmoid_quant_batch_tp2(
 // 4. Batched TP=2 QSA (Causal Attention for T=1..64 -> Exact Rollback-Free!)
 // =============================================================================
 
-// Launch: grid = dim3(9, T), block = 256 (reads pos0 from pkt -> CUDA Graph safe!)
-static __global__ void k_qsa_prep_qk_rope_kv_batch_tp2(
-    const float* __restrict__ qkv_buf,  // [T, 4608]
-    const float* __restrict__ q_norm_w, // [256]
-    const float* __restrict__ k_norm_w, // [256]
-    float* __restrict__ q_out,          // [T, 8, 256]
-    float* __restrict__ gate_out,       // [T, 8, 256]
-    half*  __restrict__ k_cache,        // [max_seq, 256]
-    half*  __restrict__ v_cache,        // [max_seq, 256]
-    const BatchInputPacket* __restrict__ pkt,
-    float eps,
-    float rope_base
-) {
-    const int blk  = blockIdx.x;
-    const int t    = blockIdx.y;
-    const int d    = threadIdx.x;
-    const bool is_q = (blk < 8);
-    const int pos  = pkt->pos + t;
-
-    const float* qkv_t = qkv_buf + size_t(t) * 4608;
-    const float* src   = is_q ? (qkv_t + blk * 512) : (qkv_t + 4096);
-    const float* nw    = is_q ? q_norm_w : k_norm_w;
-
-    if (is_q) {
-        gate_out[size_t(t) * 2048 + blk * 256 + d] = qkv_t[blk * 512 + 256 + d];
-    } else {
-        v_cache[size_t(pos) * 256 + d] = __float2half(qkv_t[4352 + d]);
-    }
-
-    float x = src[d];
-    float ss = warp_sum(x * x);
-    __shared__ float sm[8];
-    int wid = d >> 5;
-    int lane = d & 31;
-    if (lane == 0) sm[wid] = ss;
-    __syncthreads();
-    __shared__ float s_norm[256];
-    __shared__ float inv_rms;
-    if (d == 0) {
-        float tot = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) tot += sm[i];
-        inv_rms = rsqrtf(tot * (1.0f / 256.0f) + eps);
-    }
-    __syncthreads();
-    s_norm[d] = x * inv_rms * nw[d];
-    __syncthreads();
-
-    float out_v = s_norm[d];
-    if (d < 64) {
-        int pair_i = (d < 32) ? d : (d - 32);
-        float inv_freq = powf(rope_base, -2.0f * float(pair_i) / 64.0f);
-        float angle = float(pos) * inv_freq;
-        float c = cosf(angle);
-        float s = sinf(angle);
-        float x0 = s_norm[pair_i];
-        float x1 = s_norm[pair_i + 32];
-        out_v = (d < 32) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
-    }
-
-    if (is_q) {
-        q_out[size_t(t) * 2048 + blk * 256 + d] = out_v;
-    } else {
-        k_cache[size_t(pos) * 256 + d] = __float2half(out_v);
-    }
-}
-
-// Split-K Batched Causal FlashDecoding (matches T=1 kQsaSplitK=4 AND saturates all 82 SMs!)
-// Stage 1: Launch grid = dim3(8, T, kQsaSplitK), block = 32 (256 CTAs for T=8!)
-static __global__ void k_qsa_flash_causal_splitk_batch_tp2(
-    const float* __restrict__ q,       // [T, 8, 256]
-    const half*  __restrict__ k_cache, // [max_seq, 256]
-    const half*  __restrict__ v_cache, // [max_seq, 256]
-    float* __restrict__ split_acc,     // [T, kQsaSplitK, 8, 256]
-    float* __restrict__ split_m,       // [T, kQsaSplitK, 8]
-    float* __restrict__ split_l,       // [T, kQsaSplitK, 8]
-    const BatchInputPacket* __restrict__ pkt
-) {
-    const int qh   = blockIdx.x; // 0..7
-    const int qt   = blockIdx.y; // 0..T-1
-    const int sk   = blockIdx.z; // 0..kQsaSplitK-1
-    const int lane = threadIdx.x;
-
-    const int seq_len = pkt->pos + qt + 1;
-    const int chunk = (seq_len + kQsaSplitK - 1) / kQsaSplitK;
-    const int t0 = sk * chunk;
-    const int t1 = min(seq_len, t0 + chunk);
-
-    const size_t ml_idx = (size_t(qt) * kQsaSplitK + sk) * 8 + qh;
-    if (t0 >= t1) {
-        if (lane == 0) {
-            split_m[ml_idx] = -1e30f;
-            split_l[ml_idx] = 0.0f;
-        }
-        return;
-    }
-
-    const float4* q4 = reinterpret_cast<const float4*>(q + size_t(qt) * 2048 + qh * 256);
-    float4 qa = q4[lane * 2 + 0];
-    float4 qb = q4[lane * 2 + 1];
-    float q0 = qa.x * 0.0625f, q1 = qa.y * 0.0625f, q2 = qa.z * 0.0625f, q3 = qa.w * 0.0625f;
-    float q4v = qb.x * 0.0625f, q5 = qb.y * 0.0625f, q6 = qb.z * 0.0625f, q7 = qb.w * 0.0625f;
-
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-    float m_max = -1e30f;
-    float l_sum = 0.0f;
-
-    for (int t = t0; t < t1; ++t) {
-        const uint4 kv = __ldg(reinterpret_cast<const uint4*>(k_cache + size_t(t) * 256) + lane);
-        const half2* kh = reinterpret_cast<const half2*>(&kv);
-        float2 k01 = __half22float2(kh[0]);
-        float2 k23 = __half22float2(kh[1]);
-        float2 k45 = __half22float2(kh[2]);
-        float2 k67 = __half22float2(kh[3]);
-
-        float dot = q0 * k01.x + q1 * k01.y + q2 * k23.x + q3 * k23.y
-                  + q4v * k45.x + q5 * k45.y + q6 * k67.x + q7 * k67.y;
-        float score = warp_sum(dot);
-        score = __shfl_sync(0xFFFFFFFFu, score, 0);
-
-        float new_max = fmaxf(m_max, score);
-        float alpha = expf(m_max - new_max);
-        float beta  = expf(score - new_max);
-        l_sum = l_sum * alpha + beta;
-        m_max = new_max;
-
-        const uint4 vv = __ldg(reinterpret_cast<const uint4*>(v_cache + size_t(t) * 256) + lane);
-        const half2* vh = reinterpret_cast<const half2*>(&vv);
-        float2 v01 = __half22float2(vh[0]);
-        float2 v23 = __half22float2(vh[1]);
-        float2 v45 = __half22float2(vh[2]);
-        float2 v67 = __half22float2(vh[3]);
-
-        a0 = fmaf(beta, v01.x, a0 * alpha);
-        a1 = fmaf(beta, v01.y, a1 * alpha);
-        a2 = fmaf(beta, v23.x, a2 * alpha);
-        a3 = fmaf(beta, v23.y, a3 * alpha);
-        a4 = fmaf(beta, v45.x, a4 * alpha);
-        a5 = fmaf(beta, v45.y, a5 * alpha);
-        a6 = fmaf(beta, v67.x, a6 * alpha);
-        a7 = fmaf(beta, v67.y, a7 * alpha);
-    }
-
-    float4* dst4 = reinterpret_cast<float4*>(split_acc + ml_idx * 256);
-    dst4[lane * 2 + 0] = make_float4(a0, a1, a2, a3);
-    dst4[lane * 2 + 1] = make_float4(a4, a5, a6, a7);
-    if (lane == 0) {
-        split_m[ml_idx] = m_max;
-        split_l[ml_idx] = l_sum;
-    }
-}
-
 // Stage 2: Merge kQsaSplitK splits + sigmoid gate + Q8_1 quantize!
 // Launch: grid = dim3(8, T), block = 256
 static __global__ void k_qsa_flash_reduce_gated_quant_batch_tp2(
@@ -1001,172 +848,6 @@ static __global__ void k_moe_group_experts_batch(
     }
 }
 
-// Grouped EP=2 MoE Gate+Up+SiLU: specialized cnt==1 / cnt==2 / TB=4 paths -> ZERO register spill, peak DRAM BW!
-// Launch: grid = dim3(512 / 16, max_u), block = 128
-static __global__ void k_moe_batch_gate_up_dp4a(
-    MatQ8_0 W_gate_up_local,              // [exp_count * 1024, 2048]
-    const int8_t*  __restrict__ x_qs,     // [T, 2048]
-    const float*   __restrict__ x_d,      // [T, 64]
-    const int32_t* __restrict__ uniq_e,   // [exp_count]
-    const int32_t* __restrict__ uniq_off, // [exp_count + 1]
-    const int32_t* __restrict__ n_uniq,   // [1]
-    const int32_t* __restrict__ pair_tok, // [512]
-    float* __restrict__ pair_hid_f32      // [512, 512]
-) {
-    const int u = blockIdx.y;
-    if (u >= *n_uniq) return;
-
-    const int le    = uniq_e[u];
-    const int p0    = uniq_off[u];
-    const int p_end = uniq_off[u + 1];
-    const int cnt   = p_end - p0;
-
-    const int wid  = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int b0   = lane >> 1;
-    const int hb   = lane & 1;
-    const int row_base = blockIdx.x * 16 + wid * 4;
-    const size_t exp_row_base = size_t(le) * 1024;
-
-    if (cnt == 1) {
-        // Ultra-low-register fast path (~70% of unique experts at T=8!)
-        const int t = pair_tok[p0];
-        const int4* x4 = reinterpret_cast<const int4*>(x_qs + size_t(t) * 2048);
-        const float* xd_ptr = x_d + size_t(t) * 64;
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const int row = row_base + r;
-            const size_t gr = exp_row_base + size_t(row) * 2;
-            const int4* wg4 = reinterpret_cast<const int4*>(W_gate_up_local.qs + gr * 2048);
-            const half* wgd = W_gate_up_local.d + gr * 64;
-            const int4* wu4 = reinterpret_cast<const int4*>(W_gate_up_local.qs + (gr + 1) * 2048);
-            const half* wud = W_gate_up_local.d + (gr + 1) * 64;
-            float ag = 0.0f, au = 0.0f;
-            #pragma unroll
-            for (int b = b0; b < 64; b += 16) {
-                const int vec_idx = (b << 1) | hb;
-                int4 wgv = __ldcs(wg4 + vec_idx);
-                int4 wuv = __ldcs(wu4 + vec_idx);
-                int4 xv  = __ldg(x4 + vec_idx);
-                float xd = __ldg(xd_ptr + b);
-                int sg = __dp4a(wgv.x, xv.x, 0); sg = __dp4a(wgv.y, xv.y, sg);
-                sg = __dp4a(wgv.z, xv.z, sg);    sg = __dp4a(wgv.w, xv.w, sg);
-                int su = __dp4a(wuv.x, xv.x, 0); su = __dp4a(wuv.y, xv.y, su);
-                su = __dp4a(wuv.z, xv.z, su);    su = __dp4a(wuv.w, xv.w, su);
-                ag = fmaf(__half2float(__ldg(wgd + b)) * xd, static_cast<float>(sg), ag);
-                au = fmaf(__half2float(__ldg(wud + b)) * xd, static_cast<float>(su), au);
-            }
-            float g = warp_sum(ag);
-            float uv = warp_sum(au);
-            if (lane == 0) pair_hid_f32[size_t(p0) * 512 + row] = (g / (1.0f + expf(-g))) * uv;
-        }
-        return;
-    }
-
-    if (cnt == 2) {
-        const int t0 = pair_tok[p0];
-        const int t1 = pair_tok[p0 + 1];
-        const int4* x4_0 = reinterpret_cast<const int4*>(x_qs + size_t(t0) * 2048);
-        const int4* x4_1 = reinterpret_cast<const int4*>(x_qs + size_t(t1) * 2048);
-        const float* xd0 = x_d + size_t(t0) * 64;
-        const float* xd1 = x_d + size_t(t1) * 64;
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const int row = row_base + r;
-            const size_t gr = exp_row_base + size_t(row) * 2;
-            const int4* wg4 = reinterpret_cast<const int4*>(W_gate_up_local.qs + gr * 2048);
-            const half* wgd = W_gate_up_local.d + gr * 64;
-            const int4* wu4 = reinterpret_cast<const int4*>(W_gate_up_local.qs + (gr + 1) * 2048);
-            const half* wud = W_gate_up_local.d + (gr + 1) * 64;
-            float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
-            #pragma unroll
-            for (int b = b0; b < 64; b += 16) {
-                const int vec_idx = (b << 1) | hb;
-                int4 wgv = __ldcs(wg4 + vec_idx);
-                int4 wuv = __ldcs(wu4 + vec_idx);
-                float dg = __half2float(__ldg(wgd + b));
-                float du = __half2float(__ldg(wud + b));
-
-                int4 xv0 = __ldg(x4_0 + vec_idx); float d0 = __ldg(xd0 + b);
-                int sg0 = __dp4a(wgv.x, xv0.x, 0); sg0 = __dp4a(wgv.y, xv0.y, sg0);
-                sg0 = __dp4a(wgv.z, xv0.z, sg0);   sg0 = __dp4a(wgv.w, xv0.w, sg0);
-                int su0 = __dp4a(wuv.x, xv0.x, 0); su0 = __dp4a(wuv.y, xv0.y, su0);
-                su0 = __dp4a(wuv.z, xv0.z, su0);   su0 = __dp4a(wuv.w, xv0.w, su0);
-                ag0 = fmaf(dg * d0, static_cast<float>(sg0), ag0);
-                au0 = fmaf(du * d0, static_cast<float>(su0), au0);
-
-                int4 xv1 = __ldg(x4_1 + vec_idx); float d1 = __ldg(xd1 + b);
-                int sg1 = __dp4a(wgv.x, xv1.x, 0); sg1 = __dp4a(wgv.y, xv1.y, sg1);
-                sg1 = __dp4a(wgv.z, xv1.z, sg1);   sg1 = __dp4a(wgv.w, xv1.w, sg1);
-                int su1 = __dp4a(wuv.x, xv1.x, 0); su1 = __dp4a(wuv.y, xv1.y, su1);
-                su1 = __dp4a(wuv.z, xv1.z, su1);   su1 = __dp4a(wuv.w, xv1.w, su1);
-                ag1 = fmaf(dg * d1, static_cast<float>(sg1), ag1);
-                au1 = fmaf(du * d1, static_cast<float>(su1), au1);
-            }
-            float g0 = warp_sum(ag0), u0 = warp_sum(au0);
-            float g1 = warp_sum(ag1), u1 = warp_sum(au1);
-            if (lane == 0) {
-                pair_hid_f32[size_t(p0)     * 512 + row] = (g0 / (1.0f + expf(-g0))) * u0;
-                pair_hid_f32[size_t(p0 + 1) * 512 + row] = (g1 / (1.0f + expf(-g1))) * u1;
-            }
-        }
-        return;
-    }
-
-    // General path (cnt >= 3): tile in chunks of 4 tokens -> zero register spilling!
-    for (int chunk = 0; chunk < cnt; chunk += 4) {
-        const int nt = min(4, cnt - chunk);
-        int toks[4];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) toks[i] = (i < nt) ? pair_tok[p0 + chunk + i] : 0;
-
-        for (int r = 0; r < 4; ++r) {
-            const int row = row_base + r;
-            const size_t gr = exp_row_base + size_t(row) * 2;
-            const int4* wg4 = reinterpret_cast<const int4*>(W_gate_up_local.qs + gr * 2048);
-            const half* wgd = W_gate_up_local.d + gr * 64;
-            const int4* wu4 = reinterpret_cast<const int4*>(W_gate_up_local.qs + (gr + 1) * 2048);
-            const half* wud = W_gate_up_local.d + (gr + 1) * 64;
-
-            float ag[4] = {0, 0, 0, 0}, au[4] = {0, 0, 0, 0};
-            #pragma unroll
-            for (int b = b0; b < 64; b += 16) {
-                const int vec_idx = (b << 1) | hb;
-                int4 wgv = __ldcs(wg4 + vec_idx);
-                int4 wuv = __ldcs(wu4 + vec_idx);
-                float d_g = __half2float(__ldg(wgd + b));
-                float d_u = __half2float(__ldg(wud + b));
-
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    if (i < nt) {
-                        int t = toks[i];
-                        int4 xv = __ldg(reinterpret_cast<const int4*>(x_qs + size_t(t) * 2048) + vec_idx);
-                        float xd = __ldg(x_d + size_t(t) * 64 + b);
-                        int sg = __dp4a(wgv.x, xv.x, 0); sg = __dp4a(wgv.y, xv.y, sg);
-                        sg = __dp4a(wgv.z, xv.z, sg);    sg = __dp4a(wgv.w, xv.w, sg);
-                        int su = __dp4a(wuv.x, xv.x, 0); su = __dp4a(wuv.y, xv.y, su);
-                        su = __dp4a(wuv.z, xv.z, su);    su = __dp4a(wuv.w, xv.w, su);
-                        ag[i] = fmaf(d_g * xd, static_cast<float>(sg), ag[i]);
-                        au[i] = fmaf(d_u * xd, static_cast<float>(su), au[i]);
-                    }
-                }
-            }
-
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                if (i < nt) {
-                    float g = warp_sum(ag[i]);
-                    float u_v = warp_sum(au[i]);
-                    if (lane == 0) {
-                        pair_hid_f32[size_t(p0 + chunk + i) * 512 + row] = (g / (1.0f + expf(-g))) * u_v;
-                    }
-                }
-            }
-        }
-    }
-}
-
 // Quantize all active pair hidden vectors [total_pairs, 512] FP32 -> Q8_1
 // Launch: grid = kMaxVerifyT * 8 (or T * 8), block = 128
 static __global__ void k_quant_moe_pairs_to_q8(
@@ -1282,88 +963,6 @@ static __global__ void k_copy_tap_cur_batch(
 // 6. Batched Shared Expert (Weight-Reuse across T tokens!)
 // =============================================================================
 
-// Batched Shared Expert Gate+Up+SiLU + Scalar Gate -> shexp_mid_f32[T, 512], shexp_gate_s[T]
-// Uses TB=4 token tiling -> zero register spill!
-// Launch: grid = dim3(512 / 4, (T + 3) / 4), block = 128
-static __global__ void k_shexp_batch_gate_up_dp4a(
-    MatQ8_0 W_gate_up,                      // [1024, 2048]
-    const float*  __restrict__ w_shexp_gate,// [2048]
-    const float*  __restrict__ x_f32,       // [T, 2048]
-    const int8_t* __restrict__ x_qs,        // [T, 2048]
-    const float*  __restrict__ x_d,         // [T, 64]
-    float* __restrict__ mid_f32,            // [T, 512]
-    float* __restrict__ scalar_gate,        // [T]
-    int T
-) {
-    const int wid  = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int row  = blockIdx.x * 4 + wid;
-    const int t0   = blockIdx.y * 4;
-    const int nt   = min(4, T - t0);
-    const int b0   = lane >> 1;
-    const int hb   = lane & 1;
-
-    const size_t gr = size_t(row) * 2;
-    const int4* wg4 = reinterpret_cast<const int4*>(W_gate_up.qs + gr * 2048);
-    const half* wgd = W_gate_up.d + gr * 64;
-    const int4* wu4 = reinterpret_cast<const int4*>(W_gate_up.qs + (gr + 1) * 2048);
-    const half* wud = W_gate_up.d + (gr + 1) * 64;
-
-    float ag[4] = {0, 0, 0, 0}, au[4] = {0, 0, 0, 0};
-    #pragma unroll
-    for (int b = b0; b < 64; b += 16) {
-        const int vec_idx = (b << 1) | hb;
-        int4 wgv = __ldcs(wg4 + vec_idx);
-        int4 wuv = __ldcs(wu4 + vec_idx);
-        float dg = __half2float(__ldg(wgd + b));
-        float du = __half2float(__ldg(wud + b));
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            if (i < nt) {
-                int t = t0 + i;
-                int4 xv = __ldg(reinterpret_cast<const int4*>(x_qs + size_t(t) * 2048) + vec_idx);
-                float xd = __ldg(x_d + size_t(t) * 64 + b);
-                int sg = __dp4a(wgv.x, xv.x, 0); sg = __dp4a(wgv.y, xv.y, sg);
-                sg = __dp4a(wgv.z, xv.z, sg);    sg = __dp4a(wgv.w, xv.w, sg);
-                int su = __dp4a(wuv.x, xv.x, 0); su = __dp4a(wuv.y, xv.y, su);
-                su = __dp4a(wuv.z, xv.z, su);    su = __dp4a(wuv.w, xv.w, su);
-                ag[i] = fmaf(dg * xd, static_cast<float>(sg), ag[i]);
-                au[i] = fmaf(du * xd, static_cast<float>(su), au[i]);
-            }
-        }
-    }
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        if (i < nt) {
-            float g = warp_sum(ag[i]);
-            float u = warp_sum(au[i]);
-            if (lane == 0) mid_f32[size_t(t0 + i) * 512 + row] = (g / (1.0f + expf(-g))) * u;
-        }
-    }
-
-    if (blockIdx.x == 0) {
-        const float4* w4 = reinterpret_cast<const float4*>(w_shexp_gate);
-        __shared__ float sm[4];
-        for (int i = 0; i < nt; ++i) {
-            const float4* xf4 = reinterpret_cast<const float4*>(x_f32 + size_t(t0 + i) * 2048);
-            float acc = 0.0f;
-            for (int j = threadIdx.x; j < 512; j += 128) {
-                float4 wv = w4[j], xv = xf4[j];
-                acc = fmaf(wv.x, xv.x, acc); acc = fmaf(wv.y, xv.y, acc);
-                acc = fmaf(wv.z, xv.z, acc); acc = fmaf(wv.w, xv.w, acc);
-            }
-            acc = warp_sum(acc);
-            if (lane == 0) sm[wid] = acc;
-            __syncthreads();
-            if (threadIdx.x == 0) {
-                float s = sm[0] + sm[1] + sm[2] + sm[3];
-                scalar_gate[t0 + i] = 1.0f / (1.0f + expf(-s));
-            }
-            __syncthreads();
-        }
-    }
-}
-
 // Batched Shared Expert Down Projection (4 rows/warp = 16 rows/CTA -> 4x fewer CTAs!)
 // Launch: grid = dim3(2048 / 16, (T + 7) / 8), block = 128
 static __global__ void k_shexp_batch_down_dp4a(
@@ -1433,93 +1032,17 @@ static __device__ __forceinline__ void unpack_h2x4_to_f32x8(uint4 in, float4& a,
     b = make_float4(f2.x, f2.y, f3.x, f3.y);
 }
 
-// Launch: grid = 1, block = 256
-static __global__ void k_phb_allreduce_hc_combine_batch(
-    const float* __restrict__ local_partial, // [T, 2048]
-    const float* __restrict__ shared_out,    // [T, 2048] or nullptr
-    float* __restrict__ res_hc,              // [T, 4, 2048]
-    const float* __restrict__ hc_lo_inj,     // [T, 260] (inject is at +256)
-    half*  __restrict__ mapped_buf_h,        // mapped pinned host buffer (kMaxElems = 64*2048 halfs)
-    PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
-    uint32_t* __restrict__ step_ptr,
-    int rank,
-    int T
-) {
-    const int tid = threadIdx.x;
-    const uint32_t step = *step_ptr + 1;
-    const int slot = int(step % PhbAllReduce2::kSlots);
-    const int peer = 1 - rank;
-    const int nvec8 = (T * 2048) >> 3; // 256 uint4s per token (8 halfs = 16 bytes each)
-
-    const float4* loc4 = reinterpret_cast<const float4*>(local_partial);
-    uint4* my_stage = reinterpret_cast<uint4*>(
-        mapped_buf_h + (size_t(slot) * 2 + rank) * PhbAllReduce2::kMaxElems);
-    const uint4* peer_stage = reinterpret_cast<const uint4*>(
-        mapped_buf_h + (size_t(slot) * 2 + peer) * PhbAllReduce2::kMaxElems);
-
-    for (int i = tid; i < nvec8; i += 256) {
-        my_stage[i] = pack_f32x8_to_h2x4(loc4[i * 2 + 0], loc4[i * 2 + 1]);
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-        __threadfence_system();
-        st_release_sys_u32(&mapped_flags[slot * 2 + rank].seq, step);
-        const uint32_t* peer_flag = &mapped_flags[slot * 2 + peer].seq;
-        while (ld_acquire_sys_u32(peer_flag) < step) asm volatile("nanosleep.u32 32;");
-        *step_ptr = step;
-    }
-    __syncthreads();
-
-    for (int t = 0; t < T; ++t) {
-        const float* inj = hc_lo_inj + size_t(t) * 260 + 256;
-        float w0 = 2.0f / (1.0f + expf(-inj[0] * 0.25f));
-        float w1 = 2.0f / (1.0f + expf(-inj[1] * 0.25f));
-        float w2 = 2.0f / (1.0f + expf(-inj[2] * 0.25f));
-        float w3 = 2.0f / (1.0f + expf(-inj[3] * 0.25f));
-
-        // Each thread handles 1 uint4 = 8 floats (2 float4s) -> 256 threads cover all 2048 dims in ONE pass!
-        const int i = tid;
-        const float4* l4 = loc4 + size_t(t) * 512;
-        const float4* s4 = shared_out ? (reinterpret_cast<const float4*>(shared_out) + size_t(t) * 512) : nullptr;
-        uint4 pv = __ldcv(peer_stage + size_t(t) * 256 + i);
-        float4 pa, pb;
-        unpack_h2x4_to_f32x8(pv, pa, pb);
-
-        float4 la = l4[i * 2 + 0], lb = l4[i * 2 + 1];
-        float4 ba = make_float4(la.x + pa.x, la.y + pa.y, la.z + pa.z, la.w + pa.w);
-        float4 bb = make_float4(lb.x + pb.x, lb.y + pb.y, lb.z + pb.z, lb.w + pb.w);
-        if (s4) {
-            float4 sa = s4[i * 2 + 0], sb = s4[i * 2 + 1];
-            ba.x += sa.x; ba.y += sa.y; ba.z += sa.z; ba.w += sa.w;
-            bb.x += sb.x; bb.y += sb.y; bb.z += sb.z; bb.w += sb.w;
-        }
-
-        auto upd = [&](float* base, float w) {
-            float4* h4 = reinterpret_cast<float4*>(base);
-            float4 r0 = h4[i * 2 + 0], r1 = h4[i * 2 + 1];
-            h4[i * 2 + 0] = make_float4(fmaf(w, ba.x, r0.x), fmaf(w, ba.y, r0.y), fmaf(w, ba.z, r0.z), fmaf(w, ba.w, r0.w));
-            h4[i * 2 + 1] = make_float4(fmaf(w, bb.x, r1.x), fmaf(w, bb.y, r1.y), fmaf(w, bb.z, r1.z), fmaf(w, bb.w, r1.w));
-        };
-        float* hc = res_hc + size_t(t) * 8192;
-        upd(hc + 0 * 2048, w0);
-        upd(hc + 1 * 2048, w1);
-        upd(hc + 2 * 2048, w2);
-        upd(hc + 3 * 2048, w3);
-    }
-}
-
 // Split-phase Batched PHB Push (Vectorized uint4 FP16 on copy_s overlapped with shexp on comp_s!)
 static __global__ void k_phb_push_batch_f32(
     const float* __restrict__ local_partial, // [T, 2048]
     half* __restrict__ mapped_buf_h,
     PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
-    uint32_t* __restrict__ step_ptr,
+    uint64_t* __restrict__ step_ptr,
     int rank,
     int T
 ) {
     const int tid = threadIdx.x;
-    const uint32_t step = *step_ptr + 1;
+    const uint64_t step = *step_ptr + 1;
     const int slot = int(step % PhbAllReduce2::kSlots);
     const int nvec8 = (T * 2048) >> 3;
 
@@ -1530,71 +1053,11 @@ static __global__ void k_phb_push_batch_f32(
     for (int i = tid; i < nvec8; i += blockDim.x) {
         my_stage[i] = pack_f32x8_to_h2x4(loc4[i * 2 + 0], loc4[i * 2 + 1]);
     }
+    __threadfence_system();
     __syncthreads();
     if (tid == 0) {
-        __threadfence_system();
-        st_release_sys_u32(&mapped_flags[slot * 2 + rank].seq, step);
+        st_release_sys_u64(&mapped_flags[slot * 2 + rank].seq, step);
         *step_ptr = step;
-    }
-}
-
-static __global__ void k_phb_wait_add_shared_hc_combine_batch_f32(
-    const float* __restrict__ local_partial, // [T, 2048]
-    const float* __restrict__ shared_out,    // [T, 2048]
-    float* __restrict__ res_hc,              // [T, 4, 2048]
-    const float* __restrict__ hc_lo_inj,     // [T, 260]
-    const half*  __restrict__ mapped_buf_h,
-    const PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
-    const uint32_t* __restrict__ step_ptr,
-    int rank,
-    int T
-) {
-    const int tid = threadIdx.x;
-    const uint32_t step = *step_ptr;
-    const int slot = int(step % PhbAllReduce2::kSlots);
-    const int peer = 1 - rank;
-
-    if (tid == 0) {
-        const uint32_t* peer_flag = &mapped_flags[slot * 2 + peer].seq;
-        while (ld_acquire_sys_u32(peer_flag) < step) asm volatile("nanosleep.u32 32;");
-    }
-    __syncthreads();
-
-    const float4* loc4 = reinterpret_cast<const float4*>(local_partial);
-    const uint4* peer_stage = reinterpret_cast<const uint4*>(
-        mapped_buf_h + (size_t(slot) * 2 + peer) * PhbAllReduce2::kMaxElems);
-    const float4* sh4 = reinterpret_cast<const float4*>(shared_out);
-
-    for (int t = 0; t < T; ++t) {
-        const float* inj = hc_lo_inj + size_t(t) * 260 + 256;
-        float w0 = 2.0f / (1.0f + expf(-inj[0] * 0.25f));
-        float w1 = 2.0f / (1.0f + expf(-inj[1] * 0.25f));
-        float w2 = 2.0f / (1.0f + expf(-inj[2] * 0.25f));
-        float w3 = 2.0f / (1.0f + expf(-inj[3] * 0.25f));
-
-        const int i = tid;
-        const float4* l4 = loc4 + size_t(t) * 512;
-        const float4* s4 = sh4  + size_t(t) * 512;
-        uint4 pv = __ldcv(peer_stage + size_t(t) * 256 + i);
-        float4 pa, pb;
-        unpack_h2x4_to_f32x8(pv, pa, pb);
-
-        float4 la = l4[i * 2 + 0], lb = l4[i * 2 + 1];
-        float4 sa = s4[i * 2 + 0], sb = s4[i * 2 + 1];
-        float4 ba = make_float4(la.x + pa.x + sa.x, la.y + pa.y + sa.y, la.z + pa.z + sa.z, la.w + pa.w + sa.w);
-        float4 bb = make_float4(lb.x + pb.x + sb.x, lb.y + pb.y + sb.y, lb.z + pb.z + sb.z, lb.w + pb.w + sb.w);
-
-        auto upd = [&](float* base, float w) {
-            float4* h4 = reinterpret_cast<float4*>(base);
-            float4 r0 = h4[i * 2 + 0], r1 = h4[i * 2 + 1];
-            h4[i * 2 + 0] = make_float4(fmaf(w, ba.x, r0.x), fmaf(w, ba.y, r0.y), fmaf(w, ba.z, r0.z), fmaf(w, ba.w, r0.w));
-            h4[i * 2 + 1] = make_float4(fmaf(w, bb.x, r1.x), fmaf(w, bb.y, r1.y), fmaf(w, bb.z, r1.z), fmaf(w, bb.w, r1.w));
-        };
-        float* hc = res_hc + size_t(t) * 8192;
-        upd(hc + 0 * 2048, w0);
-        upd(hc + 1 * 2048, w1);
-        upd(hc + 2 * 2048, w2);
-        upd(hc + 3 * 2048, w3);
     }
 }
 
@@ -1608,104 +1071,51 @@ static __global__ void k_phb_wait_add_shared_hc_combine_batch_f32(
 static __global__ void k_phb_stage_multi_f16(
     const float* __restrict__ local_partial, // [T, 2048]
     half* __restrict__ mapped_buf_h,
-    const uint32_t* __restrict__ step_ptr,
+    const uint64_t* __restrict__ step_ptr,
     int rank
 ) {
     const int t   = blockIdx.x;
     const int tid = threadIdx.x; // 0..255
-    const uint32_t step = *step_ptr + 1;
+    const uint64_t step = *step_ptr + 1;
     const int slot = int(step % PhbAllReduce2::kSlots);
 
     const float4* loc4 = reinterpret_cast<const float4*>(local_partial + size_t(t) * 2048);
     uint4* my_stage = reinterpret_cast<uint4*>(
         mapped_buf_h + (size_t(slot) * 2 + rank) * PhbAllReduce2::kMaxElems + size_t(t) * 2048);
     my_stage[tid] = pack_f32x8_to_h2x4(loc4[tid * 2 + 0], loc4[tid * 2 + 1]);
+    // Every staging writer flushes its own PCIe writes to system visibility before
+    // the subsequent k_phb_doorbell_signal kernel publishes the doorbell flag.
+    __threadfence_system();
 }
 
-// Step 2: 1-thread system fence + doorbell signal (and optional peer wait!)
+// Step 2: 1-thread doorbell signal (and optional bounded peer wait!)
 // Launch: grid = 1, block = 1
 static __global__ void k_phb_doorbell_signal(
     PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
-    uint32_t* __restrict__ step_ptr,
+    uint64_t* __restrict__ step_ptr,
     int rank,
     bool also_wait
 ) {
-    const uint32_t step = *step_ptr + 1;
+    const uint64_t step = *step_ptr + 1;
     const int slot = int(step % PhbAllReduce2::kSlots);
     __threadfence_system();
-    st_release_sys_u32(&mapped_flags[slot * 2 + rank].seq, step);
+    st_release_sys_u64(&mapped_flags[slot * 2 + rank].seq, step);
     if (also_wait) {
         const int peer = 1 - rank;
-        const uint32_t* peer_flag = &mapped_flags[slot * 2 + peer].seq;
-        while (ld_acquire_sys_u32(peer_flag) < step) asm volatile("nanosleep.u32 32;");
+        phb_wait_peer_u64(&mapped_flags[slot * 2 + peer].seq, step, 32);
     }
     *step_ptr = step;
 }
 
 static __global__ void k_phb_doorbell_wait_only(
     const PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
-    const uint32_t* __restrict__ step_ptr,
+    const uint64_t* __restrict__ step_ptr,
     int rank
 ) {
-    const uint32_t step = *step_ptr;
+    const uint64_t step = *step_ptr;
     const int slot = int(step % PhbAllReduce2::kSlots);
     const int peer = 1 - rank;
-    const uint32_t* peer_flag = &mapped_flags[slot * 2 + peer].seq;
-    while (ld_acquire_sys_u32(peer_flag) < step) asm volatile("nanosleep.u32 32;");
-}
-
-// Step 3: Multi-CTA HC Combine across all T CTAs (full 850 GB/s GDDR6X bandwidth on res_hc!)
-// Launch: grid = T, block = 256
-static __global__ void k_hc_combine_multi_f16(
-    const float* __restrict__ local_partial, // [T, 2048]
-    const float* __restrict__ shared_out,    // [T, 2048] or nullptr
-    float* __restrict__ res_hc,              // [T, 4, 2048]
-    const float* __restrict__ hc_lo_inj,     // [T, 260]
-    const half*  __restrict__ mapped_buf_h,
-    const uint32_t* __restrict__ step_ptr,
-    int rank
-) {
-    const int t   = blockIdx.x;
-    const int i   = threadIdx.x; // 0..255
-    const uint32_t step = *step_ptr;
-    const int slot = int(step % PhbAllReduce2::kSlots);
-    const int peer = 1 - rank;
-
-    const float* inj = hc_lo_inj + size_t(t) * 260 + 256;
-    float w0 = 2.0f / (1.0f + expf(-inj[0] * 0.25f));
-    float w1 = 2.0f / (1.0f + expf(-inj[1] * 0.25f));
-    float w2 = 2.0f / (1.0f + expf(-inj[2] * 0.25f));
-    float w3 = 2.0f / (1.0f + expf(-inj[3] * 0.25f));
-
-    const float4* l4 = reinterpret_cast<const float4*>(local_partial + size_t(t) * 2048);
-    const float4* s4 = shared_out ? reinterpret_cast<const float4*>(shared_out + size_t(t) * 2048) : nullptr;
-    const uint4* p8  = reinterpret_cast<const uint4*>(
-        mapped_buf_h + (size_t(slot) * 2 + peer) * PhbAllReduce2::kMaxElems + size_t(t) * 2048);
-
-    uint4 pv = __ldcv(p8 + i);
-    float4 pa, pb;
-    unpack_h2x4_to_f32x8(pv, pa, pb);
-
-    float4 la = l4[i * 2 + 0], lb = l4[i * 2 + 1];
-    float4 ba = make_float4(la.x + pa.x, la.y + pa.y, la.z + pa.z, la.w + pa.w);
-    float4 bb = make_float4(lb.x + pb.x, lb.y + pb.y, lb.z + pb.z, lb.w + pb.w);
-    if (s4) {
-        float4 sa = s4[i * 2 + 0], sb = s4[i * 2 + 1];
-        ba.x += sa.x; ba.y += sa.y; ba.z += sa.z; ba.w += sa.w;
-        bb.x += sb.x; bb.y += sb.y; bb.z += sb.z; bb.w += sb.w;
-    }
-
-    auto upd = [&](float* base, float w) {
-        float4* h4 = reinterpret_cast<float4*>(base);
-        float4 r0 = h4[i * 2 + 0], r1 = h4[i * 2 + 1];
-        h4[i * 2 + 0] = make_float4(fmaf(w, ba.x, r0.x), fmaf(w, ba.y, r0.y), fmaf(w, ba.z, r0.z), fmaf(w, ba.w, r0.w));
-        h4[i * 2 + 1] = make_float4(fmaf(w, bb.x, r1.x), fmaf(w, bb.y, r1.y), fmaf(w, bb.z, r1.z), fmaf(w, bb.w, r1.w));
-    };
-    float* hc = res_hc + size_t(t) * 8192;
-    upd(hc + 0 * 2048, w0);
-    upd(hc + 1 * 2048, w1);
-    upd(hc + 2 * 2048, w2);
-    upd(hc + 3 * 2048, w3);
+    phb_wait_peer_u64(&mapped_flags[slot * 2 + peer].seq, step, 32);
 }
 
 // Fast Tensor-Core Shared Expert epilogues (for T >= 32 prefill):
@@ -1758,39 +1168,6 @@ static __global__ void k_shexp_apply_scalar_gate(
     float4 a = o4[i * 2 + 0], b = o4[i * 2 + 1];
     o4[i * 2 + 0] = make_float4(a.x * g, a.y * g, a.z * g, a.w * g);
     o4[i * 2 + 1] = make_float4(b.x * g, b.y * g, b.z * g, b.w * g);
-}
-
-// Batched cvec projection for [T, 4, 2048]
-// Launch: grid = dim3(4, T), block = 256
-static __global__ void k_apply_cvec_project_batch(
-    float* __restrict__ res_hc,   // [T, 4, 2048]
-    const float* __restrict__ v,  // [2048]
-    float scale
-) {
-    const int c = blockIdx.x;
-    const int t = blockIdx.y;
-    float* hc = res_hc + size_t(t) * 8192 + c * 2048;
-    float dot = 0.0f, vv = 0.0f;
-    for (int i = threadIdx.x; i < 2048; i += 256) {
-        dot = fmaf(hc[i], v[i], dot);
-        vv  = fmaf(v[i], v[i], vv);
-    }
-    dot = warp_sum(dot);
-    vv  = warp_sum(vv);
-    __shared__ float sd[8], sv[8];
-    int wid = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    if (lane == 0) { sd[wid] = dot; sv[wid] = vv; }
-    __syncthreads();
-    __shared__ float coeff;
-    if (threadIdx.x == 0) {
-        float td = 0.0f, tv = 0.0f;
-        for (int i = 0; i < 8; ++i) { td += sd[i]; tv += sv[i]; }
-        coeff = (tv > 1e-12f) ? (scale * td / tv) : 0.0f;
-    }
-    __syncthreads();
-    float a = coeff;
-    for (int i = threadIdx.x; i < 2048; i += 256) hc[i] -= a * v[i];
 }
 
 // =============================================================================
@@ -2138,255 +1515,6 @@ __global__ void k_gemm_q8_dp4a_exact_idx(
     }
 }
 
-// 2a-f16) Single-kernel FP16 PHB Push + Doorbell Signal + Wait for T <= 8 Attn AllReduce!
-// Launch: grid = 1, block = 256
-static __global__ void k_phb_push_and_wait_batch_f16(
-    const float* __restrict__ local_partial, // [T, 2048]
-    half* __restrict__ mapped_buf_h,
-    PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
-    uint32_t* __restrict__ step_ptr,
-    int rank,
-    int T
-) {
-    const int tid = threadIdx.x;
-    const uint32_t step = *step_ptr + 1;
-    const int slot = int(step % PhbAllReduce2::kSlots);
-    const int peer = 1 - rank;
-    const int nvec8 = (T * 2048) >> 3;
-
-    const float4* loc4 = reinterpret_cast<const float4*>(local_partial);
-    uint4* my_stage = reinterpret_cast<uint4*>(
-        mapped_buf_h + (size_t(slot) * 2 + rank) * PhbAllReduce2::kMaxElems);
-
-    for (int i = tid; i < nvec8; i += 256) {
-        my_stage[i] = pack_f32x8_to_h2x4(loc4[i * 2 + 0], loc4[i * 2 + 1]);
-    }
-    __syncthreads();
-    if (tid == 0) {
-        __threadfence_system();
-        st_release_sys_u32(&mapped_flags[slot * 2 + rank].seq, step);
-        const uint32_t* peer_flag = &mapped_flags[slot * 2 + peer].seq;
-        while (ld_acquire_sys_u32(peer_flag) < step) asm volatile("nanosleep.u32 32;");
-        *step_ptr = step;
-    }
-}
-
-// 2a) Single-kernel EXACT FP32 PHB Push + Doorbell Signal + Wait for T <= 8 Attn AllReduce!
-// Matches T=1 k_phb_allreduce_hc_combine_f32 stride (kMaxElems / 2 floats) -> 0.000000 exact parity!
-// Launch: grid = 1, block = 256
-static __global__ void k_phb_push_and_wait_batch_f32(
-    const float* __restrict__ local_partial, // [T, 2048]
-    float* __restrict__ mapped_buf_f,
-    PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
-    uint32_t* __restrict__ step_ptr,
-    int rank,
-    int T
-) {
-    const int tid = threadIdx.x;
-    const uint32_t step = *step_ptr + 1;
-    const int slot = int(step % PhbAllReduce2::kSlots);
-    const int peer = 1 - rank;
-    const int nvec4 = (T * 2048) >> 2;
-
-    const float4* loc4 = reinterpret_cast<const float4*>(local_partial);
-    float4* my_stage = reinterpret_cast<float4*>(
-        mapped_buf_f + (size_t(slot) * 2 + rank) * (PhbAllReduce2::kMaxElems / 2));
-
-    for (int i = tid; i < nvec4; i += 256) {
-        my_stage[i] = loc4[i];
-    }
-    __syncthreads();
-    if (tid == 0) {
-        __threadfence_system();
-        st_release_sys_u32(&mapped_flags[slot * 2 + rank].seq, step);
-        const uint32_t* peer_flag = &mapped_flags[slot * 2 + peer].seq;
-        while (ld_acquire_sys_u32(peer_flag) < step) asm volatile("nanosleep.u32 32;");
-        *step_ptr = step;
-    }
-}
-
-// 2a-push) Single-kernel EXACT FP32 PHB Push (for copy_s FFN overlap at T <= 8)
-static __global__ void k_phb_push_batch_exact_f32(
-    const float* __restrict__ local_partial, // [T, 2048]
-    float* __restrict__ mapped_buf_f,
-    PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
-    uint32_t* __restrict__ step_ptr,
-    int rank,
-    int T
-) {
-    const int tid = threadIdx.x;
-    const uint32_t step = *step_ptr + 1;
-    const int slot = int(step % PhbAllReduce2::kSlots);
-    const int nvec4 = (T * 2048) >> 2;
-
-    const float4* loc4 = reinterpret_cast<const float4*>(local_partial);
-    float4* my_stage = reinterpret_cast<float4*>(
-        mapped_buf_f + (size_t(slot) * 2 + rank) * (PhbAllReduce2::kMaxElems / 2));
-
-    for (int i = tid; i < nvec4; i += 256) {
-        my_stage[i] = loc4[i];
-    }
-    __syncthreads();
-    if (tid == 0) {
-        __threadfence_system();
-        st_release_sys_u32(&mapped_flags[slot * 2 + rank].seq, step);
-        *step_ptr = step;
-    }
-}
-
-// 2a-multi) Multi-CTA EXACT FP32 PHB Stage for T = 16..128 (grid = T, block = 256)
-static __global__ void k_phb_stage_multi_f32(
-    const float* __restrict__ local_partial, // [T, 2048]
-    float* __restrict__ mapped_buf_f,
-    const uint32_t* __restrict__ step_ptr,
-    int rank
-) {
-    const int t   = blockIdx.x;
-    const int tid = threadIdx.x;
-    const uint32_t step = *step_ptr + 1;
-    const int slot = int(step % PhbAllReduce2::kSlots);
-
-    const float4* loc4 = reinterpret_cast<const float4*>(local_partial + size_t(t) * 2048);
-    float4* my_stage = reinterpret_cast<float4*>(
-        mapped_buf_f + (size_t(slot) * 2 + rank) * (PhbAllReduce2::kMaxElems / 2) + size_t(t) * 2048);
-    my_stage[tid * 2 + 0] = loc4[tid * 2 + 0];
-    my_stage[tid * 2 + 1] = loc4[tid * 2 + 1];
-}
-
-// 2b) Single-PCIe-Read Per-Token EXACT FP32 HC Combine + Optional cvec + Fused Next-Layer RMSNorm+Quant!
-// Reads peer_stage ONCE per token in 16-byte coalesced float4 bursts -> 0.000000 exact parity with T=1!
-// Launch: grid = T, block = 256 (8 KB shared mem)
-static __global__ void k_hc_combine_and_norm_tok_f32(
-    const float* __restrict__ local_partial,
-    const float* __restrict__ shared_out,
-    float*       __restrict__ res_hc,
-    const float* __restrict__ hc_lo_inj,
-    const float* __restrict__ mapped_buf_f,
-    const uint32_t* __restrict__ step_ptr,
-    int rank,
-    const float* __restrict__ cvec_dir,
-    float cvec_scale,
-    const float* __restrict__ next_w_norm,
-    float*  __restrict__ next_hc_xn,
-    int8_t* __restrict__ next_hc_xn_qs,
-    float*  __restrict__ next_hc_xn_d,
-    float eps
-) {
-    __shared__ float s_add[2048];
-    __shared__ float sm0[8], sm1[8];
-    __shared__ float s_scalar;
-
-    const int t    = blockIdx.x;
-    const int tid  = threadIdx.x; // 0..255
-    const int wid  = tid >> 5;    // 0..7
-    const int lane = tid & 31;
-
-    const uint32_t step = *step_ptr;
-    const int slot = int(step % PhbAllReduce2::kSlots);
-    const int peer = 1 - rank;
-
-    const float4* l4 = reinterpret_cast<const float4*>(local_partial + size_t(t) * 2048);
-    const float4* s4 = shared_out ? reinterpret_cast<const float4*>(shared_out + size_t(t) * 2048) : nullptr;
-    const float4* p4 = reinterpret_cast<const float4*>(
-        mapped_buf_f + (size_t(slot) * 2 + peer) * (PhbAllReduce2::kMaxElems / 2) + size_t(t) * 2048);
-
-    float4 pa = __ldcv(p4 + tid * 2 + 0);
-    float4 pb = __ldcv(p4 + tid * 2 + 1);
-    float4 la = l4[tid * 2 + 0], lb = l4[tid * 2 + 1];
-
-    float4 ba = make_float4(la.x + pa.x, la.y + pa.y, la.z + pa.z, la.w + pa.w);
-    float4 bb = make_float4(lb.x + pb.x, lb.y + pb.y, lb.z + pb.z, lb.w + pb.w);
-    if (s4) {
-        float4 sa = s4[tid * 2 + 0], sb = s4[tid * 2 + 1];
-        ba.x += sa.x; ba.y += sa.y; ba.z += sa.z; ba.w += sa.w;
-        bb.x += sb.x; bb.y += sb.y; bb.z += sb.z; bb.w += sb.w;
-    }
-    float4* sadd4 = reinterpret_cast<float4*>(s_add);
-    sadd4[tid * 2 + 0] = ba;
-    sadd4[tid * 2 + 1] = bb;
-    __syncthreads();
-
-    const float* inj = hc_lo_inj + size_t(t) * 260 + 256;
-    #pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        const float wc = 2.0f / (1.0f + expf(-inj[c] * 0.25f));
-        float* hc = res_hc + size_t(t) * 8192 + c * 2048;
-
-        float vals[8];
-        float ss = 0.0f;
-        float c_dot = 0.0f, c_vv = 0.0f;
-
-        #pragma unroll
-        for (int p = 0; p < 8; ++p) {
-            int i = (p * 8 + wid) * 32 + lane;
-            float v = fmaf(wc, s_add[i], hc[i]);
-            vals[p] = v;
-            if (cvec_dir) {
-                float cv = __ldg(cvec_dir + i);
-                c_dot = fmaf(v, cv, c_dot);
-                c_vv  = fmaf(cv, cv, c_vv);
-            } else {
-                ss = fmaf(v, v, ss);
-            }
-        }
-
-        if (cvec_dir) {
-            c_dot = warp_sum(c_dot);
-            c_vv  = warp_sum(c_vv);
-            if (lane == 0) { sm0[wid] = c_dot; sm1[wid] = c_vv; }
-            __syncthreads();
-            if (tid == 0) {
-                float td = 0.0f, tv = 0.0f;
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) { td += sm0[k]; tv += sm1[k]; }
-                s_scalar = (tv > 1e-12f) ? (cvec_scale * td / tv) : 0.0f;
-            }
-            __syncthreads();
-            float a = s_scalar;
-            #pragma unroll
-            for (int p = 0; p < 8; ++p) {
-                int i = (p * 8 + wid) * 32 + lane;
-                float v = vals[p] - a * __ldg(cvec_dir + i);
-                vals[p] = v;
-                hc[i] = v;
-                ss = fmaf(v, v, ss);
-            }
-        } else {
-            #pragma unroll
-            for (int p = 0; p < 8; ++p) {
-                int i = (p * 8 + wid) * 32 + lane;
-                hc[i] = vals[p];
-            }
-        }
-
-        if (next_w_norm != nullptr) {
-            ss = warp_sum(ss);
-            if (lane == 0) sm0[wid] = ss;
-            __syncthreads();
-            if (tid == 0) {
-                float tot = 0.0f;
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) tot += sm0[k];
-                s_scalar = rsqrtf(tot * (1.0f / 2048.0f) + eps);
-            }
-            __syncthreads();
-            const float inv_r = s_scalar;
-            const float* wn   = next_w_norm + c * 2048;
-            float*  oc        = next_hc_xn + size_t(t) * 8192 + c * 2048;
-            int8_t* qdst      = next_hc_xn_qs + size_t(t) * 8192 + c * 2048;
-            float*  ddst      = next_hc_xn_d  + size_t(t) * 256  + c * 64;
-            #pragma unroll
-            for (int p = 0; p < 8; ++p) {
-                int blk = p * 8 + wid;
-                int i   = blk * 32 + lane;
-                float y = vals[p] * inv_r * __ldg(wn + i);
-                oc[i] = y;
-                warp_quant_q8_1(y, qdst + blk * 32, ddst + blk, lane);
-            }
-        }
-    }
-}
-
 // 2c) Single-PCIe-Read Per-Token FP16 HC Combine + Optional cvec + Fused Next-Layer RMSNorm+Quant (for T=256 prefill!)
 static __global__ void k_hc_combine_and_norm_tok_f16(
     const float* __restrict__ local_partial,
@@ -2394,7 +1522,7 @@ static __global__ void k_hc_combine_and_norm_tok_f16(
     float*       __restrict__ res_hc,
     const float* __restrict__ hc_lo_inj,
     const half*  __restrict__ mapped_buf_h,
-    const uint32_t* __restrict__ step_ptr,
+    const uint64_t* __restrict__ step_ptr,
     int rank,
     const float* __restrict__ cvec_dir,
     float cvec_scale,
@@ -2413,7 +1541,7 @@ static __global__ void k_hc_combine_and_norm_tok_f16(
     const int wid  = tid >> 5;    // 0..7
     const int lane = tid & 31;
 
-    const uint32_t step = *step_ptr;
+    const uint64_t step = *step_ptr;
     const int slot = int(step % PhbAllReduce2::kSlots);
     const int peer = 1 - rank;
 
@@ -2520,262 +1648,6 @@ static __global__ void k_hc_combine_and_norm_tok_f16(
                 warp_quant_q8_1(y, qdst + blk * 32, ddst + blk, lane);
             }
         }
-    }
-}
-
-// 3) Branchless Split-K=4 HC Down for exact TB (4, 6, 8) -> profiled faster (0.675 vs 0.752 ms)!
-// Launch: grid = N (260 or 256), block = 128
-template <int TB>
-static __global__ void k_hc_down_batch_splitk4_exact(
-    MatQ8_0 W,
-    const int8_t* __restrict__ x_qs,
-    const float*  __restrict__ x_d,
-    float* __restrict__ y,
-    int N
-) {
-    const int row  = blockIdx.x;
-    const int wid  = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int b_start = wid * 64 + (lane >> 1);
-    const int hb      = lane & 1;
-    const int4* w4 = reinterpret_cast<const int4*>(W.qs + size_t(row) * 8192);
-    const half* wd = W.d + size_t(row) * 256;
-
-    float acc[TB];
-    #pragma unroll
-    for (int ti = 0; ti < TB; ++ti) acc[ti] = 0.0f;
-
-    #pragma unroll
-    for (int step = 0; step < 4; ++step) {
-        const int b = b_start + step * 16;
-        const int vec_idx = (b << 1) | hb;
-        int4 wv = __ldcs(w4 + vec_idx);
-        float w_scale = __half2float(__ldg(wd + b));
-        #pragma unroll
-        for (int ti = 0; ti < TB; ++ti) {
-            int4 xv = __ldg(reinterpret_cast<const int4*>(x_qs + size_t(ti) * 8192) + vec_idx);
-            int isum = __dp4a(wv.x, xv.x, 0);
-            isum = __dp4a(wv.y, xv.y, isum);
-            isum = __dp4a(wv.z, xv.z, isum);
-            isum = __dp4a(wv.w, xv.w, isum);
-            acc[ti] = fmaf(w_scale * __ldg(x_d + size_t(ti) * 256 + b), static_cast<float>(isum), acc[ti]);
-        }
-    }
-
-    __shared__ float sm[TB][4];
-    #pragma unroll
-    for (int ti = 0; ti < TB; ++ti) {
-        float s = warp_sum(acc[ti]);
-        if (lane == 0) sm[ti][wid] = s;
-    }
-    __syncthreads();
-
-    if (threadIdx.x < TB) {
-        int ti = threadIdx.x;
-        y[size_t(ti) * N + row] = sm[ti][0] + sm[ti][1] + sm[ti][2] + sm[ti][3];
-    }
-}
-
-// 4) Full-SM-Saturation HC Up + Mix + Q8_1 Quant (2 tokens/CTA -> 256 CTAs at T=8, L2-resident 2.2 MB W!)
-// Launch: grid = dim3(64, TB / 2), block = 256
-template <int TB>
-static __global__ void k_hc_up_mix_quant_batch_exact(
-    MatQ8_0 W_up_t,
-    const float* __restrict__ hc_lo,
-    int lo_stride,
-    const float* __restrict__ hc_xn,
-    float*  __restrict__ cur_out,
-    int8_t* __restrict__ cur_qs,
-    float*  __restrict__ cur_d
-) {
-    __shared__ __align__(16) int8_t s_lo_qs[2][256];
-    __shared__ float s_lo_d[2][8];
-    __shared__ float s_cur[2][32];
-
-    const int tid  = threadIdx.x; // 0..255
-    const int wid  = tid >> 5;    // 0..7
-    const int lane = tid & 31;
-    const int t0   = blockIdx.y * 2;
-
-    const int idx256 = wid * 32 + lane;
-    #pragma unroll
-    for (int ti = 0; ti < 2; ++ti) {
-        float v = hc_lo[size_t(t0 + ti) * lo_stride + idx256] * 0.25f;
-        float sv = v / (1.0f + expf(-v));
-        warp_quant_q8_1(sv, s_lo_qs[ti] + wid * 32, &s_lo_d[ti][wid], lane);
-    }
-    __syncthreads();
-
-    const int hw     = tid >> 4; // 0..15
-    const int hl     = tid & 15; // 0..15
-    const int b      = hl >> 1;  // 0..7
-    const int d_base = blockIdx.x * 32;
-
-    const int4 xv0 = reinterpret_cast<const int4*>(s_lo_qs[0])[hl];
-    const float xd0 = s_lo_d[0][b];
-    const int4 xv1 = reinterpret_cast<const int4*>(s_lo_qs[1])[hl];
-    const float xd1 = s_lo_d[1][b];
-
-    #pragma unroll
-    for (int rep = 0; rep < 2; ++rep) {
-        const int d_off = rep * 16 + hw;
-        const int d     = d_base + d_off;
-        const size_t row0 = size_t(d) * 4;
-
-        // __ldg hits RTX 3090's 6 MB L2 cache across all TB/2 y-slices for the 2.2 MB W_up_t!
-        const int4* w4_base = reinterpret_cast<const int4*>(W_up_t.qs + row0 * 256);
-        int4 wv0 = __ldg(w4_base + 0 * 16 + hl);
-        int4 wv1 = __ldg(w4_base + 1 * 16 + hl);
-        int4 wv2 = __ldg(w4_base + 2 * 16 + hl);
-        int4 wv3 = __ldg(w4_base + 3 * 16 + hl);
-
-        const half* wd_base = W_up_t.d + row0 * 8;
-        float wd0 = __half2float(__ldg(wd_base + 0 * 8 + b));
-        float wd1 = __half2float(__ldg(wd_base + 1 * 8 + b));
-        float wd2 = __half2float(__ldg(wd_base + 2 * 8 + b));
-        float wd3 = __half2float(__ldg(wd_base + 3 * 8 + b));
-
-        auto dot16 = [&](int4 wv, int4 xv, float sc) -> float {
-            int s = __dp4a(wv.x, xv.x, 0);
-            s = __dp4a(wv.y, xv.y, s);
-            s = __dp4a(wv.z, xv.z, s);
-            s = __dp4a(wv.w, xv.w, s);
-            return half_warp_sum(sc * static_cast<float>(s));
-        };
-
-        float g00 = dot16(wv0, xv0, wd0 * xd0);
-        float g10 = dot16(wv1, xv0, wd1 * xd0);
-        float g20 = dot16(wv2, xv0, wd2 * xd0);
-        float g30 = dot16(wv3, xv0, wd3 * xd0);
-        if (hl == 0) {
-            const float* xn = hc_xn + size_t(t0) * 8192;
-            float ms = 0.0f;
-            ms = fmaf(xn[0 * 2048 + d], 1.0f / (1.0f + expf(-g00)), ms);
-            ms = fmaf(xn[1 * 2048 + d], 1.0f / (1.0f + expf(-g10)), ms);
-            ms = fmaf(xn[2 * 2048 + d], 1.0f / (1.0f + expf(-g20)), ms);
-            ms = fmaf(xn[3 * 2048 + d], 1.0f / (1.0f + expf(-g30)), ms);
-            s_cur[0][d_off] = ms * 0.25f;
-        }
-
-        float g01 = dot16(wv0, xv1, wd0 * xd1);
-        float g11 = dot16(wv1, xv1, wd1 * xd1);
-        float g21 = dot16(wv2, xv1, wd2 * xd1);
-        float g31 = dot16(wv3, xv1, wd3 * xd1);
-        if (hl == 0) {
-            const float* xn = hc_xn + size_t(t0 + 1) * 8192;
-            float ms = 0.0f;
-            ms = fmaf(xn[0 * 2048 + d], 1.0f / (1.0f + expf(-g01)), ms);
-            ms = fmaf(xn[1 * 2048 + d], 1.0f / (1.0f + expf(-g11)), ms);
-            ms = fmaf(xn[2 * 2048 + d], 1.0f / (1.0f + expf(-g21)), ms);
-            ms = fmaf(xn[3 * 2048 + d], 1.0f / (1.0f + expf(-g31)), ms);
-            s_cur[1][d_off] = ms * 0.25f;
-        }
-    }
-    __syncthreads();
-
-    if (wid < 2) {
-        int t = t0 + wid;
-        float v = s_cur[wid][lane];
-        cur_out[size_t(t) * 2048 + d_base + lane] = v;
-        warp_quant_q8_1(v, cur_qs + size_t(t) * 2048 + d_base, cur_d + size_t(t) * 64 + blockIdx.x, lane);
-    }
-}
-
-// 5b) EXACT FP16 Split-K=4 MoE Router [256, 2048] (2x faster DRAM; unified across T=1,4,6,8 -> 0-diff parity!)
-// Launch: grid = 256, block = 128 (4 warps x 32 lanes x 2 uint4s = 2048 halfs!)
-template <int TB>
-static __global__ void k_gemm_f16_router_exact(
-    const half*  __restrict__ W_f16, // [256, 2048]
-    const float* __restrict__ x,     // [TB, 2048]
-    float*       __restrict__ y      // [TB, 256]
-) {
-    const int row  = blockIdx.x;
-    const int wid  = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const uint4* w8 = reinterpret_cast<const uint4*>(W_f16 + size_t(row) * 2048);
-
-    float acc[TB];
-    #pragma unroll
-    for (int ti = 0; ti < TB; ++ti) acc[ti] = 0.0f;
-
-    #pragma unroll
-    for (int rep = 0; rep < 2; ++rep) {
-        const int g = (wid * 2 + rep) * 32 + lane; // 0..255 (each g = 8 halfs = 2 float4s!)
-        const uint4 wv = __ldcs(w8 + g);
-        const half2* wh = reinterpret_cast<const half2*>(&wv);
-        float2 f0 = __half22float2(wh[0]);
-        float2 f1 = __half22float2(wh[1]);
-        float2 f2 = __half22float2(wh[2]);
-        float2 f3 = __half22float2(wh[3]);
-        #pragma unroll
-        for (int ti = 0; ti < TB; ++ti) {
-            const float4* xf = reinterpret_cast<const float4*>(x + size_t(ti) * 2048) + g * 2;
-            const float4 xa = __ldg(xf + 0);
-            const float4 xb = __ldg(xf + 1);
-            float a = acc[ti];
-            a = fmaf(f0.x, xa.x, a); a = fmaf(f0.y, xa.y, a);
-            a = fmaf(f1.x, xa.z, a); a = fmaf(f1.y, xa.w, a);
-            a = fmaf(f2.x, xb.x, a); a = fmaf(f2.y, xb.y, a);
-            a = fmaf(f3.x, xb.z, a); a = fmaf(f3.y, xb.w, a);
-            acc[ti] = a;
-        }
-    }
-
-    __shared__ float sm[TB][4];
-    #pragma unroll
-    for (int ti = 0; ti < TB; ++ti) {
-        float s = warp_sum(acc[ti]);
-        if (lane == 0) sm[ti][wid] = s;
-    }
-    __syncthreads();
-
-    if (threadIdx.x < TB) {
-        int ti = threadIdx.x;
-        y[size_t(ti) * 256 + row] = sm[ti][0] + sm[ti][1] + sm[ti][2] + sm[ti][3];
-    }
-}
-
-// 5) EXACT FP32 Split-K=4 MoE Router [256, 2048] (0-diff exact parity with T=1!)
-// Launch: grid = 256, block = 128 (4 warps x 32 lanes x 4 float4s = 2048 floats!)
-template <int TB>
-static __global__ void k_gemm_f32_router_exact(
-    const float* __restrict__ W_f32, // [256, 2048]
-    const float* __restrict__ x,     // [TB, 2048]
-    float*       __restrict__ y      // [TB, 256]
-) {
-    const int row  = blockIdx.x;
-    const int wid  = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const float4* w4 = reinterpret_cast<const float4*>(W_f32 + size_t(row) * 2048);
-
-    float acc[TB];
-    #pragma unroll
-    for (int ti = 0; ti < TB; ++ti) acc[ti] = 0.0f;
-
-    #pragma unroll
-    for (int rep = 0; rep < 4; ++rep) {
-        const int g = (wid * 4 + rep) * 32 + lane; // 0..511 (each g = 4 floats!)
-        const float4 wv = __ldcs(w4 + g);
-        #pragma unroll
-        for (int ti = 0; ti < TB; ++ti) {
-            const float4 xv = __ldg(reinterpret_cast<const float4*>(x + size_t(ti) * 2048) + g);
-            float a = acc[ti];
-            a = fmaf(wv.x, xv.x, a); a = fmaf(wv.y, xv.y, a);
-            a = fmaf(wv.z, xv.z, a); a = fmaf(wv.w, xv.w, a);
-            acc[ti] = a;
-        }
-    }
-
-    __shared__ float sm[TB][4];
-    #pragma unroll
-    for (int ti = 0; ti < TB; ++ti) {
-        float s = warp_sum(acc[ti]);
-        if (lane == 0) sm[ti][wid] = s;
-    }
-    __syncthreads();
-    if (threadIdx.x < TB) {
-        int ti = threadIdx.x;
-        y[size_t(ti) * 256 + row] = sm[ti][0] + sm[ti][1] + sm[ti][2] + sm[ti][3];
     }
 }
 
@@ -3011,145 +1883,6 @@ static __global__ void k_shexp_batch_gate_up_quant_dp4a(
         if (threadIdx.x == 0) {
             float s = sm[0] + sm[1] + sm[2] + sm[3] + sm[4] + sm[5] + sm[6] + sm[7];
             scalar_gate[t] = 1.0f / (1.0f + expf(-s));
-        }
-    }
-}
-
-// Multi-token weight-reuse Shared Expert Gate+Up+Quant (T_SLICE tokens per CTA -> 4x less W_gate_up reads!)
-// Exact same reduction order as k_shexp_batch_gate_up_quant_dp4a -> bitwise identical to T=1!
-// Launch: grid = dim3(16, TB / T_SLICE), block = 256
-template <int T_SLICE>
-static __global__ void k_shexp_batch_gate_up_quant_ts(
-    MatQ8_0 W_gate_up,
-    const float*  __restrict__ w_shexp_gate,
-    const float*  __restrict__ x_f32,
-    const int8_t* __restrict__ x_qs,
-    const float*  __restrict__ x_d,
-    int8_t* __restrict__ mid_qs,      // [T, 512]
-    float*  __restrict__ mid_d,       // [T, 16]
-    float*  __restrict__ scalar_gate  // [T]
-) {
-    const int blk_idx  = blockIdx.x;       // 0..15
-    const int t0       = blockIdx.y * T_SLICE;
-    const int wid      = threadIdx.x >> 5; // 0..7
-    const int lane     = threadIdx.x & 31;
-    const int b0       = lane >> 1;
-    const int hb       = lane & 1;
-    const int row_base = blk_idx * 32 + wid * 4;
-
-    __shared__ float s_val[T_SLICE][32];
-
-    #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const int row = row_base + r;
-        const size_t gr = size_t(row) * 2;
-        const int4* wg4 = reinterpret_cast<const int4*>(W_gate_up.qs + gr * 2048);
-        const half* wgd = W_gate_up.d + gr * 64;
-        const int4* wu4 = reinterpret_cast<const int4*>(W_gate_up.qs + (gr + 1) * 2048);
-        const half* wud = W_gate_up.d + (gr + 1) * 64;
-
-        float ag[T_SLICE], au[T_SLICE];
-        #pragma unroll
-        for (int ti = 0; ti < T_SLICE; ++ti) { ag[ti] = 0.0f; au[ti] = 0.0f; }
-
-        #pragma unroll
-        for (int b = b0; b < 64; b += 16) {
-            const int vec_idx = (b << 1) | hb;
-            int4 wgv = __ldg(wg4 + vec_idx);
-            int4 wuv = __ldg(wu4 + vec_idx);
-            float wgs = __half2float(__ldg(wgd + b));
-            float wus = __half2float(__ldg(wud + b));
-            #pragma unroll
-            for (int ti = 0; ti < T_SLICE; ++ti) {
-                const int t = t0 + ti;
-                int4 xv  = __ldg(reinterpret_cast<const int4*>(x_qs + size_t(t) * 2048) + vec_idx);
-                float xd = __ldg(x_d + size_t(t) * 64 + b);
-                int sg = __dp4a(wgv.x, xv.x, 0); sg = __dp4a(wgv.y, xv.y, sg);
-                sg = __dp4a(wgv.z, xv.z, sg);    sg = __dp4a(wgv.w, xv.w, sg);
-                int su = __dp4a(wuv.x, xv.x, 0); su = __dp4a(wuv.y, xv.y, su);
-                su = __dp4a(wuv.z, xv.z, su);    su = __dp4a(wuv.w, xv.w, su);
-                ag[ti] = fmaf(wgs * xd, static_cast<float>(sg), ag[ti]);
-                au[ti] = fmaf(wus * xd, static_cast<float>(su), au[ti]);
-            }
-        }
-        #pragma unroll
-        for (int ti = 0; ti < T_SLICE; ++ti) {
-            float g = warp_sum(ag[ti]);
-            float u = warp_sum(au[ti]);
-            if (lane == 0) s_val[ti][wid * 4 + r] = (g / (1.0f + expf(-g))) * u;
-        }
-    }
-    __syncthreads();
-
-    if (wid < T_SLICE) {
-        const int t = t0 + wid;
-        warp_quant_q8_1(s_val[wid][lane], mid_qs + size_t(t) * 512 + blk_idx * 32,
-                        mid_d + size_t(t) * 16 + blk_idx, lane);
-    }
-
-    if (blk_idx == 0) {
-        const float4* wf4 = reinterpret_cast<const float4*>(w_shexp_gate);
-        float a[T_SLICE];
-        #pragma unroll
-        for (int ti = 0; ti < T_SLICE; ++ti) a[ti] = 0.0f;
-        #pragma unroll
-        for (int j = threadIdx.x; j < 512; j += 256) {
-            float4 wv = __ldg(wf4 + j);
-            #pragma unroll
-            for (int ti = 0; ti < T_SLICE; ++ti) {
-                float4 xv = __ldg(reinterpret_cast<const float4*>(x_f32 + size_t(t0 + ti) * 2048) + j);
-                a[ti] = fmaf(wv.x, xv.x, a[ti]); a[ti] = fmaf(wv.y, xv.y, a[ti]);
-                a[ti] = fmaf(wv.z, xv.z, a[ti]); a[ti] = fmaf(wv.w, xv.w, a[ti]);
-            }
-        }
-        __shared__ float sm[T_SLICE][8];
-        #pragma unroll
-        for (int ti = 0; ti < T_SLICE; ++ti) {
-            float v = warp_sum(a[ti]);
-            if (lane == 0) sm[ti][wid] = v;
-        }
-        __syncthreads();
-        if (threadIdx.x < T_SLICE) {
-            int ti = threadIdx.x;
-            float s = sm[ti][0] + sm[ti][1] + sm[ti][2] + sm[ti][3]
-                    + sm[ti][4] + sm[ti][5] + sm[ti][6] + sm[ti][7];
-            scalar_gate[t0 + ti] = 1.0f / (1.0f + expf(-s));
-        }
-    }
-}
-
-// High-occupancy L2-tiled Shared Expert Down (256 CTAs at T=8, 4 rows/warp, T_SLICE tokens/CTA!)
-// Launch: grid = dim3(2048 / 16, TB / T_SLICE), block = 128
-template <int T_SLICE>
-static __global__ void k_shexp_batch_down_exact(
-    MatQ8_0 W_down,
-    const int8_t* __restrict__ mid_qs,
-    const float*  __restrict__ mid_d,
-    const float*  __restrict__ scalar_gate,
-    float* __restrict__ out_f32
-) {
-    const int wid      = threadIdx.x >> 5;
-    const int lane     = threadIdx.x & 31;
-    const int row_base = blockIdx.x * 16 + wid * 4;
-    const int t0       = blockIdx.y * T_SLICE;
-    const int b        = lane >> 1;
-    const int hb       = lane & 1;
-    const int vec_idx  = (b << 1) | hb;
-
-    #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const int row = row_base + r;
-        int4 wv = __ldg(reinterpret_cast<const int4*>(W_down.qs + size_t(row) * 512) + vec_idx);
-        float w_scale = __half2float(__ldg(W_down.d + size_t(row) * 16 + b));
-
-        #pragma unroll
-        for (int ti = 0; ti < T_SLICE; ++ti) {
-            int t = t0 + ti;
-            int4 xv = __ldg(reinterpret_cast<const int4*>(mid_qs + size_t(t) * 512) + vec_idx);
-            int isum = __dp4a(wv.x, xv.x, 0); isum = __dp4a(wv.y, xv.y, isum);
-            isum = __dp4a(wv.z, xv.z, isum);  isum = __dp4a(wv.w, xv.w, isum);
-            float s = warp_sum(w_scale * __ldg(mid_d + size_t(t) * 16 + b) * static_cast<float>(isum));
-            if (lane == 0) out_f32[size_t(t) * 2048 + row] = s * __ldg(scalar_gate + t);
         }
     }
 }
@@ -3401,12 +2134,12 @@ static __global__ void k_phb_push_and_wait_reduce_f16(
     float* __restrict__ local_partial, // [T, 2048] (in: local partial, out: half(local)+half(peer)!)
     half*  __restrict__ mapped_buf_h,
     PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
-    uint32_t* __restrict__ step_ptr,
+    uint64_t* __restrict__ step_ptr,
     int rank,
     int T
 ) {
     const int tid = threadIdx.x;
-    const uint32_t step = *step_ptr + 1;
+    const uint64_t step = *step_ptr + 1;
     const int slot = int(step % PhbAllReduce2::kSlots);
     const int peer = 1 - rank;
     const int nvec8 = (T * 2048) >> 3;
@@ -3418,12 +2151,11 @@ static __global__ void k_phb_push_and_wait_reduce_f16(
     for (int i = tid; i < nvec8; i += blockDim.x) {
         my_stage[i] = pack_f32x8_to_h2x4(loc4[i * 2 + 0], loc4[i * 2 + 1]);
     }
+    __threadfence_system();
     __syncthreads();
     if (tid == 0) {
-        __threadfence_system();
-        st_release_sys_u32(&mapped_flags[slot * 2 + rank].seq, step);
-        const uint32_t* peer_flag = &mapped_flags[slot * 2 + peer].seq;
-        while (ld_acquire_sys_u32(peer_flag) < step) {}
+        st_release_sys_u64(&mapped_flags[slot * 2 + rank].seq, step);
+        phb_wait_peer_u64(&mapped_flags[slot * 2 + peer].seq, step, 0);
         *step_ptr = step;
     }
     __syncthreads();
@@ -3449,17 +2181,16 @@ static __global__ void k_phb_doorbell_wait_reduce_f16(
     const float* __restrict__ shared_out,    // [T, 2048] or nullptr
     const half*  __restrict__ mapped_buf_h,
     const PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
-    const uint32_t* __restrict__ step_ptr,
+    const uint64_t* __restrict__ step_ptr,
     int rank,
     int T
 ) {
     const int tid = threadIdx.x;
-    const uint32_t step = *step_ptr;
+    const uint64_t step = *step_ptr;
     const int slot = int(step % PhbAllReduce2::kSlots);
     const int peer = 1 - rank;
     if (tid == 0) {
-        const uint32_t* peer_flag = &mapped_flags[slot * 2 + peer].seq;
-        while (ld_acquire_sys_u32(peer_flag) < step) {}
+        phb_wait_peer_u64(&mapped_flags[slot * 2 + peer].seq, step, 0);
     }
     __syncthreads();
 

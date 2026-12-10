@@ -36,11 +36,6 @@ __global__ void k_sim_shared_expert(
     }
 }
 
-__global__ void k_add_fp16(const half* __restrict__ a, const half* __restrict__ b, half* __restrict__ c, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) c[i] = __hadd(a[i], b[i]);
-}
-
 int main() {
     int ndev = 0;
     Q4_CUDA_CHECK(cudaGetDeviceCount(&ndev));

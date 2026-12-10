@@ -5,7 +5,7 @@
 #include "kernels_batch.cuh"
 #include "kernels_layers.cuh"
 #include "kv_cache.cuh"
-#include "quant_k.cuh"
+#include "quant_host.hpp"
 #include "quant_soa.cuh"
 #include "sampler.hpp"
 #include "suffix_drafter.hpp"
@@ -173,17 +173,20 @@ public:
     // Multi-slot continuous batching API (1..16 concurrent requests on 1x RTX 3090, ZERO AllReduce!)
     int  max_slots() const { return max_slots_; }
     int  slot_pos(int sid) const { return (sid >= 0 && sid < max_slots_) ? slots_[sid].pos : 0; }
+    int  free_kv_pages() const { return static_cast<int>(free_pages_.size()); }
     int  alloc_slot();
     void free_slot(int sid);
+    bool ensure_slot_pages(int sid, int needed_tokens);
     int32_t prefill_slot(int sid, const int32_t* tokens, int n,
                          const float* img_embs, int n_img,
-                         const SamplingParams& sp, FastRng& rng);
+                         const SamplingParams& sp, FastRng& rng,
+                         bool* out_of_kv = nullptr);
     std::vector<int32_t> step_slot0_speculative(
         int32_t anchor, int max_k,
         const SamplingParams& sp, FastRng& rng,
         bool use_dflash2, bool use_suffix,
         Spec1GPUStats* stats);
-    void decode_slots_ragged(
+    bool decode_slots_ragged(
         const int* sids, const int32_t* toks, int B,
         const SamplingParams* sps, FastRng* rngs,
         int32_t* out_next_toks);
@@ -216,7 +219,6 @@ private:
                    int n_img = 0, int* img_cursor = nullptr);
     void commit_batch(int n_commit, bool sync = true);
     void capture_graphs();
-    bool ensure_slot_pages(int sid, int needed_tokens);
     void bind_slot_as_active(int sid);
     void record_ragged(int B, bool need_sampling_stats, float inv_temp);
 
@@ -247,7 +249,7 @@ private:
     cudaGraphExec_t g_v8_stoch_ = nullptr; // T=8 verify with logits materialized (stochastic sampling)
     cudaGraphExec_t g_v16_ = nullptr;
     cudaGraphExec_t g_commit_[9] = {}; // CUDA-graphed commit_batch for n_commit = 1..8!
-    cudaGraphExec_t g_ragged_[kMaxBatchSlots1GPU + 1] = {}; // lazy-captured B=2..16 greedy ragged graphs!
+    cudaGraphExec_t g_ragged_[kMaxBatchSlots1GPU + 1] = {}; // lazy-captured B=1..16 greedy ragged graphs!
 
     DFlash2Drafter dflash2_;
     SuffixDrafter  suffix_;

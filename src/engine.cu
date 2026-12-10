@@ -287,10 +287,13 @@ void Qwen4Engine::destroy() {
         cudaSetDevice(r);
         if (s.graph_prefill)  { cudaGraphExecDestroy(s.graph_prefill);  s.graph_prefill  = nullptr; }
         if (s.graph_decode)   { cudaGraphExecDestroy(s.graph_decode);   s.graph_decode   = nullptr; }
-        if (s.graph_verify4)  { cudaGraphExecDestroy(s.graph_verify4);  s.graph_verify4  = nullptr; }
-        if (s.graph_verify6)  { cudaGraphExecDestroy(s.graph_verify6);  s.graph_verify6  = nullptr; }
-        if (s.graph_verify8)    { cudaGraphExecDestroy(s.graph_verify8);    s.graph_verify8    = nullptr; }
-        if (s.graph_verify16)   { cudaGraphExecDestroy(s.graph_verify16);   s.graph_verify16   = nullptr; }
+        if (s.graph_verify4)       { cudaGraphExecDestroy(s.graph_verify4);       s.graph_verify4       = nullptr; }
+        if (s.graph_verify6)       { cudaGraphExecDestroy(s.graph_verify6);       s.graph_verify6       = nullptr; }
+        if (s.graph_verify8)       { cudaGraphExecDestroy(s.graph_verify8);       s.graph_verify8       = nullptr; }
+        if (s.graph_verify4_stoch) { cudaGraphExecDestroy(s.graph_verify4_stoch); s.graph_verify4_stoch = nullptr; }
+        if (s.graph_verify6_stoch) { cudaGraphExecDestroy(s.graph_verify6_stoch); s.graph_verify6_stoch = nullptr; }
+        if (s.graph_verify8_stoch) { cudaGraphExecDestroy(s.graph_verify8_stoch); s.graph_verify8_stoch = nullptr; }
+        if (s.graph_verify16)      { cudaGraphExecDestroy(s.graph_verify16);      s.graph_verify16      = nullptr; }
         if (s.graph_prefill256) { cudaGraphExecDestroy(s.graph_prefill256); s.graph_prefill256 = nullptr; }
         for (int nc = 0; nc < 8; ++nc) {
             if (s.graph_commit[nc]) { cudaGraphExecDestroy(s.graph_commit[nc]); s.graph_commit[nc] = nullptr; }
@@ -592,21 +595,25 @@ void Qwen4Engine::capture_graphs() {
         capture_one(false, s.graph_prefill);
         capture_one(true,  s.graph_decode);
 
-        // Capture T=4, 6, 8, 16 speculative verify graphs (with post-layer HC-mean tap capture on GPU 0!)
-        auto capture_verify = [&](int Tv, cudaGraphExec_t& exec_out) {
+        // Capture T=4, 6, 8 (greedy + stochastic logits-writing) & T=16 speculative verify graphs!
+        auto capture_verify = [&](int Tv, cudaGraphExec_t& exec_out, bool force_write_logits = false) {
             cudaGraph_t graph = nullptr;
             Q4_CUDA_CHECK(cudaStreamBeginCapture(s.comp_s, cudaStreamCaptureModeRelaxed));
             record_batch_rank(r, Tv, /*commit_immediately=*/false, /*compute_logits=*/true,
-                              /*need_sampling_stats=*/false, nullptr, 1.0f, /*capture_taps=*/true);
+                              /*need_sampling_stats=*/false, nullptr, 1.0f, /*capture_taps=*/true,
+                              force_write_logits);
             Q4_CUDA_CHECK(cudaStreamEndCapture(s.comp_s, &graph));
             Q4_CUDA_CHECK(cudaGraphInstantiate(&exec_out, graph, nullptr, nullptr, 0));
             Q4_CUDA_CHECK(cudaGraphDestroy(graph));
             Q4_CUDA_CHECK(cudaGraphUpload(exec_out, s.comp_s));
         };
-        capture_verify(4,  s.graph_verify4);
-        capture_verify(6,  s.graph_verify6);
-        capture_verify(8,  s.graph_verify8);
-        capture_verify(16, s.graph_verify16);
+        capture_verify(4,  s.graph_verify4,       false);
+        capture_verify(6,  s.graph_verify6,       false);
+        capture_verify(8,  s.graph_verify8,       false);
+        capture_verify(4,  s.graph_verify4_stoch, true);
+        capture_verify(6,  s.graph_verify6_stoch, true);
+        capture_verify(8,  s.graph_verify8_stoch, true);
+        capture_verify(16, s.graph_verify16,      true);
 
         // Capture T=256 Tensor-Core prefill chunk graph (1 launch per 256 tokens -> zero pushbuffer deadlock!)
         {
@@ -730,7 +737,8 @@ void Qwen4Engine::record_batch_rank(
     bool need_sampling_stats,
     const int32_t* draft_ids_for_stats,
     float inv_temp,
-    bool capture_taps
+    bool capture_taps,
+    bool force_write_logits
 ) {
     auto& s = st_[r];
     const auto& gm = model_->gpu[r];
@@ -1147,19 +1155,32 @@ void Qwen4Engine::record_batch_rank(
         const int  ny_lm     = (T_lm + 7) / 8;
         const float* res_lm  = last_only ? (s.b_res_hc + size_t(T - 1) * 8192) : s.b_res_hc;
 
+        const bool write_logits = need_sampling_stats || force_write_logits;
         launch_hc_mix_batch(gm.out_hc_norm, gm.out_hc_down, 256, gm.out_hc_up_t, res_lm, T_lm);
-        if (!need_sampling_stats && T_lm == 8) {
+        if (!write_logits && T_lm == 8) {
             k_lmhead_q8_dp4a_argmax_exact<8, false><<<lm_blocks, 256, 0, s.comp_s>>>(
                 gm.lm_head_local, s.b_cur_qs, s.b_cur_d,
                 nullptr, s.b_lm_blk_val, s.b_lm_blk_idx, lm_rows, gm.lm_row_offset);
-        } else if (!need_sampling_stats && T_lm == 6) {
+        } else if (!write_logits && T_lm == 6) {
             k_lmhead_q8_dp4a_argmax_exact<6, false><<<lm_blocks, 256, 0, s.comp_s>>>(
                 gm.lm_head_local, s.b_cur_qs, s.b_cur_d,
                 nullptr, s.b_lm_blk_val, s.b_lm_blk_idx, lm_rows, gm.lm_row_offset);
-        } else if (!need_sampling_stats && T_lm == 4) {
+        } else if (!write_logits && T_lm == 4) {
             k_lmhead_q8_dp4a_argmax_exact<4, false><<<lm_blocks, 256, 0, s.comp_s>>>(
                 gm.lm_head_local, s.b_cur_qs, s.b_cur_d,
                 nullptr, s.b_lm_blk_val, s.b_lm_blk_idx, lm_rows, gm.lm_row_offset);
+        } else if (write_logits && T_lm == 8) {
+            k_lmhead_q8_dp4a_argmax_exact<8, true><<<lm_blocks, 256, 0, s.comp_s>>>(
+                gm.lm_head_local, s.b_cur_qs, s.b_cur_d,
+                s.b_lm_logits, s.b_lm_blk_val, s.b_lm_blk_idx, lm_rows, gm.lm_row_offset);
+        } else if (write_logits && T_lm == 6) {
+            k_lmhead_q8_dp4a_argmax_exact<6, true><<<lm_blocks, 256, 0, s.comp_s>>>(
+                gm.lm_head_local, s.b_cur_qs, s.b_cur_d,
+                s.b_lm_logits, s.b_lm_blk_val, s.b_lm_blk_idx, lm_rows, gm.lm_row_offset);
+        } else if (write_logits && T_lm == 4) {
+            k_lmhead_q8_dp4a_argmax_exact<4, true><<<lm_blocks, 256, 0, s.comp_s>>>(
+                gm.lm_head_local, s.b_cur_qs, s.b_cur_d,
+                s.b_lm_logits, s.b_lm_blk_val, s.b_lm_blk_idx, lm_rows, gm.lm_row_offset);
         } else {
             k_lmhead_batch_dp4a_argmax<<<dim3(lm_blocks, ny_lm), 256, 0, s.comp_s>>>(
                 gm.lm_head_local, s.b_cur_qs, s.b_cur_d,
@@ -1260,10 +1281,10 @@ void Qwen4Engine::run_batch_forward(
         if (use_p256_graph) {
             Q4_CUDA_CHECK(cudaGraphLaunch(s.graph_prefill256, s.comp_s));
         } else if (use_v_graph) {
-            cudaGraphExec_t vg = (T == 4) ? s.graph_verify4
-                               : (T == 6) ? s.graph_verify6
-                               : (T == 8) ? s.graph_verify8
-                                          : s.graph_verify16;
+            cudaGraphExec_t vg = (T == 4)  ? (need_sampling_stats ? s.graph_verify4_stoch : s.graph_verify4)
+                               : (T == 6)  ? (need_sampling_stats ? s.graph_verify6_stoch : s.graph_verify6)
+                               : (T == 8)  ? (need_sampling_stats ? s.graph_verify8_stoch : s.graph_verify8)
+                                           : s.graph_verify16;
             Q4_CUDA_CHECK(cudaGraphLaunch(vg, s.comp_s));
             if (need_sampling_stats) {
                 if (draft_ids_for_stats != nullptr) {
@@ -1702,7 +1723,10 @@ StepResult Qwen4Engine::prefill_slot(
 ) {
     StepResult res;
     if (sid < 0 || sid >= max_slots_ || !slots_[sid].active || n <= 0) return res;
-    if (!ensure_slot_pages(sid, n + kMaxVerifyT + 64)) return res;
+    if (!ensure_slot_pages(sid, n + kMaxVerifyT + 64)) {
+        res.out_of_kv = true;
+        return res;
+    }
 
     bind_slot_as_active(sid);
     if (sid == 0) {
@@ -1918,12 +1942,30 @@ void Qwen4Engine::record_ragged_rank(int r, int B, bool need_sampling_stats, flo
                 s.b_qsa_qkv_out, lw.attn_q_norm, lw.attn_k_norm,
                 s.b_qsa_q, s.b_qsa_gate, s.qsa_k_qs[qi], s.qsa_k_d[qi], s.qsa_v_qs[qi], s.qsa_v_d[qi],
                 s.d_rpkt, Qwen4Config::kRmsEps, Qwen4Config::kRopeBase);
+            if (max_seq_ > 2048) {
+                k_gemm_q8_dp4a_t8<4, 2048><<<dim3((Qwen4Config::kQsaIdxQK + 3) / 4, ny), 128, 0, s.comp_s>>>(
+                    lw.idx_qk_proj, s.b_cur_qs, s.b_cur_d, s.b_idx_qk_out, Qwen4Config::kQsaIdxQK, B);
+                k_qsa_idx_prep_qk_ragged<<<dim3(5, B), 128, 0, s.comp_s>>>(
+                    s.b_idx_qk_out, lw.idx_q_norm, lw.idx_k_norm,
+                    s.b_idx_q_qs, s.b_idx_q_d, s.b_idx_k_save[0],
+                    s.d_rpkt, Qwen4Config::kRmsEps, Qwen4Config::kRopeBase);
+                k_qsa_idx_score_blocks_ragged<<<dim3((s.max_idx_blocks + 255) / 256, B), 256, 0, s.comp_s>>>(
+                    s.b_idx_q_qs, s.b_idx_q_d, s.idx_k_pool_qs[qi], s.idx_k_pool_d[qi],
+                    s.d_rpkt, s.b_idx_scores, s.max_idx_blocks);
+                k_qsa_idx_select_top512_ragged<<<B, 512, 0, s.comp_s>>>(
+                    s.b_idx_scores, s.d_rpkt, s.b_idx_sel_blocks, s.max_idx_blocks);
+            }
             k_qsa_flash_paged_int8_splitk_ragged<<<dim3(B, kQsaSplitK), 256, 0, s.comp_s>>>(
                 s.b_qsa_q, s.qsa_k_qs[qi], s.qsa_k_d[qi], s.qsa_v_qs[qi], s.qsa_v_d[qi],
+                (max_seq_ > 2048) ? s.b_idx_sel_blocks : nullptr,
                 s.b_qsa_split_acc, s.b_qsa_split_m, s.b_qsa_split_l, s.d_rpkt);
             k_qsa_flash_reduce_gated_quant_batch_tp2<<<dim3(8, B), 256, 0, s.comp_s>>>(
                 s.b_qsa_split_acc, s.b_qsa_split_m, s.b_qsa_split_l, s.b_qsa_gate,
                 s.b_attn_out_qs, s.b_attn_out_d);
+            if (write_state && max_seq_ > 2048) {
+                k_qsa_idx_commit_kpool_ragged<<<B, 128, 0, s.comp_s>>>(
+                    s.b_idx_k_save[0], s.idx_k_pool_qs[qi], s.idx_k_pool_d[qi], s.d_rpkt, qi);
+            }
             k_gemm_q8_dp4a_t8<4, 2048><<<dim3(2048 / 4, ny), 128, 0, s.comp_s>>>(
                 lw.attn_output_local, s.b_attn_out_qs, s.b_attn_out_d, s.b_attn_partial, 2048, B);
         }
@@ -2071,23 +2113,29 @@ void Qwen4Engine::record_ragged_rank(int r, int B, bool need_sampling_stats, flo
     }
 }
 
-void Qwen4Engine::decode_slots_ragged(
+bool Qwen4Engine::decode_slots_ragged(
     const int* sids, const int32_t* toks, int B,
     const SamplingParams* sps, FastRng* rngs,
     int32_t* out_next_toks
 ) {
-    if (B <= 0 || B > kMaxBatchSlots) return;
+    if (B <= 0 || B > kMaxBatchSlots) return false;
 
     bool any_stoch = false;
+    bool any_oom   = false;
     float stoch_temp = 0.0f;
     for (int i = 0; i < B; ++i) {
         int sid = sids[i];
-        ensure_slot_pages(sid, slots_[sid].pos + 8);
+        out_next_toks[i] = -1;
+        if (!ensure_slot_pages(sid, slots_[sid].pos + 8)) {
+            out_next_toks[i] = -2; // KV cache pool exhausted
+            any_oom = true;
+        }
         if (sps[i].temperature > 0.0f) {
             any_stoch = true;
             if (stoch_temp <= 0.0f) stoch_temp = sps[i].temperature;
         }
     }
+    if (any_oom) return false;
     const float inv_t = any_stoch ? (1.0f / std::max(stoch_temp, 1e-5f)) : 1.0f;
     loop_passes_ = slots_[sids[0]].loop_passes;
 
@@ -2120,8 +2168,8 @@ void Qwen4Engine::decode_slots_ragged(
     std::memcpy(h_rpkt_[1]->emb, h_rpkt_[0]->emb, size_t(B) * 2048 * sizeof(float));
     std::memcpy(h_rpkt_[1]->ple, h_rpkt_[0]->ple, size_t(B) * 2048 * sizeof(float));
 
-    // Lazy-capture per-GPU CUDA Graph for greedy non-loop ragged B = 2..kMaxBatchSlots!
-    const bool can_graph = use_graphs_ && !any_stoch && (loop_passes_ == 1) && (B >= 2) && (B <= kMaxBatchSlots);
+    // Lazy-capture per-GPU CUDA Graph for greedy non-loop ragged B = 1..kMaxBatchSlots!
+    const bool can_graph = use_graphs_ && !any_stoch && (loop_passes_ == 1) && (B >= 1) && (B <= kMaxBatchSlots);
     if (can_graph && !st_[0].graph_ragged[B]) {
         for (int r = 0; r < 2; ++r) {
             auto& s = st_[r];
@@ -2188,6 +2236,7 @@ void Qwen4Engine::decode_slots_ragged(
             out_next_toks[i] = dec.accepted_tokens[0];
         }
     }
+    return true;
 }
 
 } // namespace q4

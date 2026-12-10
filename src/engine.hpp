@@ -29,13 +29,16 @@ struct RankStateGPU {
     // Captured per-GPU CUDA Graphs (T=1 + T=4/6/8/16 verify + T=256 Tensor-Core prefill + commit[1..8]!)
     cudaGraphExec_t graph_prefill    = nullptr;
     cudaGraphExec_t graph_decode     = nullptr;
-    cudaGraphExec_t graph_verify4    = nullptr;
-    cudaGraphExec_t graph_verify6    = nullptr;
-    cudaGraphExec_t graph_verify8    = nullptr;
-    cudaGraphExec_t graph_verify16   = nullptr;
+    cudaGraphExec_t graph_verify4       = nullptr;
+    cudaGraphExec_t graph_verify6       = nullptr;
+    cudaGraphExec_t graph_verify8       = nullptr;
+    cudaGraphExec_t graph_verify4_stoch = nullptr;
+    cudaGraphExec_t graph_verify6_stoch = nullptr;
+    cudaGraphExec_t graph_verify8_stoch = nullptr;
+    cudaGraphExec_t graph_verify16      = nullptr;
     cudaGraphExec_t graph_prefill256 = nullptr;
     cudaGraphExec_t graph_commit[8]  = {}; // n_commit = 1..8 on copy_s (overlapped with DFlash2!)
-    cudaGraphExec_t graph_ragged[kMaxBatchSlots + 1] = {}; // lazy-captured B=2..16 greedy ragged CUDA Graphs!
+    cudaGraphExec_t graph_ragged[kMaxBatchSlots + 1] = {}; // lazy-captured B=1..16 greedy ragged CUDA Graphs!
 
     // Device copy of per-step input packet (T=1), batch packet (T=1..256), & ragged packet (B=1..8)
     StepInputPacket*   d_pkt   = nullptr;
@@ -202,7 +205,8 @@ struct RankStateGPU {
 
 struct StepResult {
     int32_t next_token = -1;
-    float   max_logit = 0.0f;
+    float   max_logit  = 0.0f;
+    bool    out_of_kv  = false;
 };
 
 struct SpecStats {
@@ -288,7 +292,7 @@ public:
                                                 const SamplingParams& sp, FastRng& rng,
                                                 bool use_dflash2, bool use_suffix,
                                                 SpecStats* stats = nullptr);
-    void decode_slots_ragged(const int* sids, const int32_t* toks, int B,
+    bool decode_slots_ragged(const int* sids, const int32_t* toks, int B,
                              const SamplingParams* sps, FastRng* rngs,
                              int32_t* out_next_toks);
 
@@ -296,6 +300,7 @@ public:
     int  slot_pos(int sid) const { return slots_[sid].pos; }
     int  max_seq() const { return max_seq_; }
     int  max_slots() const { return max_slots_; }
+    int  free_kv_pages() const { return static_cast<int>(free_pages_.size()); }
     bool has_dflash2() const { return dflash2_.is_loaded(); }
     bool has_loop() const { return loop_.is_loaded(); }
 
@@ -303,7 +308,7 @@ private:
     void record_step_rank(int r, bool include_lm_head);
     void record_batch_rank(int r, int T, bool commit_immediately, bool compute_logits,
                            bool need_sampling_stats, const int32_t* draft_ids_for_stats,
-                           float inv_temp, bool capture_taps);
+                           float inv_temp, bool capture_taps, bool force_write_logits = false);
     void record_ragged_rank(int r, int B, bool need_sampling_stats, float inv_temp);
     void capture_graphs();
 

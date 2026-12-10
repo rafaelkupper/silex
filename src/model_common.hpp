@@ -1,0 +1,261 @@
+#pragma once
+
+#include "gguf.hpp"
+#include "quant_host.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+namespace q4 {
+
+// =============================================================================
+// Shared Host Loader Helpers (used by 2-GPU model.cu, 1-GPU engine_1gpu.cu,
+// and pure-CPU unit tests with zero CUDA dependencies)
+// =============================================================================
+
+inline bool is_supported_q8_source_type(GgmlType t) {
+    switch (t) {
+        case GgmlType::Q8_0:
+        case GgmlType::F32:
+        case GgmlType::F16:
+        case GgmlType::BF16:
+        case GgmlType::Q4_K:
+        case GgmlType::Q5_K:
+        case GgmlType::Q6_K:
+        case GgmlType::IQ4_XS:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline bool is_supported_embd_type(GgmlType t) {
+    switch (t) {
+        case GgmlType::Q8_0:
+        case GgmlType::Q4_K:
+        case GgmlType::Q5_K:
+        case GgmlType::Q6_K:
+        case GgmlType::F32:
+        case GgmlType::F16:
+        case GgmlType::BF16:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Strict universal row converter -> SOA Q8_0. Returns false (never zero-fills!)
+// if the tensor's GgmlType is unsupported or cols is misaligned.
+inline bool unpack_gguf_rows_to_soa_q8_checked(
+    const GgufTensor* t,
+    size_t start_row,
+    size_t n_rows,
+    int cols,
+    int8_t* dst_qs,
+    uint16_t* dst_d,
+    std::string& err
+) {
+    if (!t || !t->data) {
+        err = "unpack_gguf_rows_to_soa_q8: null tensor";
+        return false;
+    }
+    if (cols <= 0 || (cols % 32) != 0) {
+        err = "unpack_gguf_rows_to_soa_q8: cols=" + std::to_string(cols) +
+              " must be a positive multiple of 32 for tensor " + t->name;
+        return false;
+    }
+    const size_t nb32 = size_t(cols / 32);
+    if (t->type == GgmlType::Q8_0) {
+        const BlockQ8_0* src = reinterpret_cast<const BlockQ8_0*>(t->data) + start_row * nb32;
+        unpack_q8_0_blocks_to_soa(src, n_rows * nb32, dst_qs, dst_d);
+        return true;
+    }
+    if (!is_supported_q8_source_type(t->type)) {
+        auto info = ggml_type_info(t->type);
+        err = "Unsupported GgmlType (" + std::string(info.name) + ", id=" +
+              std::to_string(uint32_t(t->type)) + ") for tensor '" + t->name + "'";
+        return false;
+    }
+    const bool is_kquant = (t->type == GgmlType::Q4_K || t->type == GgmlType::Q5_K ||
+                            t->type == GgmlType::Q6_K || t->type == GgmlType::IQ4_XS);
+    if (is_kquant && (cols % 256) != 0) {
+        err = "K-quant tensor '" + t->name + "' cols=" + std::to_string(cols) + " not multiple of 256";
+        return false;
+    }
+
+    std::vector<float> row_f(cols);
+    const size_t nb256 = size_t(cols / 256);
+    for (size_t r = 0; r < n_rows; ++r) {
+        const size_t gr = start_row + r;
+        switch (t->type) {
+            case GgmlType::F32:
+                std::memcpy(row_f.data(), reinterpret_cast<const float*>(t->data) + gr * cols, cols * sizeof(float));
+                break;
+            case GgmlType::F16: {
+                const uint16_t* s = reinterpret_cast<const uint16_t*>(t->data) + gr * cols;
+                for (int i = 0; i < cols; ++i) row_f[i] = fp16_bits_to_f32(s[i]);
+                break;
+            }
+            case GgmlType::BF16: {
+                const uint16_t* s = reinterpret_cast<const uint16_t*>(t->data) + gr * cols;
+                for (int i = 0; i < cols; ++i) {
+                    uint32_t u = uint32_t(s[i]) << 16;
+                    std::memcpy(&row_f[i], &u, 4);
+                }
+                break;
+            }
+            case GgmlType::Q4_K:
+                dequant_q4_k_row(reinterpret_cast<const BlockQ4_K*>(t->data) + gr * nb256, row_f.data(), cols);
+                break;
+            case GgmlType::Q5_K:
+                dequant_q5_k_row(reinterpret_cast<const BlockQ5_K*>(t->data) + gr * nb256, row_f.data(), cols);
+                break;
+            case GgmlType::Q6_K:
+                dequant_q6_k_row(reinterpret_cast<const BlockQ6_K*>(t->data) + gr * nb256, row_f.data(), cols);
+                break;
+            case GgmlType::IQ4_XS:
+                dequant_iq4_xs_row(reinterpret_cast<const BlockIQ4_XS*>(t->data) + gr * nb256, row_f.data(), cols);
+                break;
+            default:
+                err = "Internal error: unhandled GgmlType in unpack_gguf_rows_to_soa_q8_checked";
+                return false;
+        }
+        quantize_f32_row_to_q8_soa(row_f.data(), cols, dst_qs + r * cols, dst_d + r * nb32);
+    }
+    return true;
+}
+
+// Lookup a GGUF tensor and optionally validate its inner dimensions (ne0, ne1).
+inline const GgufTensor* require_gguf_tensor(
+    const GgufFile& f,
+    const char* name,
+    std::string& err,
+    int64_t exp_ne0 = -1,
+    int64_t exp_ne1 = -1
+) {
+    const GgufTensor* t = f.find(name);
+    if (!t) {
+        err = std::string("Missing required GGUF tensor: ") + name;
+        return nullptr;
+    }
+    if (exp_ne0 >= 0 && (t->dims.empty() || int64_t(t->dims[0]) != exp_ne0)) {
+        err = std::string("Tensor '") + name + "' ne0 mismatch: got " +
+              (t->dims.empty() ? std::string("empty") : std::to_string(t->dims[0])) +
+              ", expected " + std::to_string(exp_ne0);
+        return nullptr;
+    }
+    if (exp_ne1 >= 0 && (t->dims.size() < 2 || int64_t(t->dims[1]) != exp_ne1)) {
+        err = std::string("Tensor '") + name + "' ne1 mismatch: got " +
+              (t->dims.size() < 2 ? std::string("1D") : std::to_string(t->dims[1])) +
+              ", expected " + std::to_string(exp_ne1);
+        return nullptr;
+    }
+    return t;
+}
+
+// Range-checked host token embedding lookup (0 <= tok < vocab_size).
+// Returns false and zeroes out_f32 if tok is out of range or type is unsupported.
+inline bool lookup_token_embd_host(
+    const uint8_t* raw,
+    GgmlType type,
+    int32_t tok,
+    int vocab_size,
+    int embd_dim,
+    float* out_f32
+) {
+    if (!raw || tok < 0 || tok >= vocab_size) {
+        std::memset(out_f32, 0, size_t(embd_dim) * sizeof(float));
+        return false;
+    }
+    if (type == GgmlType::Q8_0) {
+        const int n_blocks = embd_dim / 32;
+        const BlockQ8_0* tbl = reinterpret_cast<const BlockQ8_0*>(raw);
+        dequant_q8_0_row(tbl + size_t(tok) * n_blocks, n_blocks, out_f32);
+        return true;
+    }
+    if (type == GgmlType::Q5_K) {
+        const int nb256 = embd_dim / 256;
+        dequant_q5_k_row(reinterpret_cast<const BlockQ5_K*>(raw) + size_t(tok) * nb256, out_f32, embd_dim);
+        return true;
+    }
+    if (type == GgmlType::Q6_K) {
+        const int nb256 = embd_dim / 256;
+        dequant_q6_k_row(reinterpret_cast<const BlockQ6_K*>(raw) + size_t(tok) * nb256, out_f32, embd_dim);
+        return true;
+    }
+    if (type == GgmlType::Q4_K) {
+        const int nb256 = embd_dim / 256;
+        dequant_q4_k_row(reinterpret_cast<const BlockQ4_K*>(raw) + size_t(tok) * nb256, out_f32, embd_dim);
+        return true;
+    }
+    if (type == GgmlType::F32) {
+        std::memcpy(out_f32, reinterpret_cast<const float*>(raw) + size_t(tok) * embd_dim, size_t(embd_dim) * sizeof(float));
+        return true;
+    }
+    if (type == GgmlType::F16) {
+        const uint16_t* s = reinterpret_cast<const uint16_t*>(raw) + size_t(tok) * embd_dim;
+        for (int i = 0; i < embd_dim; ++i) out_f32[i] = fp16_bits_to_f32(s[i]);
+        return true;
+    }
+    if (type == GgmlType::BF16) {
+        const uint16_t* s = reinterpret_cast<const uint16_t*>(raw) + size_t(tok) * embd_dim;
+        for (int i = 0; i < embd_dim; ++i) {
+            uint32_t u = uint32_t(s[i]) << 16;
+            std::memcpy(&out_f32[i], &u, 4);
+        }
+        return true;
+    }
+    std::memset(out_f32, 0, size_t(embd_dim) * sizeof(float));
+    return false;
+}
+
+// Range-checked host PLE (Per-Layer Embedding) n-gram hash table lookup.
+inline void lookup_ple_embd_host(
+    const BlockQ8_0* h_ple_table,
+    const uint64_t ple_mult[3],
+    const uint64_t ple_head_vocab[16],
+    const uint64_t ple_head_offset[16],
+    int32_t tok_cur,
+    int32_t tok_prev1,
+    int32_t tok_prev2,
+    int vocab_size,
+    int32_t ple_eos_id,
+    int ple_head_dim,
+    float* out_f32
+) {
+    if (!h_ple_table) {
+        std::memset(out_f32, 0, size_t(16) * size_t(ple_head_dim) * sizeof(float));
+        return;
+    }
+    auto sanitize = [&](int32_t t) -> int32_t {
+        return (t < 0 || t >= vocab_size) ? ple_eos_id : t;
+    };
+    int64_t ctx[3];
+    ctx[0] = sanitize(tok_cur);
+    bool cut = (tok_prev1 < 0 || tok_prev1 >= vocab_size || tok_prev1 == ple_eos_id);
+    ctx[1] = cut ? ple_eos_id : tok_prev1;
+    cut = cut || (tok_prev2 < 0 || tok_prev2 >= vocab_size || tok_prev2 == ple_eos_id);
+    ctx[2] = cut ? ple_eos_id : tok_prev2;
+
+    const int head_blocks = ple_head_dim / 32; // 4 blocks = 128 elems
+    for (int n = 2; n <= 3; ++n) {
+        uint64_t mixed = uint64_t(ctx[0]) * ple_mult[0];
+        for (int j = 1; j < n; ++j) {
+            mixed ^= uint64_t(ctx[j]) * ple_mult[j];
+        }
+        const int base = (n - 2) * 8;
+        for (int g = 0; g < 8; ++g) {
+            const int h_i = base + g;
+            const uint64_t row = (mixed % ple_head_vocab[h_i]) + ple_head_offset[h_i];
+            dequant_q8_0_row(h_ple_table + row * head_blocks, head_blocks, out_f32 + h_i * ple_head_dim);
+        }
+    }
+}
+
+inline bool allow_unverified_vram() {
+    const char* env = std::getenv("SILEX_ALLOW_UNVERIFIED_VRAM");
+    return env && env[0] == '1' && env[1] == '\0';
+}
+
+} // namespace q4

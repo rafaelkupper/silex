@@ -24,3 +24,6 @@ venv/
 *.swp
 .vscode/
 .idea/
+
+# Local engineering notes
+DEVLOG.md

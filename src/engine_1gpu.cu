@@ -1,4 +1,5 @@
 #include "engine_1gpu.hpp"
+#include "model_common.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -14,41 +15,7 @@ namespace {
 
 inline size_t align256(size_t x) { return (x + 255ULL) & ~255ULL; }
 
-inline uint16_t f32_to_fp16_bits(float f) {
-    __half h = __float2half(f);
-    uint16_t u;
-    std::memcpy(&u, &h, 2);
-    return u;
-}
-
-inline float bf16_to_f32_h(uint16_t b) {
-    uint32_t u = uint32_t(b) << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
-inline void quantize_f32_row_to_q8_soa(const float* src, int cols, int8_t* dst_qs, uint16_t* dst_d) {
-    const int nb = cols / 32;
-    for (int b = 0; b < nb; ++b) {
-        const float* x = src + b * 32;
-        float amax = 0.0f;
-        for (int i = 0; i < 32; ++i) {
-            float a = std::fabs(x[i]);
-            if (a > amax) amax = a;
-        }
-        float d = amax / 127.0f;
-        float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
-        dst_d[b] = f32_to_fp16_bits(d);
-        int8_t* q = dst_qs + b * 32;
-        for (int i = 0; i < 32; ++i) {
-            int v = static_cast<int>(std::lround(x[i] * inv_d));
-            q[i] = static_cast<int8_t>(std::clamp(v, -127, 127));
-        }
-    }
-}
-
-// Universal row converter from any GGUF tensor type (F32, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, BF16) -> SOA Q8_0!
+// Universal checked row converter from supported GGUF tensor types -> SOA Q8_0 (fails loudly on unsupported type)
 inline void convert_gguf_rows_to_soa_q8(
     const GgufTensor* t,
     size_t start_row,
@@ -57,46 +24,10 @@ inline void convert_gguf_rows_to_soa_q8(
     int8_t* dst_qs,
     uint16_t* dst_d
 ) {
-    const int nb32 = cols / 32;
-    if (t->type == GgmlType::Q8_0) {
-        const BlockQ8_0* src = reinterpret_cast<const BlockQ8_0*>(t->data) + start_row * nb32;
-        for (size_t b = 0; b < n_rows * nb32; ++b) {
-            dst_d[b] = src[b].d_bits;
-            std::memcpy(dst_qs + b * 32, src[b].qs, 32);
-        }
-        return;
-    }
-
-    std::vector<float> row_f(cols);
-    const size_t nb256 = size_t(cols / 256);
-    for (size_t r = 0; r < n_rows; ++r) {
-        const size_t gr = start_row + r;
-        switch (t->type) {
-            case GgmlType::F32:
-                std::memcpy(row_f.data(), reinterpret_cast<const float*>(t->data) + gr * cols, cols * sizeof(float));
-                break;
-            case GgmlType::BF16: {
-                const uint16_t* s = reinterpret_cast<const uint16_t*>(t->data) + gr * cols;
-                for (int i = 0; i < cols; ++i) row_f[i] = bf16_to_f32_h(s[i]);
-                break;
-            }
-            case GgmlType::Q4_K:
-                dequant_q4_k_row(reinterpret_cast<const BlockQ4_K*>(t->data) + gr * nb256, row_f.data(), cols);
-                break;
-            case GgmlType::Q5_K:
-                dequant_q5_k_row(reinterpret_cast<const BlockQ5_K*>(t->data) + gr * nb256, row_f.data(), cols);
-                break;
-            case GgmlType::Q6_K:
-                dequant_q6_k_row(reinterpret_cast<const BlockQ6_K*>(t->data) + gr * nb256, row_f.data(), cols);
-                break;
-            case GgmlType::IQ4_XS:
-                dequant_iq4_xs_row(reinterpret_cast<const BlockIQ4_XS*>(t->data) + gr * nb256, row_f.data(), cols);
-                break;
-            default:
-                std::memset(row_f.data(), 0, cols * sizeof(float));
-                break;
-        }
-        quantize_f32_row_to_q8_soa(row_f.data(), cols, dst_qs + r * cols, dst_d + r * nb32);
+    std::string err;
+    if (!unpack_gguf_rows_to_soa_q8_checked(t, start_row, n_rows, cols, dst_qs, dst_d, err)) {
+        std::fprintf(stderr, "[silex-1gpu] FATAL weight unpack error: %s\n", err.c_str());
+        std::abort();
     }
 }
 
@@ -869,13 +800,17 @@ bool Qwen4Model1GPU::load(
         return t;
     };
 
-    const GgufTensor* t_embd = req(trunk_gguf, "token_embd.weight");
-    const GgufTensor* t_ple  = req(ple_gguf, "per_layer_token_embd.weight");
-    const GgufTensor* t_out  = req(trunk_gguf, "output.weight");
+    const GgufTensor* t_embd = require_gguf_tensor(trunk_gguf, "token_embd.weight", err, Qwen4Config::kEmbd, Qwen4Config::kVocab);
+    const GgufTensor* t_ple  = require_gguf_tensor(ple_gguf, "per_layer_token_embd.weight", err, Qwen4Config::kPleHeadDim);
+    const GgufTensor* t_out  = require_gguf_tensor(trunk_gguf, "output.weight", err, Qwen4Config::kEmbd, Qwen4Config::kVocab);
     const GgufTensor* t_oh_n = req(trunk_gguf, "output_hc_norm.weight");
     const GgufTensor* t_oh_d = req(trunk_gguf, "output_hc_down.weight");
     const GgufTensor* t_oh_u = req(trunk_gguf, "output_hc_up.weight");
     if (!t_embd || !t_ple || !t_out || !t_oh_n || !t_oh_d || !t_oh_u) return false;
+    if (!is_supported_embd_type(t_embd->type)) {
+        err = std::string("Unsupported token_embd.weight type: ") + ggml_type_info(t_embd->type).name;
+        return false;
+    }
     if (t_ple->type != GgmlType::Q8_0) {
         err = "per_layer_token_embd.weight must be Q8_0 (pass the Q8_0 PLE shard, e.g. Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf)";
         return false;
@@ -1212,45 +1147,17 @@ void Qwen4Model1GPU::destroy() {
 }
 
 void Qwen4Model1GPU::lookup_token_embd(int32_t tok, float* out_f32) const {
-    if (tok < 0 || tok >= Qwen4Config::kVocab) { std::memset(out_f32, 0, 2048 * sizeof(float)); return; }
-    if (token_embd_type == GgmlType::Q5_K) {
-        dequant_q5_k_row(reinterpret_cast<const BlockQ5_K*>(h_token_embd_raw) + size_t(tok) * (2048 / 256), out_f32, 2048);
-    } else if (token_embd_type == GgmlType::Q6_K) {
-        dequant_q6_k_row(reinterpret_cast<const BlockQ6_K*>(h_token_embd_raw) + size_t(tok) * (2048 / 256), out_f32, 2048);
-    } else {
-        const BlockQ8_0* row = reinterpret_cast<const BlockQ8_0*>(h_token_embd_raw) + size_t(tok) * 64;
-        for (int b = 0; b < 64; ++b) {
-            float d = fp16_bits_to_f32(row[b].d_bits);
-            for (int i = 0; i < 32; ++i) out_f32[b * 32 + i] = d * float(row[b].qs[i]);
-        }
+    if (!lookup_token_embd_host(h_token_embd_raw, token_embd_type, tok,
+                                Qwen4Config::kVocab, Qwen4Config::kEmbd, out_f32)) {
+        std::fprintf(stderr, "[silex-1gpu] WARNING: out-of-range token id %d (vocab=%d)\n", tok, Qwen4Config::kVocab);
     }
 }
 
-// EXACT Qwen4 PLE n-gram XOR + EOS-cut hash (matches model.cu bit-for-bit!)
+// EXACT Qwen4 PLE n-gram XOR + EOS-cut hash (shared with model.cu via model_common.hpp!)
 void Qwen4Model1GPU::lookup_ple_embd(int32_t tok_cur, int32_t tok_prev1, int32_t tok_prev2, float* out_f32) const {
-    constexpr int32_t eos = Qwen4Config::kPleEosId;
-    int64_t ctx[3];
-    ctx[0] = tok_cur;
-    bool cut = (tok_prev1 < 0 || tok_prev1 == eos);
-    ctx[1] = cut ? eos : tok_prev1;
-    cut = cut || (tok_prev2 < 0 || tok_prev2 == eos);
-    ctx[2] = cut ? eos : tok_prev2;
-
-    for (int n = 2; n <= 3; ++n) {
-        uint64_t mixed = uint64_t(ctx[0]) * ple_mult[0];
-        for (int j = 1; j < n; ++j) mixed ^= uint64_t(ctx[j]) * ple_mult[j];
-        const int base = (n - 2) * 8;
-        for (int g = 0; g < 8; ++g) {
-            const int h_i = base + g;
-            const uint64_t row_idx = (mixed % ple_head_vocab[h_i]) + ple_head_offset[h_i];
-            const BlockQ8_0* blk = h_ple_table + row_idx * 4;
-            float* dst = out_f32 + h_i * 128;
-            for (int b = 0; b < 4; ++b) {
-                float d = fp16_bits_to_f32(blk[b].d_bits);
-                for (int i = 0; i < 32; ++i) dst[b * 32 + i] = d * float(blk[b].qs[i]);
-            }
-        }
-    }
+    lookup_ple_embd_host(h_ple_table, ple_mult, ple_head_vocab, ple_head_offset,
+                         tok_cur, tok_prev1, tok_prev2,
+                         Qwen4Config::kVocab, Qwen4Config::kPleEosId, Qwen4Config::kPleHeadDim, out_f32);
 }
 
 // =============================================================================
@@ -2162,10 +2069,15 @@ void Qwen4Engine1GPU::bind_slot_as_active(int sid) {
 int32_t Qwen4Engine1GPU::prefill_slot(
     int sid, const int32_t* tokens, int n,
     const float* img_embs, int n_img,
-    const SamplingParams& sp, FastRng& rng
+    const SamplingParams& sp, FastRng& rng,
+    bool* out_of_kv
 ) {
+    if (out_of_kv) *out_of_kv = false;
     if (sid < 0 || sid >= max_slots_ || !slots_[sid].active || n <= 0) return -1;
-    if (!ensure_slot_pages(sid, n + kMaxVerifyT + 64)) return -1;
+    if (!ensure_slot_pages(sid, n + kMaxVerifyT + 64)) {
+        if (out_of_kv) *out_of_kv = true;
+        return -2;
+    }
     if (commit_inflight_) {
         Q4_CUDA_CHECK(cudaSetDevice(dev_id_));
         Q4_CUDA_CHECK(cudaStreamSynchronize(copy_s_));
@@ -2452,12 +2364,12 @@ void Qwen4Engine1GPU::record_ragged(int B, bool need_sampling_stats, float inv_t
     }
 }
 
-void Qwen4Engine1GPU::decode_slots_ragged(
+bool Qwen4Engine1GPU::decode_slots_ragged(
     const int* sids, const int32_t* toks, int B,
     const SamplingParams* sps, FastRng* rngs,
     int32_t* out_next_toks
 ) {
-    if (B <= 0 || B > kMaxBatchSlots1GPU) return;
+    if (B <= 0 || B > kMaxBatchSlots1GPU) return false;
     Q4_CUDA_CHECK(cudaSetDevice(dev_id_));
     if (commit_inflight_) {
         Q4_CUDA_CHECK(cudaStreamSynchronize(copy_s_));
@@ -2465,15 +2377,21 @@ void Qwen4Engine1GPU::decode_slots_ragged(
     }
 
     bool any_stoch = false;
+    bool any_oom   = false;
     float stoch_temp = 0.0f;
     for (int i = 0; i < B; ++i) {
         int sid = sids[i];
-        ensure_slot_pages(sid, slots_[sid].pos + 8);
+        out_next_toks[i] = -1;
+        if (!ensure_slot_pages(sid, slots_[sid].pos + 8)) {
+            out_next_toks[i] = -2;
+            any_oom = true;
+        }
         if (sps[i].temperature > 0.0f) {
             any_stoch = true;
             if (stoch_temp <= 0.0f) stoch_temp = sps[i].temperature;
         }
     }
+    if (any_oom) return false;
     const float inv_t = any_stoch ? (1.0f / std::max(stoch_temp, 1e-5f)) : 1.0f;
 
     h_rpkt_->B = B;
@@ -2494,7 +2412,7 @@ void Qwen4Engine1GPU::decode_slots_ragged(
         model_->lookup_ple_embd(toks[i], p1, p2, h_rpkt_->ple + size_t(i) * 2048);
     }
 
-    const bool can_graph = use_graphs_ && !any_stoch && (B >= 2) && (B <= kMaxBatchSlots1GPU);
+    const bool can_graph = use_graphs_ && !any_stoch && (B >= 1) && (B <= kMaxBatchSlots1GPU);
     if (can_graph && !g_ragged_[B]) {
         cudaGraph_t g = nullptr;
         Q4_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
@@ -2530,6 +2448,7 @@ void Qwen4Engine1GPU::decode_slots_ragged(
             out_next_toks[i] = SpeculativeSampler::verify_stochastic(d1, nullptr, nullptr, 1, sps[i], rngs[i]).accepted_tokens[0];
         }
     }
+    return true;
 }
 
 } // namespace q4

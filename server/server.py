@@ -3,11 +3,12 @@
 
 Features:
   - POST /v1/chat/completions (streaming SSE + non-streaming)
-  - GET  /v1/models, GET /health
+  - GET  /v1/models, GET /health (returns HTTP 503 if daemon exits)
   - Qwen4 <think>...</think> -> reasoning_content
-  - Qwen4 XML & JSON <tool_call>...</tool_call> -> OpenAI tool_calls
-  - Optional CPU-offloaded Vision sidecar (mmproj-BF16.gguf, 0 MiB VRAM)
-  - Multi-slot continuous batching multiplexed over silex-daemon / silex-1gpu-daemon
+  - Qwen4 XML & JSON <tool_call>...</tool_call> -> OpenAI tool_calls (streaming + non-streaming)
+  - Multi-turn assistant tool_calls & role=="tool" history preservation
+  - Optional CPU-offloaded Vision sidecar (mmproj-BF16.gguf, 0 MiB VRAM), single & multi-image SVE1
+  - Multi-slot continuous batching multiplexed over silex-daemon / silex-1gpu-daemon with CANCEL on disconnect
 """
 import argparse
 import base64
@@ -17,6 +18,7 @@ import json
 import os
 import queue
 import re
+import secrets
 import socket
 import socketserver
 import struct
@@ -92,6 +94,51 @@ class CpuVisionSidecar:
                 pass
 
 
+def concat_sve_files(paths: list[Path], out_dir: Path) -> Path:
+    """Concatenate multiple SVE1 binary vision embedding files into a single SVE1 file."""
+    if not paths:
+        raise ValueError("concat_sve_files requires at least one SVE1 path")
+    total_tokens = 0
+    n_embd = 0
+    payloads: list[bytes] = []
+    for p in paths:
+        raw = p.read_bytes()
+        if len(raw) < 20 or raw[:4] != b"SVE1":
+            raise ValueError(f"Invalid SVE1 header in {p}")
+        n_tok, _gx, _gy, embd = struct.unpack("<4I", raw[4:20])
+        if n_embd == 0:
+            n_embd = embd
+        elif embd != n_embd:
+            raise ValueError(f"SVE1 n_embd mismatch in {p}: {embd} vs {n_embd}")
+        expected_bytes = n_tok * embd * 4
+        body = raw[20:]
+        if len(body) != expected_bytes:
+            raise ValueError(f"Truncated SVE1 payload in {p}: {len(body)} != {expected_bytes}")
+        total_tokens += n_tok
+        payloads.append(body)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"multi-{uuid.uuid4().hex[:12]}.sve"
+    header = b"SVE1" + struct.pack("<4I", total_tokens, total_tokens, 1, n_embd)
+    out_path.write_bytes(header + b"".join(payloads))
+    return out_path
+
+
+def resolve_seed(body: dict) -> int:
+    """Use caller-supplied seed when present; otherwise draw a fresh cryptographic seed."""
+    raw = body.get("seed")
+    if raw is not None:
+        return int(raw)
+    return secrets.randbelow(2**31 - 1) + 1
+
+
+def error_http_status(msg: str) -> int:
+    low = msg.lower()
+    if any(k in low for k in ("kv cache", "exhausted", "exited", "not running", "busy", "unavailable")):
+        return 503
+    return 500
+
+
 class EngineClient:
     """Thread-safe multiplexer over silex-daemon / silex-1gpu-daemon."""
 
@@ -104,9 +151,12 @@ class EngineClient:
         self.req_lock = threading.Lock()
         self.queues: dict[str, queue.Queue] = {}
         self.ready_info = {}
+        self._alive = True
+        self._exit_reason = ""
         while True:
             line = self.proc.stdout.readline()
             if not line:
+                self._alive = False
                 raise RuntimeError("silex daemon exited during startup")
             line = line.strip()
             print(line, flush=True)
@@ -119,39 +169,67 @@ class EngineClient:
         self.reader = threading.Thread(target=self._read_loop, daemon=True)
         self.reader.start()
 
+    def is_alive(self) -> bool:
+        return self._alive and (self.proc.poll() is None)
+
+    def _wake_all_on_exit(self, reason: str):
+        self._alive = False
+        self._exit_reason = reason
+        with self.req_lock:
+            pending = list(self.queues.values())
+            self.queues.clear()
+        for q in pending:
+            q.put(("err", reason))
+
     def _read_loop(self):
-        for raw in self.proc.stdout:
-            line = raw.strip()
-            if not line:
-                continue
-            if line.startswith("TOK "):
-                _, rid, tid = line.split(" ", 2)
-                with self.req_lock:
-                    q = self.queues.get(rid)
-                if q is not None:
-                    q.put(("tok", int(tid)))
-            elif line.startswith("DONE "):
-                parts = line.split(" ", 2)
-                rid = parts[1]
-                meta = json.loads(parts[2]) if len(parts) > 2 else {}
-                with self.req_lock:
-                    q = self.queues.pop(rid, None)
-                if q is not None:
-                    q.put(("done", meta))
-            elif line.startswith("ERR "):
-                parts = line.split(" ", 2)
-                rid = parts[1] if len(parts) > 1 else ""
-                msg = parts[2] if len(parts) > 2 else line
-                with self.req_lock:
-                    q = self.queues.pop(rid, None)
-                if q is not None:
-                    q.put(("err", msg))
+        try:
+            for raw in self.proc.stdout:
+                line = raw.strip()
+                if not line:
+                    continue
+                if line.startswith("TOK "):
+                    _, rid, tid = line.split(" ", 2)
+                    with self.req_lock:
+                        q = self.queues.get(rid)
+                    if q is not None:
+                        q.put(("tok", int(tid)))
+                elif line.startswith("DONE "):
+                    parts = line.split(" ", 2)
+                    rid = parts[1]
+                    meta = json.loads(parts[2]) if len(parts) > 2 else {}
+                    with self.req_lock:
+                        q = self.queues.pop(rid, None)
+                    if q is not None:
+                        q.put(("done", meta))
+                elif line.startswith("ERR "):
+                    parts = line.split(" ", 2)
+                    rid = parts[1] if len(parts) > 1 else ""
+                    msg = parts[2] if len(parts) > 2 else line
+                    with self.req_lock:
+                        q = self.queues.pop(rid, None)
+                    if q is not None:
+                        q.put(("err", msg))
+        except Exception as e:
+            self._wake_all_on_exit(f"silex daemon reader error: {e}")
+            return
+
+        rc = self.proc.poll()
+        if rc is None:
+            try:
+                rc = self.proc.wait(timeout=1.0)
+            except Exception:
+                rc = -1
+        self._wake_all_on_exit(f"silex daemon exited unexpectedly (code={rc})")
 
     def submit(self, prompt_ids: list[int], max_tokens: int, temp: float, top_p: float,
                min_p: float, seed: int, loop_passes: int, eos_id: int,
-               emb_path: str = "-") -> queue.Queue:
+               emb_path: str = "-") -> tuple[str, queue.Queue]:
         rid = uuid.uuid4().hex[:12]
         q: queue.Queue = queue.Queue()
+        if not self.is_alive():
+            q.put(("err", self._exit_reason or "silex daemon is not running"))
+            return rid, q
+
         with self.req_lock:
             self.queues[rid] = q
         tmp_ids = f"/dev/shm/q4-req-{rid}.bin" if os.path.isdir("/dev/shm") else f"/tmp/q4-req-{rid}.bin"
@@ -161,10 +239,43 @@ class EngineClient:
             f"SUBMIT {rid} {max_tokens} {temp:.4f} {top_p:.4f} {min_p:.4f} "
             f"{seed} {loop_passes} {eos_id} {tmp_ids} {emb_path}\n"
         )
-        with self.write_lock:
-            self.proc.stdin.write(cmd)
-            self.proc.stdin.flush()
-        return q
+        try:
+            with self.write_lock:
+                self.proc.stdin.write(cmd)
+                self.proc.stdin.flush()
+        except OSError as e:
+            try:
+                os.unlink(tmp_ids)
+            except OSError:
+                pass
+            with self.req_lock:
+                self.queues.pop(rid, None)
+            q.put(("err", f"silex daemon write failed (daemon exited): {e}"))
+        return rid, q
+
+    def cancel(self, rid: str):
+        with self.req_lock:
+            self.queues.pop(rid, None)
+        if not self.is_alive():
+            return
+        try:
+            with self.write_lock:
+                self.proc.stdin.write(f"CANCEL {rid}\n")
+                self.proc.stdin.flush()
+        except OSError:
+            pass
+
+    def close(self):
+        try:
+            with self.write_lock:
+                self.proc.stdin.write("QUIT\n")
+                self.proc.stdin.flush()
+            self.proc.wait(timeout=5)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
 
 
 def format_tools_system(tools: list | None) -> str:
@@ -241,8 +352,113 @@ def parse_tool_calls(text: str, allow_bare_json: bool = False) -> tuple[str, lis
     return clean, calls
 
 
+class StreamToolCallParser:
+    """Incrementally extracts <tool_call>...</tool_call> blocks during SSE streaming."""
+
+    OPEN_TAG = "<tool_call>"
+    CLOSE_TAG = "</tool_call>"
+
+    def __init__(self, enabled: bool = True):
+        self.enabled = enabled
+        self._buf = ""
+        self._in_tag = False
+        self.emitted_count = 0
+
+    @staticmethod
+    def _trailing_prefix_len(text: str, tag: str) -> int:
+        max_k = min(len(text), len(tag) - 1)
+        for k in range(max_k, 0, -1):
+            if text.endswith(tag[:k]):
+                return k
+        return 0
+
+    def feed(self, piece: str) -> tuple[str, list[dict]]:
+        if not piece:
+            return "", []
+        if not self.enabled:
+            return piece, []
+
+        self._buf += piece
+        content_out = []
+        tool_deltas = []
+
+        while self._buf:
+            if not self._in_tag:
+                idx = self._buf.find(self.OPEN_TAG)
+                if idx != -1:
+                    if idx > 0:
+                        content_out.append(self._buf[:idx])
+                    self._buf = self._buf[idx:]
+                    self._in_tag = True
+                    continue
+                hold = self._trailing_prefix_len(self._buf, self.OPEN_TAG)
+                if hold > 0:
+                    if len(self._buf) > hold:
+                        content_out.append(self._buf[:-hold])
+                    self._buf = self._buf[-hold:]
+                else:
+                    content_out.append(self._buf)
+                    self._buf = ""
+                break
+            else:
+                end_idx = self._buf.find(self.CLOSE_TAG)
+                if end_idx == -1:
+                    break
+                block_end = end_idx + len(self.CLOSE_TAG)
+                block = self._buf[:block_end]
+                self._buf = self._buf[block_end:]
+                self._in_tag = False
+                _, calls = parse_tool_calls(block, allow_bare_json=False)
+                if calls:
+                    for tc in calls:
+                        delta_tc = {
+                            "index": self.emitted_count,
+                            "id": tc["id"],
+                            "type": "function",
+                            "function": tc["function"],
+                        }
+                        self.emitted_count += 1
+                        tool_deltas.append(delta_tc)
+                else:
+                    # Malformed tag: fall back to emitting raw text so nothing is lost
+                    content_out.append(block)
+
+        return "".join(content_out), tool_deltas
+
+    def flush(self) -> tuple[str, list[dict]]:
+        if not self._buf:
+            return "", []
+        rem = self._buf
+        self._buf = ""
+        self._in_tag = False
+        return rem, []
+
+
+def _format_assistant_tool_calls(tool_calls: list) -> str:
+    parts = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function", {}) if isinstance(tc.get("function"), dict) else {}
+        name = fn.get("name", "")
+        if not name:
+            continue
+        raw_args = fn.get("arguments", {})
+        if isinstance(raw_args, str):
+            try:
+                args_obj = json.loads(raw_args)
+            except Exception:
+                args_obj = raw_args
+        else:
+            args_obj = raw_args
+        payload = json.dumps({"name": name, "arguments": args_obj}, ensure_ascii=False)
+        parts.append(f"<tool_call>\n{payload}\n</tool_call>")
+    return "\n".join(parts)
+
+
 def build_chat_prompt(tok, vmap, messages: list, tools: list | None, effort: str,
-                      vision: CpuVisionSidecar | None):
+                      vision: CpuVisionSidecar | None,
+                      sve_tmp_dir: Path | None = None) -> tuple[list[int], str, Path | None]:
     IM_START = vmap["<|im_start|>"]
     IM_END   = vmap["<|im_end|>"]
     THINK_O  = vmap["<think>"]
@@ -270,6 +486,12 @@ def build_chat_prompt(tok, vmap, messages: list, tools: list | None, effort: str
         if role == "system":
             continue
         content = m.get("content", "")
+
+        if role == "tool":
+            tool_body = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+            ids.extend([IM_START] + tok.encode(f"user\n<tool_response>\n{tool_body}\n</tool_response>") + [IM_END] + NL)
+            continue
+
         ids.extend([IM_START] + tok.encode(role + "\n"))
         if isinstance(content, list):
             for part in content:
@@ -285,8 +507,16 @@ def build_chat_prompt(tok, vmap, messages: list, tools: list | None, effort: str
                     ids.append(VIS_S)
                     ids.extend([IMG_PAD] * n_img)
                     ids.append(VIS_E)
-        elif isinstance(content, str):
+        elif isinstance(content, str) and content:
             ids.extend(tok.encode(content))
+
+        if role == "assistant" and m.get("tool_calls"):
+            tc_block = _format_assistant_tool_calls(m["tool_calls"])
+            if tc_block:
+                if isinstance(content, str) and content:
+                    ids.extend(NL)
+                ids.extend(tok.encode(tc_block))
+
         ids.extend([IM_END] + NL)
 
     ids.extend([IM_START] + tok.encode("assistant\n"))
@@ -297,12 +527,15 @@ def build_chat_prompt(tok, vmap, messages: list, tools: list | None, effort: str
         ids.extend(NL)
 
     emb_path = "-"
+    cleanup_path: Path | None = None
     if len(image_files) == 1:
         emb_path = str(image_files[0])
     elif len(image_files) > 1:
-        # Concatenate raw embeddings from multiple .sve files if needed
-        emb_path = str(image_files[0])
-    return ids, emb_path
+        out_dir = sve_tmp_dir or (vision.dir if vision is not None else Path(tempfile.gettempdir()))
+        merged = concat_sve_files(image_files, out_dir)
+        emb_path = str(merged)
+        cleanup_path = merged
+    return ids, emb_path, cleanup_path
 
 
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -328,6 +561,14 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
 
         def do_GET(self):
             if self.path in ("/health", "/v1/health"):
+                if not engine.is_alive():
+                    self._send_json(503, {
+                        "status": "error",
+                        "engine": "silex",
+                        "model": model_id,
+                        "error": engine._exit_reason or "silex daemon exited",
+                    })
+                    return
                 self._send_json(200, {"status": "ok", "engine": "silex", "model": model_id, **engine.ready_info})
             elif self.path in ("/v1/models", "/models"):
                 self._send_json(200, {
@@ -342,7 +583,11 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                 self._send_json(404, {"error": "not found"})
                 return
             clen = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(clen).decode("utf-8"))
+            try:
+                body = json.loads(self.rfile.read(clen).decode("utf-8"))
+            except Exception as e:
+                self._send_json(400, {"error": f"invalid JSON body: {e}"})
+                return
 
             messages = body.get("messages", [])
             tools    = body.get("tools")
@@ -351,7 +596,7 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
             temp     = float(body.get("temperature", 0.0))
             top_p    = float(body.get("top_p", 0.95))
             min_p    = float(body.get("min_p", 0.05 if temp > 0 else 0.0))
-            seed     = int(body.get("seed", 42))
+            seed     = resolve_seed(body)
 
             effort = str(body.get("reasoning_effort", "")).lower()
             if not effort:
@@ -361,148 +606,191 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                 effort = "medium" if en_think else "off"
             loop_passes = int(body.get("loop_passes", 2 if effort != "off" else 1))
 
+            cleanup_path: Path | None = None
             try:
-                prompt_ids, emb_path = build_chat_prompt(tok, vmap, messages, tools, effort, vision)
+                prompt_ids, emb_path, cleanup_path = build_chat_prompt(tok, vmap, messages, tools, effort, vision)
             except Exception as e:
                 self._send_json(400, {"error": str(e)})
                 return
 
-            q = engine.submit(prompt_ids, max_toks, temp, top_p, min_p, seed, loop_passes, IM_END, emb_path)
+            rid, q = engine.submit(prompt_ids, max_toks, temp, top_p, min_p, seed, loop_passes, IM_END, emb_path)
             cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
             created = int(time.time())
             in_think = (effort != "off")
 
-            if stream:
-                try:
-                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                except OSError:
-                    pass
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
-                self.end_headers()
-
-                gen_ids = []
-                pending_think: list[int] = []
-                pending_content: list[int] = []
-                meta = {}
-                while True:
-                    kind, payload = q.get()
-                    if kind == "err":
-                        break
-                    if kind == "done":
-                        # Flush any trailing partial UTF-8 bytes before final chunk
-                        if pending_think:
-                            rem = tok.decode(pending_think)
-                            if rem:
-                                chunk = {
-                                    "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
-                                    "choices": [{"index": 0, "delta": {"reasoning_content": rem}, "finish_reason": None}],
-                                }
-                                self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
-                            pending_think.clear()
-                        if pending_content:
-                            rem = tok.decode(pending_content)
-                            if rem:
-                                chunk = {
-                                    "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
-                                    "choices": [{"index": 0, "delta": {"content": rem}, "finish_reason": None}],
-                                }
-                                self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
-                            pending_content.clear()
-                        meta = payload if isinstance(payload, dict) else {}
-                        finish = "length" if len(gen_ids) >= max_toks else "stop"
-                        pf_ms = float(meta.get("prefill_ms", 0.0) or 0.0)
-                        dec_ms = float(meta.get("decode_ms", 0.0) or 0.0)
-                        timings = {
-                            "prompt_n": len(prompt_ids),
-                            "prompt_per_second": round(1000.0 * len(prompt_ids) / pf_ms, 2) if pf_ms > 0 else 0.0,
-                            "predicted_n": len(gen_ids),
-                            "predicted_per_second": round(1000.0 * len(gen_ids) / dec_ms, 2) if dec_ms > 0 else 0.0,
-                        }
-                        chunk = {
-                            "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
-                            "usage": {
-                                "prompt_tokens": len(prompt_ids),
-                                "completion_tokens": len(gen_ids),
-                                "total_tokens": len(prompt_ids) + len(gen_ids),
-                            },
-                            "timings": timings,
-                        }
-                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
-                        self.wfile.write(b"data: [DONE]\n\n")
-                        self.wfile.flush()
-                        break
-                    tid = payload
-                    gen_ids.append(tid)
-                    if tid == THINK_C and in_think:
-                        in_think = False
-                        continue
-                    if in_think:
-                        pending_think.append(tid)
-                        piece = tok.decode(pending_think)
-                        if "\ufffd" in piece and len(pending_think) < 12:
-                            continue
-                        pending_think.clear()
-                        delta = {"reasoning_content": piece}
-                    else:
-                        pending_content.append(tid)
-                        piece = tok.decode(pending_content)
-                        if "\ufffd" in piece and len(pending_content) < 12:
-                            continue
-                        pending_content.clear()
-                        delta = {"content": piece}
-                    if not piece:
-                        continue
-                    chunk = {
-                        "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_id,
-                        "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
-                    }
-                    self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
-                    self.wfile.flush()
-            else:
-                think_ids, content_ids = [], []
-                meta = {}
-                while True:
-                    kind, payload = q.get()
-                    if kind == "err":
-                        self._send_json(500, {"error": payload})
+            try:
+                if stream:
+                    # Wait for the first daemon event BEFORE committing HTTP 200 headers so
+                    # immediate prefill/KV-exhaustion errors return a proper HTTP 503 JSON error.
+                    first_kind, first_payload = q.get()
+                    if first_kind == "err":
+                        msg = str(first_payload)
+                        self._send_json(error_http_status(msg), {"error": {"message": msg, "type": "server_error"}})
                         return
-                    if kind == "done":
-                        meta = payload
-                        break
-                    tid = payload
-                    if tid == THINK_C and in_think:
-                        in_think = False
-                        continue
-                    if in_think:
-                        think_ids.append(tid)
-                    else:
-                        content_ids.append(tid)
 
-                reasoning_text = tok.decode(think_ids).strip() if think_ids else ""
-                raw_content = tok.decode(content_ids)
-                content_text, tool_calls = parse_tool_calls(raw_content, allow_bare_json=bool(tools))
+                    try:
+                        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
 
-                msg: dict = {"role": "assistant", "content": content_text if content_text or not tool_calls else None}
-                if reasoning_text:
-                    msg["reasoning_content"] = reasoning_text
-                if tool_calls:
-                    msg["tool_calls"] = tool_calls
+                    def emit_chunk(delta: dict, finish_reason=None, extra: dict | None = None):
+                        chunk = {
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_id,
+                            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+                        }
+                        if extra:
+                            chunk.update(extra)
+                        self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
 
-                finish = "tool_calls" if tool_calls else ("length" if (len(think_ids) + len(content_ids)) >= max_toks else "stop")
-                resp = {
-                    "id": cid, "object": "chat.completion", "created": created, "model": model_id,
-                    "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-                    "usage": {
-                        "prompt_tokens": len(prompt_ids),
-                        "completion_tokens": len(think_ids) + len(content_ids),
-                        "total_tokens": len(prompt_ids) + len(think_ids) + len(content_ids),
-                    },
-                    "timings": meta,
-                }
-                self._send_json(200, resp)
+                    gen_ids: list[int] = []
+                    pending_think: list[int] = []
+                    pending_content: list[int] = []
+                    tc_parser = StreamToolCallParser(enabled=bool(tools))
+                    event: tuple | None = (first_kind, first_payload)
+
+                    try:
+                        while True:
+                            kind, payload = event if event is not None else q.get()
+                            event = None
+                            if kind == "err":
+                                err_chunk = {"error": {"message": str(payload), "type": "server_error"}}
+                                self.wfile.write(f"data: {json.dumps(err_chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
+                                self.wfile.write(b"data: [DONE]\n\n")
+                                self.wfile.flush()
+                                break
+                            if kind == "done":
+                                if pending_think:
+                                    rem = tok.decode(pending_think)
+                                    if rem:
+                                        emit_chunk({"reasoning_content": rem})
+                                    pending_think.clear()
+                                if pending_content:
+                                    rem = tok.decode(pending_content)
+                                    if rem:
+                                        c_out, t_deltas = tc_parser.feed(rem)
+                                        if c_out:
+                                            emit_chunk({"content": c_out})
+                                        for td in t_deltas:
+                                            emit_chunk({"tool_calls": [td]})
+                                    pending_content.clear()
+                                tail_c, tail_t = tc_parser.flush()
+                                if tail_c:
+                                    emit_chunk({"content": tail_c})
+                                for td in tail_t:
+                                    emit_chunk({"tool_calls": [td]})
+
+                                meta = payload if isinstance(payload, dict) else {}
+                                finish = (
+                                    "tool_calls" if tc_parser.emitted_count > 0
+                                    else ("length" if len(gen_ids) >= max_toks else "stop")
+                                )
+                                pf_ms = float(meta.get("prefill_ms", 0.0) or 0.0)
+                                dec_ms = float(meta.get("decode_ms", 0.0) or 0.0)
+                                timings = {
+                                    "prompt_n": len(prompt_ids),
+                                    "prompt_per_second": round(1000.0 * len(prompt_ids) / pf_ms, 2) if pf_ms > 0 else 0.0,
+                                    "predicted_n": len(gen_ids),
+                                    "predicted_per_second": round(1000.0 * len(gen_ids) / dec_ms, 2) if dec_ms > 0 else 0.0,
+                                }
+                                emit_chunk({}, finish_reason=finish, extra={
+                                    "usage": {
+                                        "prompt_tokens": len(prompt_ids),
+                                        "completion_tokens": len(gen_ids),
+                                        "total_tokens": len(prompt_ids) + len(gen_ids),
+                                    },
+                                    "timings": timings,
+                                })
+                                self.wfile.write(b"data: [DONE]\n\n")
+                                self.wfile.flush()
+                                break
+
+                            tid = payload
+                            gen_ids.append(tid)
+                            if tid == THINK_C and in_think:
+                                if pending_think:
+                                    rem = tok.decode(pending_think)
+                                    if rem:
+                                        emit_chunk({"reasoning_content": rem})
+                                    pending_think.clear()
+                                in_think = False
+                                continue
+                            if in_think:
+                                pending_think.append(tid)
+                                piece = tok.decode(pending_think)
+                                if "\ufffd" in piece and len(pending_think) < 12:
+                                    continue
+                                pending_think.clear()
+                                if piece:
+                                    emit_chunk({"reasoning_content": piece})
+                            else:
+                                pending_content.append(tid)
+                                piece = tok.decode(pending_content)
+                                if "\ufffd" in piece and len(pending_content) < 12:
+                                    continue
+                                pending_content.clear()
+                                if not piece:
+                                    continue
+                                c_out, t_deltas = tc_parser.feed(piece)
+                                if c_out:
+                                    emit_chunk({"content": c_out})
+                                for td in t_deltas:
+                                    emit_chunk({"tool_calls": [td]})
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        engine.cancel(rid)
+                else:
+                    think_ids, content_ids = [], []
+                    meta = {}
+                    while True:
+                        kind, payload = q.get()
+                        if kind == "err":
+                            msg = str(payload)
+                            self._send_json(error_http_status(msg), {"error": {"message": msg, "type": "server_error"}})
+                            return
+                        if kind == "done":
+                            meta = payload
+                            break
+                        tid = payload
+                        if tid == THINK_C and in_think:
+                            in_think = False
+                            continue
+                        if in_think:
+                            think_ids.append(tid)
+                        else:
+                            content_ids.append(tid)
+
+                    reasoning_text = tok.decode(think_ids).strip() if think_ids else ""
+                    raw_content = tok.decode(content_ids)
+                    content_text, tool_calls = parse_tool_calls(raw_content, allow_bare_json=bool(tools))
+
+                    msg_obj: dict = {"role": "assistant", "content": content_text if content_text or not tool_calls else None}
+                    if reasoning_text:
+                        msg_obj["reasoning_content"] = reasoning_text
+                    if tool_calls:
+                        msg_obj["tool_calls"] = tool_calls
+
+                    finish = "tool_calls" if tool_calls else ("length" if (len(think_ids) + len(content_ids)) >= max_toks else "stop")
+                    resp = {
+                        "id": cid, "object": "chat.completion", "created": created, "model": model_id,
+                        "choices": [{"index": 0, "message": msg_obj, "finish_reason": finish}],
+                        "usage": {
+                            "prompt_tokens": len(prompt_ids),
+                            "completion_tokens": len(think_ids) + len(content_ids),
+                            "total_tokens": len(prompt_ids) + len(think_ids) + len(content_ids),
+                        },
+                        "timings": meta,
+                    }
+                    self._send_json(200, resp)
+            finally:
+                if cleanup_path is not None:
+                    cleanup_path.unlink(missing_ok=True)
 
     return Handler
 
@@ -560,6 +848,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        engine.close()
         if vision:
             vision.close()
 
