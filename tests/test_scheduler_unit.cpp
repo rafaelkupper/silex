@@ -275,6 +275,30 @@ void test_kv_admission_backpressure_and_drain() {
     std::printf("[PASS] test_kv_admission_backpressure_and_drain\n");
 }
 
+void test_kv_reservation_against_max_tokens() {
+    // Pool has 16 pages (2048 tokens). Both ra and rb have tiny 4-token prompts,
+    // but each requests max_tokens=1200 (~10 pages each -> 20 > 16 total pages).
+    // Even though ra only allocated 1 page during prefill (leaving 15 physically free),
+    // ra's reservation covers 10 pages, so rb MUST wait in pending rather than overcommitting!
+    FakeEngine eng(2048, 4, 16);
+    std::string pa = write_prompt_file("res_a", {1, 2, 3, 4});
+    std::string pb = write_prompt_file("res_b", {5, 6, 7, 8});
+
+    std::string cmds =
+        "SUBMIT ra 1200 0.0 1.0 0.0 42 1 248046 " + pa + " -\n"
+        "SUBMIT rb 1200 0.0 1.0 0.0 42 1 248046 " + pb + " -\n"
+        "QUIT\n";
+    std::string out = run_script_through_loop(eng, cmds);
+    auto pos_done_a = out.find("DONE ra ");
+    auto pos_tok_b  = out.find("TOK rb ");
+    auto pos_done_b = out.find("DONE rb ");
+    CHECK(pos_done_a != std::string::npos && pos_done_b != std::string::npos, "both large-max_tokens requests completed");
+    CHECK(pos_done_a < pos_tok_b, "rb deferred until ra released its max_tokens KV reservation");
+    CHECK(eng.ragged_calls == 0, "overcommitted pair never ran concurrently in ragged");
+    CHECK(eng.free_kv_pages() == 16 && eng.active_slot_count() == 0, "all KV pages reclaimed");
+    std::printf("[PASS] test_kv_reservation_against_max_tokens\n");
+}
+
 void test_ragged_concurrent_and_suffix_recovery() {
     FakeEngine eng(2048, 4, 16);
     std::string pa = write_prompt_file("rga", {10, 11, 12});
@@ -381,6 +405,7 @@ int main() {
     test_submit_spec_and_top_k();
     test_oversized_prompt_and_bad_token_id();
     test_kv_admission_backpressure_and_drain();
+    test_kv_reservation_against_max_tokens();
     test_ragged_concurrent_and_suffix_recovery();
     test_mid_decode_single_slot_oom_isolation();
     test_cancel_active_and_queued();

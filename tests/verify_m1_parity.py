@@ -128,8 +128,17 @@ def kl_div(p_lp, q_lp, eps=1e-6):
 
 
 def main():
-    ref_path = sys.argv[1]
-    ref = json.load(open(ref_path))
+    ref_paths = [a for a in sys.argv[1:] if not a.startswith("--")]
+    out_json = None
+    for i, a in enumerate(sys.argv[1:]):
+        if a == "--out-json" and i + 2 <= len(sys.argv) - 1:
+            out_json = sys.argv[i + 2]
+            if out_json in ref_paths:
+                ref_paths.remove(out_json)
+    if not ref_paths:
+        print("Usage: verify_m1_parity.py <ref1.sim.json> [ref2.sim.json ...] [--out-json out.json]", file=sys.stderr)
+        sys.exit(2)
+    refs = [json.load(open(p)) for p in ref_paths]
     tok, vmap = load_tok()
 
     IM_START = vmap["<|im_start|>"]
@@ -194,42 +203,73 @@ def main():
             our_gen[pid] = tok.decode(gids).strip()
             gen_tps.append(tps)
 
-    # Compare Part A (48 teacher-forced checkpoints)
-    ref_tf = {x["id"]: x for x in ref["teacher_forced"]}
-    hits = 0
-    kls = []
-    mismatches = []
-    for cid, r in ref_tf.items():
-        if cid not in our_tf:
-            continue
-        ctop1, clp = our_tf[cid]
-        rtop1, rlp = r["top1_token"], r["top_logprobs"]
-        if ctop1 == rtop1:
-            hits += 1
-        else:
-            mismatches.append((cid, rtop1, ctop1, rlp.get(rtop1), clp.get(ctop1)))
-        kls.append(kl_div(rlp, clp))
+    report = {
+        "trunk": os.path.basename(cmd[1]),
+        "mean_raw_t1_tok_s": round(sum(gen_tps) / len(gen_tps), 2) if gen_tps else 0.0,
+        "raw_t1_per_prompt": [round(x, 2) for x in gen_tps],
+        "comparisons": {},
+    }
 
-    print(f"\n=== M1 PARITY vs {ref['arm']} (48 Teacher-Forced Checkpoints) ===")
-    print(f"Top-1 Agreement: {hits}/{len(kls)} ({100.0*hits/len(kls):.2f}%)")
-    print(f"Mean KL:         {sum(kls)/len(kls):.6f}  |  Median KL: {sorted(kls)[len(kls)//2]:.6f}  |  Max KL: {max(kls):.6f}")
-    if mismatches:
-        print("Mismatches:", mismatches[:5])
+    for ref in refs:
+        # Compare Part A (48 teacher-forced checkpoints)
+        ref_tf = {x["id"]: x for x in ref["teacher_forced"]}
+        hits = 0
+        kls = []
+        mismatches = []
+        for cid, r in ref_tf.items():
+            if cid not in our_tf:
+                continue
+            ctop1, clp = our_tf[cid]
+            rtop1, rlp = r["top1_token"], r["top_logprobs"]
+            if ctop1 == rtop1:
+                hits += 1
+            else:
+                mismatches.append((cid, rtop1, ctop1, rlp.get(rtop1), clp.get(ctop1)))
+            kls.append(kl_div(rlp, clp))
 
-    # Compare Part B (10 greedy rollouts)
-    ref_ro = {x["id"]: x["text"].strip() for x in ref["rollouts"]}
-    exact = 0
-    sims = []
-    print(f"\n=== M1 GREEDY ROLLOUTS vs {ref['arm']} (10 Prompts) ===")
-    for pid, rtxt in ref_ro.items():
-        ctxt = our_gen.get(pid, "")
-        is_ex = (rtxt == ctxt)
-        exact += int(is_ex)
-        sim = difflib.SequenceMatcher(None, rtxt, ctxt).ratio()
-        sims.append(sim)
-        print(f"  {pid:16s}: exact={str(is_ex):5s}  char_sim={sim:.4f}")
-    print(f"Exact Match:     {exact}/{len(sims)}  |  Mean Char Sim: {sum(sims)/len(sims):.4f}")
-    print(f"Mean Raw T=1:    {sum(gen_tps)/len(gen_tps):.2f} tok/s (across {len(gen_tps)} rollouts)")
+        mean_kl = sum(kls) / len(kls)
+        med_kl = sorted(kls)[len(kls) // 2]
+        max_kl = max(kls)
+        print(f"\n=== M1 PARITY vs {ref['arm']} (48 Teacher-Forced Checkpoints) ===")
+        print(f"Top-1 Agreement: {hits}/{len(kls)} ({100.0*hits/len(kls):.2f}%)")
+        print(f"Mean KL:         {mean_kl:.6f}  |  Median KL: {med_kl:.6f}  |  Max KL: {max_kl:.6f}")
+        if mismatches:
+            print("Mismatches:", mismatches[:5])
+
+        # Compare Part B (10 greedy rollouts)
+        ref_ro = {x["id"]: x["text"].strip() for x in ref["rollouts"]}
+        exact = 0
+        sims = []
+        per_prompt = {}
+        print(f"\n=== M1 GREEDY ROLLOUTS vs {ref['arm']} (10 Prompts) ===")
+        for pid, rtxt in ref_ro.items():
+            ctxt = our_gen.get(pid, "")
+            is_ex = (rtxt == ctxt)
+            exact += int(is_ex)
+            sim = difflib.SequenceMatcher(None, rtxt, ctxt).ratio()
+            sims.append(sim)
+            per_prompt[pid] = {"exact": is_ex, "char_sim": round(sim, 4)}
+            print(f"  {pid:16s}: exact={str(is_ex):5s}  char_sim={sim:.4f}")
+        mean_sim = sum(sims) / len(sims)
+        print(f"Exact Match:     {exact}/{len(sims)}  |  Mean Char Sim: {mean_sim:.4f}")
+        report["comparisons"][ref["arm"]] = {
+            "top1_hits": hits,
+            "top1_total": len(kls),
+            "top1_pct": round(100.0 * hits / len(kls), 2),
+            "mean_kl": round(mean_kl, 6),
+            "median_kl": round(med_kl, 6),
+            "max_kl": round(max_kl, 6),
+            "greedy_exact": exact,
+            "greedy_total": len(sims),
+            "mean_char_sim": round(mean_sim, 4),
+            "per_prompt": per_prompt,
+        }
+
+    print(f"\nMean Raw T=1:    {report['mean_raw_t1_tok_s']:.2f} tok/s (across {len(gen_tps)} rollouts)")
+    if out_json:
+        Path(out_json).parent.mkdir(parents=True, exist_ok=True)
+        Path(out_json).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(f"Saved raw fidelity report -> {out_json}")
 
 
 if __name__ == "__main__":

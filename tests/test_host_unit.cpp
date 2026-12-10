@@ -2,6 +2,7 @@
 #include "model_common.hpp"
 #include "quant_host.hpp"
 #include "sampler.hpp"
+#include "spec_policy.hpp"
 #include "suffix_drafter.hpp"
 
 #include <cmath>
@@ -617,6 +618,191 @@ void test_speculative_sampler() {
     std::printf("[PASS] test_speculative_sampler\n");
 }
 
+void test_q6k_soa_roundtrip_and_bounds() {
+    // 1. Round-trip pack_q6_k_row_soa_host -> dequant_q6_k_soa_row_host vs GGML dequant_q6_k_row
+    constexpr int K = 512; // 2 Q6_K superblocks
+    BlockQ6_K blocks[2]{};
+    FastRng rng(987654);
+    for (int b = 0; b < 2; ++b) {
+        blocks[b].d = f32_to_fp16_bits_host(b == 0 ? 0.03125f : -0.015625f);
+        for (int i = 0; i < 128; ++i) blocks[b].ql[i] = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+        for (int i = 0; i < 64; ++i)  blocks[b].qh[i] = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+        for (int i = 0; i < 16; ++i)  blocks[b].scales[i] = static_cast<int8_t>((int(rng.next_u64() % 63) - 31));
+    }
+
+    float ref[K]{};
+    dequant_q6_k_row(blocks, ref, K);
+
+    std::vector<uint8_t>  soa_qs(K / 2);
+    std::vector<uint32_t> soa_qh((K / 32) * 2);
+    std::vector<uint32_t> soa_d2(K / 32);
+    pack_q6_k_row_soa_host(blocks, K, soa_qs.data(), soa_qh.data(), soa_d2.data());
+
+    float got[K]{};
+    dequant_q6_k_soa_row_host(soa_qs.data(), soa_qh.data(), soa_d2.data(), K, got);
+
+    float max_abs = 0.0f;
+    for (int i = 0; i < K; ++i) {
+        float diff = std::fabs(got[i] - ref[i]);
+        if (diff > max_abs) max_abs = diff;
+        // FP16 scale rounding is <= 0.1% relative error (~1e-3 at this scale)
+        CHECK(diff <= 2e-3f + 2e-3f * std::fabs(ref[i]), "Q6_K SOA roundtrip matches GGML ref");
+    }
+
+    // Verify all 64 signed 6-bit values [-32..31] survive bit packing & sign-extension bit-identically
+    BlockQ6_K exact_blk{};
+    exact_blk.d = f32_to_fp16_bits_host(1.0f);
+    for (int i = 0; i < 16; ++i) exact_blk.scales[i] = 1;
+    for (int i = 0; i < 128; ++i) exact_blk.ql[i] = static_cast<uint8_t>((i & 0xF) | (((i + 7) & 0xF) << 4));
+    for (int i = 0; i < 64; ++i)  exact_blk.qh[i] = static_cast<uint8_t>((i * 37) & 0xFF);
+    float ref2[256]{}, got2[256]{};
+    dequant_q6_k_row(&exact_blk, ref2, 256);
+    pack_q6_k_row_soa_host(&exact_blk, 256, soa_qs.data(), soa_qh.data(), soa_d2.data());
+    dequant_q6_k_soa_row_host(soa_qs.data(), soa_qh.data(), soa_d2.data(), 256, got2);
+    for (int i = 0; i < 256; ++i) {
+        CHECK(got2[i] == ref2[i], "Q6_K SOA bit-exact when scales are exact FP16 integers");
+    }
+
+    // 2. Bounds checker tests (check_gguf_q6k_rows)
+    GgufTensor t{};
+    t.name = "output.weight";
+    t.type = GgmlType::Q6_K;
+    t.data = reinterpret_cast<const uint8_t*>(blocks);
+    t.nbytes = sizeof(blocks); // 2 blocks = 1 row of 512 or 2 rows of 256
+    std::string err;
+    CHECK(check_gguf_q6k_rows(&t, 0, 1, 512, err), "valid Q6_K tensor accepted");
+    CHECK(check_gguf_q6k_rows(&t, 1, 1, 256, err), "valid Q6_K row slice accepted");
+    CHECK(!check_gguf_q6k_rows(&t, 0, 2, 512, err), "truncated Q6_K tensor rejected");
+    CHECK(!check_gguf_q6k_rows(&t, 0, 1, 128, err), "misaligned Q6_K cols rejected");
+    t.type = GgmlType::Q8_0;
+    CHECK(!check_gguf_q6k_rows(&t, 0, 1, 512, err), "non-Q6_K tensor rejected");
+
+    std::printf("[PASS] test_q6k_soa_roundtrip_and_bounds (max_abs=%.6f)\n", max_abs);
+}
+
+void test_spec_policy_stopping_time_exactness() {
+    // 1. Verify stop-at-first-peak property: changing p7[k] AFTER peak must NOT change chosen k!
+    SpecDraftPolicy pol(/*single_gpu=*/false, /*is_q4_moe=*/true);
+    // p7[0]=0.95, p7[1]=0.05 (peak at k=1 -> breaks at kk=2 before reading p7[2..6]!)
+    float p_low[7]  = {0.95f, 0.05f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f};
+    float p_high[7] = {0.95f, 0.05f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f};
+    int k1 = pol.choose_k(p_low, 7, /*greedy=*/false, /*adaptive=*/true);
+    int k2 = pol.choose_k(p_high, 7, /*greedy=*/false, /*adaptive=*/true);
+    CHECK(k1 == 1 && k2 == 1, "stop-at-first-peak must ignore confidences after stopping boundary");
+
+    // 2. Verify online EMA calibration adapts to arbitrary hardware timings
+    SpecDraftPolicy pol2(/*single_gpu=*/false, /*is_q4_moe=*/true);
+    pol2.observe(4, 0.50f, 3.00f); // fast GPU (e.g. 5090): 3ms at T=4
+    CHECK(pol2.dr_ms() < 0.60f && pol2.vr_ms(4) < 3.10f && pol2.vr_ms(8) < 5.0f,
+          "EMA calibration anchors curve to observed GPU latency");
+
+    // 3. 250,000-trial Monte Carlo exactness test for adaptive stopping-time K with
+    //    state-dependent p7[j] = max_v q_j(v | d_0..d_{j-1})!
+    //    Target p_0, p_1(.|y_0), p_2(.|y_1) over 3 tokens {0,1,2}.
+    const double p0[3] = {0.50, 0.35, 0.15};
+    const double p1[3][3] = {
+        {0.70, 0.20, 0.10},
+        {0.25, 0.55, 0.20},
+        {0.30, 0.30, 0.40},
+    };
+    const double p2[3][3] = {
+        {0.60, 0.25, 0.15},
+        {0.20, 0.65, 0.15},
+        {0.40, 0.20, 0.40},
+    };
+    // State-dependent proposals q_0, q_1(.|d_0), q_2(.|d_1):
+    // Note q_1(.|0) has very high top-1 (0.92 -> extends K>=2), q_1(.|2) has low top-1 (0.36 -> stops at K=1)!
+    const double q0_p[3] = {0.40, 0.40, 0.20};
+    const double q1_p[3][3] = {
+        {0.92, 0.05, 0.03},
+        {0.35, 0.35, 0.30},
+        {0.36, 0.32, 0.32},
+    };
+    const double q2_p[3][3] = {
+        {0.85, 0.10, 0.05},
+        {0.34, 0.33, 0.33},
+        {0.50, 0.30, 0.20},
+    };
+    auto make_dist = [](const double probs[3]) {
+        ShardedPosDist d;
+        d.global_max = 0.0f;
+        d.global_sum_exp = 1.0;
+        for (int k = 0; k < 3; ++k) d.cands.push_back({float(std::log(probs[k])), k});
+        std::sort(d.cands.begin(), d.cands.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        return d;
+    };
+    auto make_q = [](const double probs[3]) {
+        DraftDist q{};
+        q.n = 3;
+        for (int k = 0; k < 3; ++k) { q.ids[k] = k; q.probs[k] = float(probs[k]); }
+        return q;
+    };
+    auto sample_p = [](const double probs[3], FastRng& r) -> int {
+        float u = r.uniform();
+        double c = 0.0;
+        for (int k = 0; k < 3; ++k) { c += probs[k]; if (u <= c) return k; }
+        return 2;
+    };
+
+    ShardedPosDist d_p0 = make_dist(p0);
+    ShardedPosDist d_p1[3] = {make_dist(p1[0]), make_dist(p1[1]), make_dist(p1[2])};
+    ShardedPosDist d_p2[3] = {make_dist(p2[0]), make_dist(p2[1]), make_dist(p2[2])};
+    SamplingParams sp1;
+    sp1.temperature = 1.0f; sp1.top_p = 1.0f; sp1.min_p = 0.0f;
+
+    SpecDraftPolicy pol_1g(/*single_gpu=*/true, /*is_q4_moe=*/true);
+    constexpr int M = 250000;
+    int counts[27] = {};
+    int k_hist[4] = {};
+    FastRng rng(271828);
+    for (int t = 0; t < M; ++t) {
+        int32_t d[3];
+        DraftDist q[3];
+        float p7[7] = {};
+        q[0] = make_q(q0_p);
+        p7[0] = float(std::max({q0_p[0], q0_p[1], q0_p[2]}));
+        d[0] = sample_p(q0_p, rng);
+
+        q[1] = make_q(q1_p[d[0]]);
+        p7[1] = float(std::max({q1_p[d[0]][0], q1_p[d[0]][1], q1_p[d[0]][2]}));
+        d[1] = sample_p(q1_p[d[0]], rng);
+
+        q[2] = make_q(q2_p[d[1]]);
+        p7[2] = float(std::max({q2_p[d[1]][0], q2_p[d[1]][1], q2_p[d[1]][2]}));
+        d[2] = sample_p(q2_p[d[1]], rng);
+
+        int K = std::min(3, pol_1g.choose_k(p7, 7, /*greedy=*/false, /*adaptive=*/true));
+        if (K < 1) K = 1;
+        k_hist[K]++;
+
+        std::vector<ShardedPosDist> pd(K + 1);
+        pd[0] = d_p0;
+        if (K >= 1) pd[1] = d_p1[d[0]];
+        if (K >= 2) pd[2] = d_p2[d[1]];
+        if (K >= 3) pd[3] = d_p0; // bonus
+        auto dec = SpeculativeSampler::verify_stochastic(pd, d, nullptr, K + 1, sp1, rng, q, /*block_verify=*/0);
+        int y[3];
+        int have = static_cast<int>(dec.accepted_tokens.size());
+        for (int i = 0; i < std::min(3, have); ++i) y[i] = dec.accepted_tokens[i];
+        if (have < 2) y[1] = sample_p(p1[y[0]], rng);
+        if (have < 3) y[2] = sample_p(p2[y[1]], rng);
+        counts[(y[0] * 3 + y[1]) * 3 + y[2]]++;
+    }
+    double tv = 0.0;
+    for (int a = 0; a < 3; ++a)
+        for (int b = 0; b < 3; ++b)
+            for (int c = 0; c < 3; ++c) {
+                double exact = p0[a] * p1[a][b] * p2[b][c];
+                double emp = double(counts[(a * 3 + b) * 3 + c]) / double(M);
+                tv += 0.5 * std::fabs(emp - exact);
+            }
+    std::printf("       Adaptive stop-at-peak 3-tok joint TV = %.5f | K dist: [1]=%d [2]=%d [3]=%d\n",
+                tv, k_hist[1], k_hist[2], k_hist[3]);
+    CHECK(k_hist[1] > 0 && (k_hist[2] > 0 || k_hist[3] > 0), "adaptive K actually varies with state");
+    CHECK(tv < 0.006, "adaptive stop-at-first-peak 3-token joint TV must be < 0.006 (exact 0-KL!)");
+    std::printf("[PASS] test_spec_policy_stopping_time_exactness\n");
+}
+
 } // namespace
 
 int main() {
@@ -626,6 +812,8 @@ int main() {
     test_embedding_range_checks();
     test_suffix_drafter();
     test_speculative_sampler();
+    test_q6k_soa_roundtrip_and_bounds();
+    test_spec_policy_stopping_time_exactness();
     if (g_failures > 0) {
         std::fprintf(stderr, "\nFAILED: %d check(s) failed\n", g_failures);
         return 1;

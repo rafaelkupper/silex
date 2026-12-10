@@ -272,6 +272,22 @@ for raw in sys.stdin:
                 self.assertEqual(r.status, 400)
                 self.assertIn("not supported", r.read().decode("utf-8"))
 
+                # 2b. Non-numeric / out-of-range numeric parameters return HTTP 400 cleanly
+                for bad_payload in (
+                    {"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": "abc"},
+                    {"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "temperature": "hot"},
+                    {"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "top_p": 1.5},
+                    {"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 0},
+                ):
+                    conn.request(
+                        "POST", "/v1/chat/completions",
+                        body=json.dumps(bad_payload),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    r = conn.getresponse()
+                    self.assertEqual(r.status, 400, f"expected 400 for {bad_payload}")
+                    self.assertIn("invalid request parameter", r.read().decode("utf-8"))
+
                 # 3. Invalid prompt (exceeds max_seq) returns HTTP 400 (NOT 503!)
                 conn.request(
                     "POST", "/v1/chat/completions",
