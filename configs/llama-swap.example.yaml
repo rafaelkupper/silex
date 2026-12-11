@@ -1,15 +1,32 @@
 # Example llama-swap configuration for Silex (Qwen4-35B-A3B on RTX 3090 / SM86).
-# Replace /path/to/silex and /path/to/models/Qwen4-35B-A3B with your local directories.
+# Replace /path/to/silex and /path/to/models with your local directories.
 #
-# Three profiles (Dec 10 5-run averages):
-#   1. silex-iq4xs-2gpu: 2x RTX 3090 UD-IQ4_XS (dynamic EP=2/TP=2 @ 128K/16, 522 tok/s fresh C++ code,
-#                        532 think, 500 sampled code, 411-423 sampled 4K coding, 815/958 greedy & 799/945 sampled B=8/16)
-#   2. silex-q8-2gpu:    2x RTX 3090 True Q8_0 (EP=2/TP=2 @ 64K/16, 432 tok/s fresh C++ code, 423 think,
-#                        343 sampled 4K coding, 657/832 greedy & 674/843 sampled B=8/16, deterministic seed)
-#   3. silex-iq4xs-1gpu: 1x RTX 3090 UD-IQ4_XS on GPU 1 (EP=1/TP=1 @ 64K/16, ZERO AllReduce, 392 tok/s fresh C++ code,
-#                        401 think, 314 sampled 4K coding, 585/652 greedy & 577/646 sampled B=8/16; GPU 0 idle!)
+# Five verified profiles (5-run averages, stock 370 W / 350 W, compiled-in defaults):
+#   1. silex-nvfp4-2gpu: 2x RTX 3090 HF ModelOpt NVFP4+FP8 (128K/16, 567 C++ LRU, 436-487 real coding, 835 edit, 1,109 B=16)
+#   2. silex-iq4xs-2gpu: 2x RTX 3090 GGUF UD-IQ4_XS (128K/16, 547 C++ LRU, 471-483 real coding, 821 edit, 1,097 B=16)
+#   3. silex-q8-2gpu:    2x RTX 3090 GGUF True Q8_0 (64K/16, 445 C++ LRU, 330-397 real coding, 738 edit, 883 B=16)
+#   4. silex-nvfp4-1gpu: 1x RTX 3090 HF ModelOpt NVFP4+FP8 on GPU 1 (64K/16, 468 C++ LRU, 385-402 real coding, 712 edit, 803 B=16)
+#   5. silex-iq4xs-1gpu: 1x RTX 3090 GGUF UD-IQ4_XS on GPU 1 (64K/16, 468 C++ LRU, 412-422 real coding, 691 edit, 792 B=16)
 
 models:
+  silex-nvfp4-2gpu:
+    proxy: http://127.0.0.1:${PORT}
+    cmd: >
+      python3
+      /path/to/silex/server/server.py
+      --daemon /path/to/silex/build/silex-daemon
+      --trunk /path/to/models/Qwen4-35B-A3B-NVFP4
+      --tokenizer /path/to/models/Qwen4-35B-A3B/tokenizer.json
+      --dflash2 /path/to/models/Qwen4-35B-A3B/dflash2-q4_0-sel4.pack
+      --loop-adapter /path/to/models/Qwen4-35B-A3B/Qwen4-35B-A3B-Loop.safetensors
+      --max-seq 131072
+      --max-slots 16
+      --model-id silex-nvfp4-2gpu
+      --host 127.0.0.1
+      --port ${PORT}
+    checkEndpoint: /health
+    ttl: 600
+
   silex-iq4xs-2gpu:
     proxy: http://127.0.0.1:${PORT}
     cmd: >
@@ -19,7 +36,7 @@ models:
       --trunk /path/to/models/Qwen4-35B-A3B/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf
       --ple /path/to/models/Qwen4-35B-A3B/Qwen4-35B-A3B-PLE-Q8_0.gguf
       --tokenizer /path/to/models/Qwen4-35B-A3B/tokenizer.json
-      --dflash2 /path/to/models/Qwen4-35B-A3B/dflash2-qwen4-35b-a3b-q8.pack
+      --dflash2 /path/to/models/Qwen4-35B-A3B/dflash2-q4_0-sel4.pack
       --loop-adapter /path/to/models/Qwen4-35B-A3B/Qwen4-35B-A3B-Loop.safetensors
       --max-seq 131072
       --max-slots 16
@@ -38,11 +55,29 @@ models:
       --trunk /path/to/models/Qwen4-35B-A3B/qwen4-35b-a3b-Q8_0-trunk40.gguf
       --ple /path/to/models/Qwen4-35B-A3B/Qwen4-35B-A3B-PLE-Q8_0.gguf
       --tokenizer /path/to/models/Qwen4-35B-A3B/tokenizer.json
-      --dflash2 /path/to/models/Qwen4-35B-A3B/dflash2-qwen4-35b-a3b-q8.pack
+      --dflash2 /path/to/models/Qwen4-35B-A3B/dflash2-q4_0-sel4.pack
       --loop-adapter /path/to/models/Qwen4-35B-A3B/Qwen4-35B-A3B-Loop.safetensors
       --max-seq 65536
       --max-slots 16
       --model-id silex-q8-2gpu
+      --host 127.0.0.1
+      --port ${PORT}
+    checkEndpoint: /health
+    ttl: 600
+
+  silex-nvfp4-1gpu:
+    proxy: http://127.0.0.1:${PORT}
+    cmd: >
+      python3
+      /path/to/silex/server/server.py
+      --daemon /path/to/silex/build/silex-1gpu-daemon
+      --trunk /path/to/models/Qwen4-35B-A3B-NVFP4
+      --tokenizer /path/to/models/Qwen4-35B-A3B/tokenizer.json
+      --dflash2 /path/to/models/Qwen4-35B-A3B/dflash2-q4_0-sel4.pack
+      --max-seq 65536
+      --max-slots 16
+      --gpu-id 1
+      --model-id silex-nvfp4-1gpu
       --host 127.0.0.1
       --port ${PORT}
     checkEndpoint: /health
@@ -57,7 +92,7 @@ models:
       --trunk /path/to/models/Qwen4-35B-A3B/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf
       --ple /path/to/models/Qwen4-35B-A3B/Qwen4-35B-A3B-PLE-Q8_0.gguf
       --tokenizer /path/to/models/Qwen4-35B-A3B/tokenizer.json
-      --dflash2 /path/to/models/Qwen4-35B-A3B/dflash2-qwen4-35b-a3b-q8.pack
+      --dflash2 /path/to/models/Qwen4-35B-A3B/dflash2-q4_0-sel4.pack
       --max-seq 65536
       --max-slots 16
       --gpu-id 1
