@@ -1,106 +1,132 @@
 {
+  "_meta": {
+    "daemon_git_commit": "3b7f464",
+    "daemon_git_dirty": false,
+    "daemon_config": {
+      "ep_g1_wt": 100,
+      "ep_shared": 0,
+      "df2_vocab": 65536,
+      "optk": -1,
+      "gamma": 1.35,
+      "min_k": 1,
+      "dr_ms_override": -1,
+      "vr_ms_fixed": false,
+      "block_verify": false,
+      "moe_hw16": true,
+      "f32_router": false,
+      "f32_allreduce": false,
+      "q6k_lm": true,
+      "q6k_hc": false,
+      "dense_q41_mask": 21
+    },
+    "daemon_silex_env": {},
+    "client_git_commit": "3b7f464",
+    "client_git_dirty": false,
+    "timestamp_utc": "2026-12-11T22:41:00Z",
+    "model_id": "silex-nvfp4-1gpu"
+  },
   "pp1024": {
-    "mean_prefill_tok_s": 4874.2,
-    "median_prefill_tok_s": 4899.3,
+    "mean_prefill_tok_s": 5064.8,
+    "median_prefill_tok_s": 5123.3,
     "reps": [
       {
-        "prompt_tokens": 951,
-        "prefill_ms": 198.76,
-        "prefill_tok_s": 4784.7
+        "prompt_tokens": 1257,
+        "prefill_ms": 254.51,
+        "prefill_tok_s": 4938.9
       },
       {
-        "prompt_tokens": 951,
-        "prefill_ms": 192.56,
-        "prefill_tok_s": 4938.7
+        "prompt_tokens": 1257,
+        "prefill_ms": 245.35,
+        "prefill_tok_s": 5123.3
       },
       {
-        "prompt_tokens": 951,
-        "prefill_ms": 194.11,
-        "prefill_tok_s": 4899.3
+        "prompt_tokens": 1257,
+        "prefill_ms": 244.92,
+        "prefill_tok_s": 5132.3
       }
     ]
   },
   "pp2048": {
-    "mean_prefill_tok_s": 5276.3,
-    "median_prefill_tok_s": 5271.9,
+    "mean_prefill_tok_s": 4925.2,
+    "median_prefill_tok_s": 4914.4,
     "reps": [
       {
-        "prompt_tokens": 1896,
-        "prefill_ms": 359.64,
-        "prefill_tok_s": 5271.9
+        "prompt_tokens": 2475,
+        "prefill_ms": 506.49,
+        "prefill_tok_s": 4886.6
       },
       {
-        "prompt_tokens": 1896,
-        "prefill_ms": 362.04,
-        "prefill_tok_s": 5237.0
+        "prompt_tokens": 2475,
+        "prefill_ms": 497.54,
+        "prefill_tok_s": 4974.5
       },
       {
-        "prompt_tokens": 1896,
-        "prefill_ms": 356.4,
-        "prefill_tok_s": 5319.9
+        "prompt_tokens": 2475,
+        "prefill_ms": 503.62,
+        "prefill_tok_s": 4914.4
       }
     ]
   },
   "pp4096": {
-    "mean_prefill_tok_s": 5115.7,
-    "median_prefill_tok_s": 5124.6,
+    "mean_prefill_tok_s": 5102.1,
+    "median_prefill_tok_s": 5102.3,
     "reps": [
       {
-        "prompt_tokens": 3786,
-        "prefill_ms": 743.7,
-        "prefill_tok_s": 5090.8
+        "prompt_tokens": 4911,
+        "prefill_ms": 962.36,
+        "prefill_tok_s": 5103.1
       },
       {
-        "prompt_tokens": 3786,
-        "prefill_ms": 738.79,
-        "prefill_tok_s": 5124.6
+        "prompt_tokens": 4911,
+        "prefill_ms": 962.51,
+        "prefill_tok_s": 5102.3
       },
       {
-        "prompt_tokens": 3786,
-        "prefill_ms": 737.76,
-        "prefill_tok_s": 5131.8
+        "prompt_tokens": 4911,
+        "prefill_ms": 962.78,
+        "prefill_tok_s": 5100.9
       }
     ]
   },
   "pp8192": {
-    "mean_prefill_tok_s": 5142.5,
-    "median_prefill_tok_s": 5142.4,
+    "mean_prefill_tok_s": 5159.1,
+    "median_prefill_tok_s": 5156.9,
     "reps": [
       {
-        "prompt_tokens": 7566,
-        "prefill_ms": 1471.29,
-        "prefill_tok_s": 5142.4
+        "prompt_tokens": 9783,
+        "prefill_ms": 1891.38,
+        "prefill_tok_s": 5172.4
       },
       {
-        "prompt_tokens": 7566,
-        "prefill_ms": 1469.98,
-        "prefill_tok_s": 5147.0
+        "prompt_tokens": 9783,
+        "prefill_ms": 1897.07,
+        "prefill_tok_s": 5156.9
       },
       {
-        "prompt_tokens": 7566,
-        "prefill_ms": 1472.55,
-        "prefill_tok_s": 5138.0
+        "prompt_tokens": 9783,
+        "prefill_ms": 1900.31,
+        "prefill_tok_s": 5148.1
       }
     ]
   },
   "pp16384": {
-    "mean_prefill_tok_s": 5117.6,
-    "median_prefill_tok_s": 5116.9,
+    "mean_prefill_tok_s": 5125.2,
+    "median_prefill_tok_s": 5122.2,
     "reps": [
       {
-        "prompt_tokens": 15127,
-        "prefill_ms": 2953.66,
-        "prefill_tok_s": 5121.4
+        "prompt_tokens": 19528,
+        "prefill_ms": 3804.08,
+        "prefill_tok_s": 5133.4
       },
       {
-        "prompt_tokens": 15127,
-        "prefill_ms": 2956.26,
-        "prefill_tok_s": 5116.9
+        "prompt_tokens": 19528,
+        "prefill_ms": 3812.46,
+        "prefill_tok_s": 5122.2
       },
       {
-        "prompt_tokens": 15127,
-        "prefill_ms": 2957.69,
-        "prefill_tok_s": 5114.5
+        "prompt_tokens": 19528,
+        "prefill_ms": 3814.03,
+        "prefill_tok_s": 5120.0
       }
     ]
   }

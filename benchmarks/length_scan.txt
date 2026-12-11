@@ -1,34 +1,55 @@
 # Context-Length Scaling Scan: Prefill vs T=1 Step (2.6K, 8K, 16K, 32K)
-# Commit: 7f110ce (dirty=0) | UTC: 2026-12-11T04:57:55Z
+# Commit: 3b7f464 (dirty=0) | UTC: 2026-12-11T21:03:46Z
 [silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
-[silex] Loaded Q8_0 SOA TP=2/EP=2 (116/140 experts, 0 shared [116..116)) in 40.38 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
-[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
+[silex] Loaded Q8_0 SOA TP=2/EP=2 (dense_q41=0x0, 116/140 experts, 0 shared [116..116)) in 27.94 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
+[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=2048 TC prefill + commit[1..8], 40L)
 ========================================================================
-[LENGTH-SCAN] engine=2gpu quant=Q8_0 git_commit=7f110ce git_dirty=0 utc=2026-12-11T04:58:35Z
-[LENGTH-SCAN] chunk_size=256 moe_hw16=1 f32_router=0 f32_allreduce=0 prompts=4
+[LENGTH-SCAN] engine=2gpu quant=Q8_0 git_commit=3b7f464 git_dirty=0 utc=2026-12-11T21:04:14Z
+[LENGTH-SCAN] chunk_size=2048 moe_hw16=1 f32_router=0 f32_allreduce=0 prompts=4
 ========================================================================
-[LEN-ROW] real_python_2601   len= 2601 | L39_cos=0.944901 L39_maxd=4.4390 | tok=     7 vs      7 (MATCH) | gap=1.6292/2.7699 | KL(pf||t1)=0.513442 KL(t1||pf)=0.328145 JS=0.091983 max_d=4.0990
-[LEN-ROW] len_8192           len= 8192 | L39_cos=0.944712 L39_maxd=3.8718 | tok=   760 vs    760 (MATCH) | gap=0.5239/0.1047 | KL(pf||t1)=0.316081 KL(t1||pf)=0.433107 JS=0.080274 max_d=4.9612
-[LEN-ROW] len_16384          len=16384 | L39_cos=0.949935 L39_maxd=3.4930 | tok=   760 vs    760 (MATCH) | gap=0.6485/1.2412 | KL(pf||t1)=0.334054 KL(t1||pf)=0.298862 JS=0.072633 max_d=5.7980
-[LEN-ROW] len_32768          len=32768 | L39_cos=0.875943 L39_maxd=5.4830 | tok=  9764 vs   9764 (MATCH) | gap=1.0514/2.6571 | KL(pf||t1)=0.923647 KL(t1||pf)=0.635325 JS=0.127161 max_d=7.4603
+[LEN-ROW] real_python_2601   len= 2601 | L39_cos=0.942682 L39_maxd=3.8073 | tok=     7 vs      7 (MATCH) | gap=0.8027/2.7699 | KL(pf||t1)=0.754213 KL(t1||pf)=0.553149 JS=0.146035 max_d=4.0084
+[LEN-ROW] len_8192           len= 8192 | L39_cos=0.962639 L39_maxd=2.7346 | tok=   760 vs    760 (MATCH) | gap=0.8108/0.1047 | KL(pf||t1)=0.260517 KL(t1||pf)=0.299927 JS=0.062702 max_d=5.1146
+[LEN-ROW] len_16384          len=16384 | L39_cos=0.944897 L39_maxd=4.0874 | tok=   760 vs    760 (MATCH) | gap=0.5097/1.2412 | KL(pf||t1)=0.355411 KL(t1||pf)=0.283230 JS=0.072083 max_d=4.8045
+[LEN-ROW] len_32768          len=32768 | L39_cos=0.911326 L39_maxd=4.9714 | tok=  9764 vs   9764 (MATCH) | gap=3.0128/2.6571 | KL(pf||t1)=0.183093 KL(t1||pf)=0.482465 JS=0.052425 max_d=6.1302
 [silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
-[silex] Loaded UD-IQ4_XS SOA TP=2/EP=2 (172/224 experts, 140 shared [32..172)) in 86.97 s | GPU0=13.20/19.25 GiB clean, GPU1=16.76/22.56 GiB clean
-[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
+[silex] Loaded UD-IQ4_XS SOA TP=2/EP=2 (dense_q41=0x15, 212/256 experts, 212 shared [0..212)) in 45.10 s | GPU0=15.70/19.25 GiB clean, GPU1=18.71/22.56 GiB clean
+[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=2048 TC prefill + commit[1..8], 40L)
 ========================================================================
-[LENGTH-SCAN] engine=2gpu quant=UD-IQ4_XS git_commit=7f110ce git_dirty=0 utc=2026-12-11T05:06:47Z
-[LENGTH-SCAN] chunk_size=256 moe_hw16=1 f32_router=0 f32_allreduce=0 prompts=4
+[LENGTH-SCAN] engine=2gpu quant=UD-IQ4_XS git_commit=3b7f464 git_dirty=0 utc=2026-12-11T21:11:22Z
+[LENGTH-SCAN] chunk_size=2048 moe_hw16=1 f32_router=0 f32_allreduce=0 prompts=4
 ========================================================================
-[LEN-ROW] real_python_2601   len= 2601 | L39_cos=0.933207 L39_maxd=3.4355 | tok=   760 vs    760 (MATCH) | gap=0.5813/1.6035 | KL(pf||t1)=0.624409 KL(t1||pf)=0.341274 JS=0.094019 max_d=4.6431
-[LEN-ROW] len_8192           len= 8192 | L39_cos=0.956948 L39_maxd=4.1935 | tok=   760 vs   9764 (FLIP ) | gap=0.1136/0.0580 | KL(pf||t1)=0.185778 KL(t1||pf)=0.217632 JS=0.045556 max_d=4.5517
-[LEN-ROW] len_16384          len=16384 | L39_cos=0.925747 L39_maxd=4.6350 | tok=   760 vs    760 (MATCH) | gap=1.3724/0.7363 | KL(pf||t1)=0.469558 KL(t1||pf)=0.559154 JS=0.107182 max_d=5.7013
-[LEN-ROW] len_32768          len=32768 | L39_cos=0.898738 L39_maxd=4.7569 | tok=  9764 vs  77264 (FLIP ) | gap=0.9524/0.4226 | KL(pf||t1)=0.595460 KL(t1||pf)=0.825109 JS=0.153170 max_d=6.9416
-[silex-1gpu] Loaded UD-IQ4_XS EP=1/TP=1 on GPU1 in 16.83 s | weights=19.79 GiB, free=3.28 GiB | q6k_lm=1 q6k_hc=0
+[LEN-ROW] real_python_2601   len= 2601 | L39_cos=0.954717 L39_maxd=2.3756 | tok=   760 vs    760 (MATCH) | gap=0.7394/0.7646 | KL(pf||t1)=0.229437 KL(t1||pf)=0.189257 JS=0.046219 max_d=4.3483
+[LEN-ROW] len_8192           len= 8192 | L39_cos=0.922576 L39_maxd=4.1869 | tok=  9764 vs    760 (FLIP ) | gap=0.0241/0.3817 | KL(pf||t1)=0.360963 KL(t1||pf)=0.510163 JS=0.093223 max_d=5.7218
+[LEN-ROW] len_16384          len=16384 | L39_cos=0.959188 L39_maxd=3.0915 | tok=   760 vs    760 (MATCH) | gap=1.6718/1.6227 | KL(pf||t1)=0.448351 KL(t1||pf)=0.309997 JS=0.082378 max_d=3.8703
+[LEN-ROW] len_32768          len=32768 | L39_cos=0.931859 L39_maxd=3.9853 | tok=  9764 vs    760 (FLIP ) | gap=1.3854/0.7061 | KL(pf||t1)=0.825702 KL(t1||pf)=1.112912 JS=0.210667 max_d=4.9142
+[silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
+[silex] Loaded NVFP4+FP8 SOA TP=2/EP=2 (dense_q41=0x15, q6k_lm=1, ple=Q8_0, 212/256 experts, 212 shared [0..212)) in 22.03 s | GPU0=15.18/19.25 GiB clean, GPU1=18.09/22.56 GiB clean
+[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=2048 TC prefill + commit[1..8], 40L)
+========================================================================
+[LENGTH-SCAN] engine=2gpu quant=NVFP4 git_commit=3b7f464 git_dirty=0 utc=2026-12-11T21:17:35Z
+[LENGTH-SCAN] chunk_size=2048 moe_hw16=1 f32_router=0 f32_allreduce=0 prompts=4
+========================================================================
+[LEN-ROW] real_python_2601   len= 2601 | L39_cos=0.973380 L39_maxd=2.6047 | tok=  9764 vs   9764 (MATCH) | gap=0.4137/0.0376 | KL(pf||t1)=0.145051 KL(t1||pf)=0.140738 JS=0.033250 max_d=3.3196
+[LEN-ROW] len_8192           len= 8192 | L39_cos=0.947186 L39_maxd=3.2135 | tok=   760 vs    760 (MATCH) | gap=1.7461/1.0626 | KL(pf||t1)=0.133767 KL(t1||pf)=0.097637 JS=0.026387 max_d=3.5252
+[LEN-ROW] len_16384          len=16384 | L39_cos=0.937024 L39_maxd=3.4791 | tok=   760 vs    760 (MATCH) | gap=2.4778/4.7750 | KL(pf||t1)=0.184169 KL(t1||pf)=0.107636 JS=0.030396 max_d=5.1214
+[LEN-ROW] len_32768          len=32768 | L39_cos=0.929441 L39_maxd=3.8449 | tok=   760 vs    760 (MATCH) | gap=0.4024/2.2738 | KL(pf||t1)=0.408435 KL(t1||pf)=0.316543 JS=0.083794 max_d=4.8440
+[silex-1gpu] Loaded UD-IQ4_XS EP=1/TP=1 on GPU1 (dense_q41=0x15) in 14.04 s | weights=19.36 GiB, free=3.71 GiB | q6k_lm=1 q6k_hc=0
 [silex-1gpu] Captured CUDA Graphs on GPU1 (T=1 + T=2..8 greedy/stoch + T=16 verify + commit[1..8], 40L, ZERO AllReduce!)
 ========================================================================
-[LENGTH-SCAN] engine=1gpu quant=UD-IQ4_XS git_commit=7f110ce git_dirty=0 utc=2026-12-11T05:13:25Z
-[LENGTH-SCAN] chunk_size=64 moe_hw16=1 f32_router=0 f32_allreduce=0 prompts=4
+[LENGTH-SCAN] engine=1gpu quant=UD-IQ4_XS git_commit=3b7f464 git_dirty=0 utc=2026-12-11T21:23:38Z
+[LENGTH-SCAN] chunk_size=2048 moe_hw16=1 f32_router=0 f32_allreduce=0 prompts=4
 ========================================================================
-[LEN-ROW] real_python_2601   len= 2601 | L39_cos=0.945389 L39_maxd=3.8660 | tok=   760 vs      7 (FLIP ) | gap=1.6011/0.7707 | KL(pf||t1)=0.766480 KL(t1||pf)=1.606196 JS=0.200323 max_d=4.8574
-[LEN-ROW] len_8192           len= 8192 | L39_cos=0.933770 L39_maxd=3.8327 | tok=   760 vs   1919 (FLIP ) | gap=0.9558/0.0685 | KL(pf||t1)=0.474364 KL(t1||pf)=0.517965 JS=0.112427 max_d=5.1805
-[LEN-ROW] len_16384          len=16384 | L39_cos=0.913517 L39_maxd=4.9062 | tok=   760 vs    760 (MATCH) | gap=1.6640/2.2762 | KL(pf||t1)=0.735132 KL(t1||pf)=0.412308 JS=0.112093 max_d=7.5529
-[LEN-ROW] len_32768          len=32768 | L39_cos=0.918337 L39_maxd=4.9593 | tok=   760 vs   9764 (FLIP ) | gap=0.2696/0.0309 | KL(pf||t1)=0.990266 KL(t1||pf)=0.935931 JS=0.199593 max_d=6.5591
+[LEN-ROW] real_python_2601   len= 2601 | L39_cos=0.954535 L39_maxd=3.1328 | tok=   760 vs    760 (MATCH) | gap=1.9196/0.8807 | KL(pf||t1)=0.209386 KL(t1||pf)=0.243327 JS=0.053442 max_d=3.6594
+[LEN-ROW] len_8192           len= 8192 | L39_cos=0.950779 L39_maxd=4.0937 | tok=   760 vs    760 (MATCH) | gap=1.6831/0.8562 | KL(pf||t1)=0.326433 KL(t1||pf)=0.318746 JS=0.072522 max_d=4.3203
+[LEN-ROW] len_16384          len=16384 | L39_cos=0.943725 L39_maxd=3.0825 | tok=   760 vs    760 (MATCH) | gap=1.9699/0.1445 | KL(pf||t1)=0.588852 KL(t1||pf)=0.556654 JS=0.121009 max_d=5.4011
+[LEN-ROW] len_32768          len=32768 | L39_cos=0.944240 L39_maxd=3.2191 | tok=   760 vs   9764 (FLIP ) | gap=1.2339/0.0223 | KL(pf||t1)=0.458816 KL(t1||pf)=0.573590 JS=0.117022 max_d=4.2831
+[silex-1gpu] Loaded NVFP4+FP8 EP=1/TP=1 on GPU1 (dense_q41=0x15, q6k_lm=1, ple=Q8_0) in 16.25 s | weights=18.74 GiB, free=4.33 GiB
+[silex-1gpu] Captured CUDA Graphs on GPU1 (T=1 + T=2..8 greedy/stoch + T=16 verify + commit[1..8], 40L, ZERO AllReduce!)
+========================================================================
+[LENGTH-SCAN] engine=1gpu quant=NVFP4 git_commit=3b7f464 git_dirty=0 utc=2026-12-11T21:29:32Z
+[LENGTH-SCAN] chunk_size=2048 moe_hw16=1 f32_router=0 f32_allreduce=0 prompts=4
+========================================================================
+[LEN-ROW] real_python_2601   len= 2601 | L39_cos=0.937448 L39_maxd=4.1296 | tok=   760 vs    760 (MATCH) | gap=0.3735/0.8854 | KL(pf||t1)=0.225308 KL(t1||pf)=0.299289 JS=0.060652 max_d=4.3435
+[LEN-ROW] len_8192           len= 8192 | L39_cos=0.943066 L39_maxd=2.8954 | tok=   760 vs    760 (MATCH) | gap=0.9739/0.9689 | KL(pf||t1)=0.151973 KL(t1||pf)=0.103146 JS=0.028039 max_d=4.1054
+[LEN-ROW] len_16384          len=16384 | L39_cos=0.903789 L39_maxd=4.0137 | tok=   760 vs    760 (MATCH) | gap=2.3536/2.5403 | KL(pf||t1)=0.346619 KL(t1||pf)=0.270061 JS=0.059555 max_d=6.4161
+[LEN-ROW] len_32768          len=32768 | L39_cos=0.912413 L39_maxd=5.1110 | tok=   760 vs    760 (MATCH) | gap=1.7387/2.1472 | KL(pf||t1)=0.263625 KL(t1||pf)=0.301100 JS=0.060828 max_d=5.5011

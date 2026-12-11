@@ -1,0 +1,270 @@
+{
+  "_meta": {
+    "daemon_git_commit": "3b7f464",
+    "daemon_git_dirty": false,
+    "daemon_config": {
+      "ep_g1_wt": 100,
+      "ep_shared": 212,
+      "df2_vocab": 65536,
+      "optk": -1,
+      "gamma": 1.35,
+      "min_k": 1,
+      "dr_ms_override": -1,
+      "vr_ms_fixed": false,
+      "block_verify": false,
+      "moe_hw16": true,
+      "f32_router": false,
+      "f32_allreduce": false,
+      "q6k_lm": true,
+      "q6k_hc": false,
+      "dense_q41_mask": 21
+    },
+    "daemon_silex_env": {},
+    "client_git_commit": "3b7f464",
+    "client_git_dirty": false,
+    "timestamp_utc": "2026-12-11T21:56:38Z",
+    "model_id": "silex-nvfp4-2gpu",
+    "seeded": false,
+    "seed": null,
+    "server_health": {
+      "status": "ok",
+      "engine": "silex",
+      "model": "silex-nvfp4-2gpu",
+      "gpus": 2,
+      "quant": "NVFP4",
+      "max_seq": 131072,
+      "max_slots": 16,
+      "dflash2": true,
+      "loop": true,
+      "cvec": false,
+      "free_mib_gpu0": 2265.9,
+      "free_mib_gpu1": 2880.5,
+      "git_commit": "3b7f464",
+      "git_dirty": false,
+      "config": {
+        "ep_g1_wt": 100,
+        "ep_shared": 212,
+        "df2_vocab": 65536,
+        "optk": -1,
+        "gamma": 1.35,
+        "min_k": 1,
+        "dr_ms_override": -1,
+        "vr_ms_fixed": false,
+        "block_verify": false,
+        "moe_hw16": true,
+        "f32_router": false,
+        "f32_allreduce": false,
+        "q6k_lm": true,
+        "q6k_hc": false,
+        "dense_q41_mask": 21
+      },
+      "silex_env": {}
+    }
+  },
+  "B8": {
+    "mean": {
+      "concurrency": 8,
+      "repeats": 5,
+      "temperature": 0.6,
+      "wall_agg_tok_s": 766.06,
+      "per_user_wall_tok_s": 95.76,
+      "decode_agg_tok_s": 898.56,
+      "per_user_decode_tok_s": 112.32
+    },
+    "best": {
+      "concurrency": 8,
+      "ok": 8,
+      "distinct": 8,
+      "total_tokens": 2048,
+      "wall_s": 2.6296,
+      "prefill_sum_s": 0.3845,
+      "wall_agg_tok_s": 778.82,
+      "per_user_wall_tok_s": 97.35,
+      "decode_agg_tok_s": 912.18,
+      "per_user_decode_tok_s": 114.02,
+      "modes": [
+        "ragged"
+      ]
+    },
+    "runs": [
+      {
+        "concurrency": 8,
+        "ok": 8,
+        "distinct": 8,
+        "total_tokens": 2048,
+        "wall_s": 2.6343,
+        "prefill_sum_s": 0.3942,
+        "wall_agg_tok_s": 777.43,
+        "per_user_wall_tok_s": 97.18,
+        "decode_agg_tok_s": 914.25,
+        "per_user_decode_tok_s": 114.28,
+        "modes": [
+          "ragged"
+        ]
+      },
+      {
+        "concurrency": 8,
+        "ok": 8,
+        "distinct": 8,
+        "total_tokens": 1978,
+        "wall_s": 2.6315,
+        "prefill_sum_s": 0.3816,
+        "wall_agg_tok_s": 751.65,
+        "per_user_wall_tok_s": 93.96,
+        "decode_agg_tok_s": 879.14,
+        "per_user_decode_tok_s": 109.89,
+        "modes": [
+          "ragged"
+        ]
+      },
+      {
+        "concurrency": 8,
+        "ok": 8,
+        "distinct": 8,
+        "total_tokens": 2048,
+        "wall_s": 2.6296,
+        "prefill_sum_s": 0.3845,
+        "wall_agg_tok_s": 778.82,
+        "per_user_wall_tok_s": 97.35,
+        "decode_agg_tok_s": 912.18,
+        "per_user_decode_tok_s": 114.02,
+        "modes": [
+          "ragged"
+        ]
+      },
+      {
+        "concurrency": 8,
+        "ok": 8,
+        "distinct": 8,
+        "total_tokens": 2008,
+        "wall_s": 2.6343,
+        "prefill_sum_s": 0.3875,
+        "wall_agg_tok_s": 762.25,
+        "per_user_wall_tok_s": 95.28,
+        "decode_agg_tok_s": 893.73,
+        "per_user_decode_tok_s": 111.72,
+        "modes": [
+          "ragged"
+        ]
+      },
+      {
+        "concurrency": 8,
+        "ok": 8,
+        "distinct": 8,
+        "total_tokens": 1995,
+        "wall_s": 2.6245,
+        "prefill_sum_s": 0.3917,
+        "wall_agg_tok_s": 760.14,
+        "per_user_wall_tok_s": 95.02,
+        "decode_agg_tok_s": 893.49,
+        "per_user_decode_tok_s": 111.69,
+        "modes": [
+          "ragged"
+        ]
+      }
+    ]
+  },
+  "B16": {
+    "mean": {
+      "concurrency": 16,
+      "repeats": 5,
+      "temperature": 0.6,
+      "wall_agg_tok_s": 930.78,
+      "per_user_wall_tok_s": 58.17,
+      "decode_agg_tok_s": 1119.76,
+      "per_user_decode_tok_s": 69.99
+    },
+    "best": {
+      "concurrency": 16,
+      "ok": 15,
+      "distinct": 16,
+      "total_tokens": 4096,
+      "wall_s": 4.3956,
+      "prefill_sum_s": 0.744,
+      "wall_agg_tok_s": 931.85,
+      "per_user_wall_tok_s": 58.24,
+      "decode_agg_tok_s": 1121.71,
+      "per_user_decode_tok_s": 70.11,
+      "modes": [
+        "ragged"
+      ]
+    },
+    "runs": [
+      {
+        "concurrency": 16,
+        "ok": 16,
+        "distinct": 16,
+        "total_tokens": 4096,
+        "wall_s": 4.3974,
+        "prefill_sum_s": 0.7479,
+        "wall_agg_tok_s": 931.47,
+        "per_user_wall_tok_s": 58.22,
+        "decode_agg_tok_s": 1122.37,
+        "per_user_decode_tok_s": 70.15,
+        "modes": [
+          "ragged"
+        ]
+      },
+      {
+        "concurrency": 16,
+        "ok": 16,
+        "distinct": 16,
+        "total_tokens": 4096,
+        "wall_s": 4.402,
+        "prefill_sum_s": 0.7364,
+        "wall_agg_tok_s": 930.48,
+        "per_user_wall_tok_s": 58.16,
+        "decode_agg_tok_s": 1117.42,
+        "per_user_decode_tok_s": 69.84,
+        "modes": [
+          "ragged"
+        ]
+      },
+      {
+        "concurrency": 16,
+        "ok": 15,
+        "distinct": 16,
+        "total_tokens": 4096,
+        "wall_s": 4.3956,
+        "prefill_sum_s": 0.744,
+        "wall_agg_tok_s": 931.85,
+        "per_user_wall_tok_s": 58.24,
+        "decode_agg_tok_s": 1121.71,
+        "per_user_decode_tok_s": 70.11,
+        "modes": [
+          "ragged"
+        ]
+      },
+      {
+        "concurrency": 16,
+        "ok": 16,
+        "distinct": 16,
+        "total_tokens": 4096,
+        "wall_s": 4.4082,
+        "prefill_sum_s": 0.7492,
+        "wall_agg_tok_s": 929.18,
+        "per_user_wall_tok_s": 58.07,
+        "decode_agg_tok_s": 1119.43,
+        "per_user_decode_tok_s": 69.96,
+        "modes": [
+          "ragged"
+        ]
+      },
+      {
+        "concurrency": 16,
+        "ok": 16,
+        "distinct": 16,
+        "total_tokens": 4096,
+        "wall_s": 4.4,
+        "prefill_sum_s": 0.7359,
+        "wall_agg_tok_s": 930.91,
+        "per_user_wall_tok_s": 58.18,
+        "decode_agg_tok_s": 1117.88,
+        "per_user_decode_tok_s": 69.87,
+        "modes": [
+          "ragged"
+        ]
+      }
+    ]
+  }
+}

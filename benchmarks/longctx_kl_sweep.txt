@@ -1,44 +1,44 @@
 # Silex 20-Prompt Long-Context Cross-Ingest Anchor KL Sweep (2.5K-2.7K tok)
-# UTC: 2026-12-11T05:39:06Z
+# UTC: 2026-12-11T20:15:31Z
 # Prompts: 20
 
 ########################################################################
 # SWEEP: 2gpu_Q8_0_f32_router=0_f32_ar=0
 ########################################################################
 [silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
-[silex] Loaded Q8_0 SOA TP=2/EP=2 (116/140 experts, 0 shared [116..116)) in 19.99 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
-[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
+[silex] Loaded Q8_0 SOA TP=2/EP=2 (dense_q41=0x0, 116/140 experts, 0 shared [116..116)) in 27.52 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
+[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=2048 TC prefill + commit[1..8], 40L)
 ========================================================================
-[KL-SWEEP-HEADER] engine=2gpu quant=Q8_0 git_commit=7f110ce git_dirty=0 utc=2026-12-11T05:39:27Z
-[KL-SWEEP-HEADER] chunk_size=256 moe_hw16=1 f32_router=0 f32_allreduce=0 prompts=20
+[KL-SWEEP-HEADER] engine=2gpu quant=Q8_0 git_commit=3b7f464 git_dirty=0 utc=2026-12-11T20:15:59Z
+[KL-SWEEP-HEADER] chunk_size=2048 moe_hw16=1 f32_router=0 f32_allreduce=0 prompts=20
 ========================================================================
-[KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.2786 gap_t1=0.8303 alt_min=0.0000 | KL_pf_t1=0.072598 KL_t1_pf=0.089129 JS=0.019136 max_d=3.7620
-[KL-ROW] kl_02_kvcache_2527     len=2527 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.0995 gap_t1=1.1834 alt_min=0.0000 | KL_pf_t1=0.633071 KL_t1_pf=0.715115 JS=0.128916 max_d=7.4773
-[KL-ROW] kl_03_quantsoa_2541    len=2541 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.1806 gap_t1=1.0213 alt_min=0.0000 | KL_pf_t1=0.171103 KL_t1_pf=0.194136 JS=0.043447 max_d=3.9095
-[KL-ROW] kl_04_tc_gemm_2555     len=2555 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.3701 gap_t1=2.7095 alt_min=0.0000 | KL_pf_t1=0.124867 KL_t1_pf=0.077382 JS=0.022081 max_d=3.6369
-[KL-ROW] kl_05_ragged_2573      len=2573 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.0245 gap_t1=0.3914 alt_min=0.0000 | KL_pf_t1=0.109576 KL_t1_pf=0.113703 JS=0.027175 max_d=3.6787
-[KL-ROW] kl_06_dflash2_2588     len=2588 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.5649 gap_t1=3.7180 alt_min=0.0000 | KL_pf_t1=0.138023 KL_t1_pf=0.092823 JS=0.026506 max_d=4.6743
-[KL-ROW] kl_07_loop_2604        len=2604 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.3031 gap_t1=1.6729 alt_min=0.0000 | KL_pf_t1=0.049691 KL_t1_pf=0.048937 JS=0.011909 max_d=2.9430
-[KL-ROW] kl_08_arena_2619       len=2619 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.5329 gap_t1=3.6165 alt_min=0.0000 | KL_pf_t1=0.024288 KL_t1_pf=0.032514 JS=0.006498 max_d=4.6420
-[KL-ROW] kl_09_sched_2633       len=2633 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.6420 gap_t1=2.8736 alt_min=0.0000 | KL_pf_t1=0.066716 KL_t1_pf=0.123043 JS=0.020190 max_d=3.8168
-[KL-ROW] kl_10_gguf_2647        len=2647 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.1814 gap_t1=4.1923 alt_min=0.0000 | KL_pf_t1=0.014580 KL_t1_pf=0.008854 JS=0.002577 max_d=5.0386
-[KL-ROW] kl_11_eng2gpu_2661     len=2661 | tok=   760 vs    332 (FLIP    ) | gap_pf=1.5500 gap_t1=0.0831 alt_min=0.0831 | KL_pf_t1=0.242156 KL_t1_pf=0.282220 JS=0.062425 max_d=3.2733
-[KL-ROW] kl_12_eng1gpu_2675     len=2675 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.3370 gap_t1=4.6440 alt_min=0.0000 | KL_pf_t1=0.029309 KL_t1_pf=0.030192 JS=0.006353 max_d=5.0662
-[KL-ROW] kl_13_batch_2689       len=2689 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.2187 gap_t1=1.0257 alt_min=0.0000 | KL_pf_t1=0.203702 KL_t1_pf=0.190071 JS=0.045565 max_d=5.7268
-[KL-ROW] kl_14_hosttest_2703    len=2703 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.6275 gap_t1=2.0912 alt_min=0.0000 | KL_pf_t1=0.169580 KL_t1_pf=0.241524 JS=0.044366 max_d=5.4371
-[KL-ROW] kl_15_gpuvfy_2717      len=2717 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.4898 gap_t1=3.3679 alt_min=0.0000 | KL_pf_t1=0.445330 KL_t1_pf=0.264645 JS=0.077380 max_d=4.3039
-[KL-ROW] kl_16_pytests_2535     len=2535 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.1087 gap_t1=0.8463 alt_min=0.0000 | KL_pf_t1=0.276140 KL_t1_pf=0.219445 JS=0.055394 max_d=4.9598
-[KL-ROW] kl_17_json_2591        len=2591 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.5798 gap_t1=2.2961 alt_min=0.0000 | KL_pf_t1=0.063802 KL_t1_pf=0.061199 JS=0.014651 max_d=3.7578
-[KL-ROW] real_cpp_2560          len=2560 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.2737 gap_t1=2.2115 alt_min=0.0000 | KL_pf_t1=0.181470 KL_t1_pf=0.152508 JS=0.039366 max_d=3.9661
-[KL-ROW] real_prose_2563        len=2563 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.3592 gap_t1=0.6199 alt_min=0.0000 | KL_pf_t1=0.094870 KL_t1_pf=0.117198 JS=0.025108 max_d=3.1291
-[KL-ROW] real_python_2601       len=2601 | tok=     7 vs      7 (MATCH   ) | gap_pf=1.6292 gap_t1=2.7699 alt_min=0.0000 | KL_pf_t1=0.513442 KL_t1_pf=0.328145 JS=0.091983 max_d=4.0990
+[KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.2346 gap_t1=0.8303 alt_min=0.0000 | KL_pf_t1=0.158824 KL_t1_pf=0.200221 JS=0.041906 max_d=4.4992
+[KL-ROW] kl_02_kvcache_2527     len=2527 | tok=  1596 vs    760 (FLIP    ) | gap_pf=0.9261 gap_t1=1.1834 alt_min=0.9261 | KL_pf_t1=0.827227 KL_t1_pf=1.004024 JS=0.181199 max_d=6.8703
+[KL-ROW] kl_03_quantsoa_2541    len=2541 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.8104 gap_t1=1.0213 alt_min=0.0000 | KL_pf_t1=0.267411 KL_t1_pf=0.249684 JS=0.058632 max_d=6.0619
+[KL-ROW] kl_04_tc_gemm_2555     len=2555 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.2900 gap_t1=2.7095 alt_min=0.0000 | KL_pf_t1=0.082356 KL_t1_pf=0.058037 JS=0.016289 max_d=4.2518
+[KL-ROW] kl_05_ragged_2573      len=2573 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.6189 gap_t1=0.3914 alt_min=0.0000 | KL_pf_t1=0.115048 KL_t1_pf=0.101914 JS=0.025703 max_d=3.3573
+[KL-ROW] kl_06_dflash2_2588     len=2588 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.5099 gap_t1=3.7180 alt_min=0.0000 | KL_pf_t1=0.146866 KL_t1_pf=0.093906 JS=0.026958 max_d=4.8101
+[KL-ROW] kl_07_loop_2604        len=2604 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.8507 gap_t1=1.6729 alt_min=0.0000 | KL_pf_t1=0.035741 KL_t1_pf=0.040510 JS=0.009106 max_d=3.0276
+[KL-ROW] kl_08_arena_2619       len=2619 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.5869 gap_t1=3.6165 alt_min=0.0000 | KL_pf_t1=0.124405 KL_t1_pf=0.079105 JS=0.022894 max_d=3.2480
+[KL-ROW] kl_09_sched_2633       len=2633 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.6012 gap_t1=2.8736 alt_min=0.0000 | KL_pf_t1=0.069372 KL_t1_pf=0.119255 JS=0.020787 max_d=4.0791
+[KL-ROW] kl_10_gguf_2647        len=2647 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.2840 gap_t1=4.1923 alt_min=0.0000 | KL_pf_t1=0.009356 KL_t1_pf=0.008339 JS=0.002088 max_d=4.4287
+[KL-ROW] kl_11_eng2gpu_2661     len=2661 | tok=   760 vs    332 (NEAR-TIE) | gap_pf=0.8291 gap_t1=0.0831 alt_min=0.0831 | KL_pf_t1=0.126077 KL_t1_pf=0.133483 JS=0.031781 max_d=2.6583
+[KL-ROW] kl_12_eng1gpu_2675     len=2675 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.4149 gap_t1=4.6440 alt_min=0.0000 | KL_pf_t1=0.028487 KL_t1_pf=0.042607 JS=0.007111 max_d=5.2191
+[KL-ROW] kl_13_batch_2689       len=2689 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.5632 gap_t1=1.0257 alt_min=0.0000 | KL_pf_t1=0.208952 KL_t1_pf=0.258009 JS=0.053943 max_d=5.8752
+[KL-ROW] kl_14_hosttest_2703    len=2703 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.2893 gap_t1=2.0912 alt_min=0.0000 | KL_pf_t1=0.203239 KL_t1_pf=0.309057 JS=0.052868 max_d=5.2590
+[KL-ROW] kl_15_gpuvfy_2717      len=2717 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.8976 gap_t1=3.3679 alt_min=0.0000 | KL_pf_t1=0.057662 KL_t1_pf=0.045292 JS=0.012012 max_d=4.2599
+[KL-ROW] kl_16_pytests_2535     len=2535 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.4465 gap_t1=0.8463 alt_min=0.0000 | KL_pf_t1=0.098115 KL_t1_pf=0.074061 JS=0.019641 max_d=4.6466
+[KL-ROW] kl_17_json_2591        len=2591 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.0098 gap_t1=2.2961 alt_min=0.0000 | KL_pf_t1=0.062468 KL_t1_pf=0.081314 JS=0.016731 max_d=4.3787
+[KL-ROW] real_cpp_2560          len=2560 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.3805 gap_t1=2.2115 alt_min=0.0000 | KL_pf_t1=0.167717 KL_t1_pf=0.140313 JS=0.035586 max_d=3.3147
+[KL-ROW] real_prose_2563        len=2563 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.9394 gap_t1=0.6199 alt_min=0.0000 | KL_pf_t1=0.259917 KL_t1_pf=0.360081 JS=0.071755 max_d=3.6222
+[KL-ROW] real_python_2601       len=2601 | tok=     7 vs      7 (MATCH   ) | gap_pf=0.8027 gap_t1=2.7699 alt_min=0.0000 | KL_pf_t1=0.754213 KL_t1_pf=0.553149 JS=0.146035 max_d=4.0084
 
 === KL SWEEP SUMMARY (2gpu / Q8_0, f32_router=0, f32_allreduce=0, N=20) ===
-[KL-STAT] Top-1 match  | 19/20 (95.0%) | near_ties=0 | confident_flips=1 (5.0%)
-[KL-STAT] KL(pf||t1)   | mean=0.181216 median=0.138023 p95=0.513442 max=0.633071
-[KL-STAT] KL(t1||pf)   | mean=0.169139 median=0.123043 p95=0.328145 max=0.715115
-[KL-STAT] JS(pf,t1)    | mean=0.038551 median=0.027175 p95=0.091983 max=0.128916
-[KL-STAT] max_d_logit  | mean=4.364914 median=4.098967 p95=5.726792 max=7.477310
+[KL-STAT] Top-1 match  | 18/20 (90.0%) | near_ties=1 | confident_flips=1 (5.0%)
+[KL-STAT] KL(pf||t1)   | mean=0.190173 median=0.126077 p95=0.754213 max=0.827227
+[KL-STAT] KL(t1||pf)   | mean=0.197618 median=0.119255 p95=0.553149 max=1.004024
+[KL-STAT] JS(pf,t1)    | mean=0.042651 median=0.026958 p95=0.146035 max=0.181199
+[KL-STAT] max_d_logit  | mean=4.393818 median=4.378709 p95=6.061941 max=6.870324
 [KL-GATE] budget(top1>=85%, mean_KL<=0.30, mean_JS<=0.06) -> PASS
 [EXIT=0] 2gpu_Q8_0_f32_router=0_f32_ar=0
 
@@ -46,39 +46,39 @@
 # SWEEP: 2gpu_Q8_0_f32_router=1_f32_ar=0
 ########################################################################
 [silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
-[silex] Loaded Q8_0 SOA TP=2/EP=2 (116/140 experts, 0 shared [116..116)) in 24.91 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
-[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
+[silex] Loaded Q8_0 SOA TP=2/EP=2 (dense_q41=0x0, 116/140 experts, 0 shared [116..116)) in 22.08 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
+[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=2048 TC prefill + commit[1..8], 40L)
 ========================================================================
-[KL-SWEEP-HEADER] engine=2gpu quant=Q8_0 git_commit=7f110ce git_dirty=0 utc=2026-12-11T05:45:25Z
-[KL-SWEEP-HEADER] chunk_size=256 moe_hw16=1 f32_router=1 f32_allreduce=0 prompts=20
+[KL-SWEEP-HEADER] engine=2gpu quant=Q8_0 git_commit=3b7f464 git_dirty=0 utc=2026-12-11T20:21:36Z
+[KL-SWEEP-HEADER] chunk_size=2048 moe_hw16=1 f32_router=1 f32_allreduce=0 prompts=20
 ========================================================================
-[KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.6748 gap_t1=1.8537 alt_min=0.0000 | KL_pf_t1=0.087583 KL_t1_pf=0.075669 JS=0.019384 max_d=3.0726
-[KL-ROW] kl_02_kvcache_2527     len=2527 | tok= 31248 vs   1596 (FLIP    ) | gap_pf=0.1349 gap_t1=2.3216 alt_min=0.2142 | KL_pf_t1=0.893184 KL_t1_pf=0.778411 JS=0.187559 max_d=5.0075
-[KL-ROW] kl_03_quantsoa_2541    len=2541 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.9233 gap_t1=1.7257 alt_min=0.0000 | KL_pf_t1=0.134336 KL_t1_pf=0.125084 JS=0.029906 max_d=4.7965
-[KL-ROW] kl_04_tc_gemm_2555     len=2555 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.4983 gap_t1=1.3651 alt_min=0.0000 | KL_pf_t1=0.082170 KL_t1_pf=0.100115 JS=0.022108 max_d=2.8941
-[KL-ROW] kl_05_ragged_2573      len=2573 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.7854 gap_t1=0.6735 alt_min=0.0000 | KL_pf_t1=0.046579 KL_t1_pf=0.050644 JS=0.011930 max_d=2.3817
-[KL-ROW] kl_06_dflash2_2588     len=2588 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.8624 gap_t1=3.0619 alt_min=0.0000 | KL_pf_t1=0.057325 KL_t1_pf=0.037051 JS=0.010248 max_d=3.9884
-[KL-ROW] kl_07_loop_2604        len=2604 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.4375 gap_t1=2.4826 alt_min=0.0000 | KL_pf_t1=0.059776 KL_t1_pf=0.044199 JS=0.012316 max_d=3.2255
-[KL-ROW] kl_08_arena_2619       len=2619 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.6464 gap_t1=3.5052 alt_min=0.0000 | KL_pf_t1=0.114868 KL_t1_pf=0.052293 JS=0.015878 max_d=6.2326
-[KL-ROW] kl_09_sched_2633       len=2633 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.0399 gap_t1=3.3816 alt_min=0.0000 | KL_pf_t1=0.015316 KL_t1_pf=0.013391 JS=0.003485 max_d=3.3794
-[KL-ROW] kl_10_gguf_2647        len=2647 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.3218 gap_t1=4.2424 alt_min=0.0000 | KL_pf_t1=0.002554 KL_t1_pf=0.002639 JS=0.000619 max_d=3.8592
-[KL-ROW] kl_11_eng2gpu_2661     len=2661 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.4615 gap_t1=1.8406 alt_min=0.0000 | KL_pf_t1=0.047822 KL_t1_pf=0.050666 JS=0.011806 max_d=2.9856
-[KL-ROW] kl_12_eng1gpu_2675     len=2675 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.1448 gap_t1=4.3711 alt_min=0.0000 | KL_pf_t1=0.010765 KL_t1_pf=0.012497 JS=0.002774 max_d=4.3282
-[KL-ROW] kl_13_batch_2689       len=2689 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.5328 gap_t1=1.3133 alt_min=0.0000 | KL_pf_t1=0.169979 KL_t1_pf=0.161426 JS=0.038010 max_d=3.6700
-[KL-ROW] kl_14_hosttest_2703    len=2703 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.5224 gap_t1=2.5561 alt_min=0.0000 | KL_pf_t1=0.158553 KL_t1_pf=0.125178 JS=0.031009 max_d=4.8305
-[KL-ROW] kl_15_gpuvfy_2717      len=2717 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.0356 gap_t1=3.0638 alt_min=0.0000 | KL_pf_t1=0.126714 KL_t1_pf=0.095515 JS=0.026451 max_d=3.4300
-[KL-ROW] kl_16_pytests_2535     len=2535 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.7416 gap_t1=0.5590 alt_min=0.0000 | KL_pf_t1=0.137009 KL_t1_pf=0.136684 JS=0.031619 max_d=4.4817
-[KL-ROW] kl_17_json_2591        len=2591 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.4559 gap_t1=3.9011 alt_min=0.0000 | KL_pf_t1=0.100873 KL_t1_pf=0.059670 JS=0.017503 max_d=4.0552
-[KL-ROW] real_cpp_2560          len=2560 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.9945 gap_t1=0.7332 alt_min=0.0000 | KL_pf_t1=0.230450 KL_t1_pf=0.225217 JS=0.051711 max_d=4.1159
-[KL-ROW] real_prose_2563        len=2563 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.9971 gap_t1=0.2632 alt_min=0.0000 | KL_pf_t1=0.259492 KL_t1_pf=0.292999 JS=0.063581 max_d=3.4757
-[KL-ROW] real_python_2601       len=2601 | tok=  9764 vs      7 (NEAR-TIE) | gap_pf=0.3511 gap_t1=0.2534 alt_min=0.3511 | KL_pf_t1=0.083606 KL_t1_pf=0.078581 JS=0.019797 max_d=2.7656
+[KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.5318 gap_t1=1.8537 alt_min=0.0000 | KL_pf_t1=0.098549 KL_t1_pf=0.112477 JS=0.024117 max_d=4.6341
+[KL-ROW] kl_02_kvcache_2527     len=2527 | tok=  1596 vs   1596 (MATCH   ) | gap_pf=0.3873 gap_t1=2.3216 alt_min=0.0000 | KL_pf_t1=0.357771 KL_t1_pf=0.284850 JS=0.074642 max_d=4.4986
+[KL-ROW] kl_03_quantsoa_2541    len=2541 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.9840 gap_t1=1.7257 alt_min=0.0000 | KL_pf_t1=0.098570 KL_t1_pf=0.102091 JS=0.024151 max_d=4.1550
+[KL-ROW] kl_04_tc_gemm_2555     len=2555 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.9494 gap_t1=1.3651 alt_min=0.0000 | KL_pf_t1=0.059938 KL_t1_pf=0.067854 JS=0.015650 max_d=3.1274
+[KL-ROW] kl_05_ragged_2573      len=2573 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.6943 gap_t1=0.6735 alt_min=0.0000 | KL_pf_t1=0.033780 KL_t1_pf=0.037088 JS=0.008686 max_d=2.3825
+[KL-ROW] kl_06_dflash2_2588     len=2588 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.6799 gap_t1=3.0619 alt_min=0.0000 | KL_pf_t1=0.098797 KL_t1_pf=0.064618 JS=0.018391 max_d=4.3314
+[KL-ROW] kl_07_loop_2604        len=2604 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.5216 gap_t1=2.4826 alt_min=0.0000 | KL_pf_t1=0.074844 KL_t1_pf=0.062251 JS=0.016289 max_d=3.4663
+[KL-ROW] kl_08_arena_2619       len=2619 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.6639 gap_t1=3.5052 alt_min=0.0000 | KL_pf_t1=0.080799 KL_t1_pf=0.048375 JS=0.014360 max_d=3.7299
+[KL-ROW] kl_09_sched_2633       len=2633 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.2318 gap_t1=3.3816 alt_min=0.0000 | KL_pf_t1=0.022696 KL_t1_pf=0.038067 JS=0.006814 max_d=2.8573
+[KL-ROW] kl_10_gguf_2647        len=2647 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.9382 gap_t1=4.2424 alt_min=0.0000 | KL_pf_t1=0.015661 KL_t1_pf=0.013629 JS=0.003166 max_d=5.0371
+[KL-ROW] kl_11_eng2gpu_2661     len=2661 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.8133 gap_t1=1.8406 alt_min=0.0000 | KL_pf_t1=0.138916 KL_t1_pf=0.120305 JS=0.031523 max_d=3.2007
+[KL-ROW] kl_12_eng1gpu_2675     len=2675 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.5646 gap_t1=4.3711 alt_min=0.0000 | KL_pf_t1=0.025549 KL_t1_pf=0.031653 JS=0.006509 max_d=5.2400
+[KL-ROW] kl_13_batch_2689       len=2689 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.7812 gap_t1=1.3133 alt_min=0.0000 | KL_pf_t1=0.100877 KL_t1_pf=0.115627 JS=0.025908 max_d=3.2300
+[KL-ROW] kl_14_hosttest_2703    len=2703 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.5404 gap_t1=2.5561 alt_min=0.0000 | KL_pf_t1=0.110761 KL_t1_pf=0.119381 JS=0.024461 max_d=5.1997
+[KL-ROW] kl_15_gpuvfy_2717      len=2717 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.4845 gap_t1=3.0638 alt_min=0.0000 | KL_pf_t1=0.057155 KL_t1_pf=0.065342 JS=0.014091 max_d=4.5555
+[KL-ROW] kl_16_pytests_2535     len=2535 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.9767 gap_t1=0.5590 alt_min=0.0000 | KL_pf_t1=0.202580 KL_t1_pf=0.362709 JS=0.058523 max_d=5.4574
+[KL-ROW] kl_17_json_2591        len=2591 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.9267 gap_t1=3.9011 alt_min=0.0000 | KL_pf_t1=0.069283 KL_t1_pf=0.044224 JS=0.012687 max_d=4.7419
+[KL-ROW] real_cpp_2560          len=2560 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.3314 gap_t1=0.7332 alt_min=0.0000 | KL_pf_t1=0.341945 KL_t1_pf=0.488485 JS=0.093223 max_d=4.8513
+[KL-ROW] real_prose_2563        len=2563 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.2105 gap_t1=0.2632 alt_min=0.0000 | KL_pf_t1=0.113590 KL_t1_pf=0.121707 JS=0.028738 max_d=2.9512
+[KL-ROW] real_python_2601       len=2601 | tok=     7 vs      7 (MATCH   ) | gap_pf=1.1124 gap_t1=0.2534 alt_min=0.0000 | KL_pf_t1=0.308186 KL_t1_pf=0.350541 JS=0.076205 max_d=3.8513
 
 === KL SWEEP SUMMARY (2gpu / Q8_0, f32_router=1, f32_allreduce=0, N=20) ===
-[KL-STAT] Top-1 match  | 18/20 (90.0%) | near_ties=1 | confident_flips=1 (5.0%)
-[KL-STAT] KL(pf||t1)   | mean=0.140948 median=0.100873 p95=0.259492 max=0.893184
-[KL-STAT] KL(t1||pf)   | mean=0.125896 median=0.078581 p95=0.292999 max=0.778411
-[KL-STAT] JS(pf,t1)    | mean=0.030385 median=0.019797 p95=0.063581 max=0.187559
-[KL-STAT] max_d_logit  | mean=3.848793 median=3.859240 p95=5.007505 max=6.232610
+[KL-STAT] Top-1 match  | 20/20 (100.0%) | near_ties=0 | confident_flips=0 (0.0%)
+[KL-STAT] KL(pf||t1)   | mean=0.120512 median=0.098570 p95=0.341945 max=0.357771
+[KL-STAT] KL(t1||pf)   | mean=0.132564 median=0.102091 p95=0.362709 max=0.488485
+[KL-STAT] JS(pf,t1)    | mean=0.028907 median=0.024117 p95=0.076205 max=0.093223
+[KL-STAT] max_d_logit  | mean=4.074927 median=4.331353 p95=5.239962 max=5.457402
 [KL-GATE] budget(top1>=85%, mean_KL<=0.30, mean_JS<=0.06) -> PASS
 [EXIT=0] 2gpu_Q8_0_f32_router=1_f32_ar=0
 
@@ -86,39 +86,39 @@
 # SWEEP: 2gpu_Q8_0_f32_router=0_f32_ar=1
 ########################################################################
 [silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
-[silex] Loaded Q8_0 SOA TP=2/EP=2 (116/140 experts, 0 shared [116..116)) in 25.83 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
-[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
+[silex] Loaded Q8_0 SOA TP=2/EP=2 (dense_q41=0x0, 116/140 experts, 0 shared [116..116)) in 9.96 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
+[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=1024 TC prefill + commit[1..8], 40L)
 ========================================================================
-[KL-SWEEP-HEADER] engine=2gpu quant=Q8_0 git_commit=7f110ce git_dirty=0 utc=2026-12-11T05:51:34Z
-[KL-SWEEP-HEADER] chunk_size=128 moe_hw16=1 f32_router=0 f32_allreduce=1 prompts=20
+[KL-SWEEP-HEADER] engine=2gpu quant=Q8_0 git_commit=3b7f464 git_dirty=0 utc=2026-12-11T20:27:05Z
+[KL-SWEEP-HEADER] chunk_size=1024 moe_hw16=1 f32_router=0 f32_allreduce=1 prompts=20
 ========================================================================
-[KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.9635 gap_t1=0.8303 alt_min=0.0000 | KL_pf_t1=0.050043 KL_t1_pf=0.054064 JS=0.012088 max_d=3.7247
-[KL-ROW] kl_02_kvcache_2527     len=2527 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.6415 gap_t1=1.1834 alt_min=0.0000 | KL_pf_t1=0.274444 KL_t1_pf=0.244788 JS=0.058118 max_d=5.0993
-[KL-ROW] kl_03_quantsoa_2541    len=2541 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.5442 gap_t1=1.0213 alt_min=0.0000 | KL_pf_t1=0.052928 KL_t1_pf=0.062248 JS=0.013933 max_d=2.8992
-[KL-ROW] kl_04_tc_gemm_2555     len=2555 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.8710 gap_t1=2.7095 alt_min=0.0000 | KL_pf_t1=0.129825 KL_t1_pf=0.093098 JS=0.026083 max_d=3.7434
-[KL-ROW] kl_05_ragged_2573      len=2573 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.9838 gap_t1=0.3914 alt_min=0.0000 | KL_pf_t1=0.084511 KL_t1_pf=0.079191 JS=0.019979 max_d=3.1143
-[KL-ROW] kl_06_dflash2_2588     len=2588 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.1617 gap_t1=3.7180 alt_min=0.0000 | KL_pf_t1=0.179749 KL_t1_pf=0.120534 JS=0.034074 max_d=4.4847
-[KL-ROW] kl_07_loop_2604        len=2604 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.7503 gap_t1=1.6729 alt_min=0.0000 | KL_pf_t1=0.044058 KL_t1_pf=0.058105 JS=0.012261 max_d=3.1644
-[KL-ROW] kl_08_arena_2619       len=2619 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.7892 gap_t1=3.6165 alt_min=0.0000 | KL_pf_t1=0.016151 KL_t1_pf=0.022452 JS=0.004570 max_d=3.1158
-[KL-ROW] kl_09_sched_2633       len=2633 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.8554 gap_t1=2.8736 alt_min=0.0000 | KL_pf_t1=0.065866 KL_t1_pf=0.104518 JS=0.019394 max_d=2.9351
-[KL-ROW] kl_10_gguf_2647        len=2647 | tok=   760 vs    760 (MATCH   ) | gap_pf=5.2538 gap_t1=4.1923 alt_min=0.0000 | KL_pf_t1=0.009655 KL_t1_pf=0.015713 JS=0.002850 max_d=4.7471
-[KL-ROW] kl_11_eng2gpu_2661     len=2661 | tok=   760 vs    332 (NEAR-TIE) | gap_pf=0.9963 gap_t1=0.0831 alt_min=0.0831 | KL_pf_t1=0.141833 KL_t1_pf=0.144970 JS=0.034585 max_d=3.5216
-[KL-ROW] kl_12_eng1gpu_2675     len=2675 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.8883 gap_t1=4.6440 alt_min=0.0000 | KL_pf_t1=0.025625 KL_t1_pf=0.036504 JS=0.006422 max_d=4.2485
-[KL-ROW] kl_13_batch_2689       len=2689 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.9462 gap_t1=1.0257 alt_min=0.0000 | KL_pf_t1=0.213823 KL_t1_pf=0.238712 JS=0.051695 max_d=4.9424
-[KL-ROW] kl_14_hosttest_2703    len=2703 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.3573 gap_t1=2.0912 alt_min=0.0000 | KL_pf_t1=0.206746 KL_t1_pf=0.324373 JS=0.053657 max_d=6.2080
-[KL-ROW] kl_15_gpuvfy_2717      len=2717 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.5224 gap_t1=3.3679 alt_min=0.0000 | KL_pf_t1=0.097268 KL_t1_pf=0.087205 JS=0.020561 max_d=4.2161
-[KL-ROW] kl_16_pytests_2535     len=2535 | tok=  1919 vs    760 (NEAR-TIE) | gap_pf=0.1643 gap_t1=0.8463 alt_min=0.1643 | KL_pf_t1=0.272630 KL_t1_pf=0.266573 JS=0.062853 max_d=4.1621
-[KL-ROW] kl_17_json_2591        len=2591 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.7460 gap_t1=2.2961 alt_min=0.0000 | KL_pf_t1=0.115402 KL_t1_pf=0.164103 JS=0.031307 max_d=4.0366
-[KL-ROW] real_cpp_2560          len=2560 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.3405 gap_t1=2.2115 alt_min=0.0000 | KL_pf_t1=0.212638 KL_t1_pf=0.179593 JS=0.047003 max_d=3.9299
-[KL-ROW] real_prose_2563        len=2563 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.5557 gap_t1=0.6199 alt_min=0.0000 | KL_pf_t1=0.086747 KL_t1_pf=0.111466 JS=0.022994 max_d=3.2141
-[KL-ROW] real_python_2601       len=2601 | tok=     7 vs      7 (MATCH   ) | gap_pf=2.0211 gap_t1=2.7699 alt_min=0.0000 | KL_pf_t1=0.243812 KL_t1_pf=0.156040 JS=0.044849 max_d=3.6941
+[KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.0735 gap_t1=0.8303 alt_min=0.0000 | KL_pf_t1=0.051053 KL_t1_pf=0.058287 JS=0.012578 max_d=3.6427
+[KL-ROW] kl_02_kvcache_2527     len=2527 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.7829 gap_t1=1.1834 alt_min=0.0000 | KL_pf_t1=0.404551 KL_t1_pf=0.598193 JS=0.095291 max_d=7.7331
+[KL-ROW] kl_03_quantsoa_2541    len=2541 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.4870 gap_t1=1.0213 alt_min=0.0000 | KL_pf_t1=0.134635 KL_t1_pf=0.123829 JS=0.030022 max_d=5.4813
+[KL-ROW] kl_04_tc_gemm_2555     len=2555 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.2152 gap_t1=2.7095 alt_min=0.0000 | KL_pf_t1=0.086153 KL_t1_pf=0.064911 JS=0.017736 max_d=3.2450
+[KL-ROW] kl_05_ragged_2573      len=2573 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.0994 gap_t1=0.3914 alt_min=0.0000 | KL_pf_t1=0.079285 KL_t1_pf=0.090852 JS=0.020653 max_d=3.1155
+[KL-ROW] kl_06_dflash2_2588     len=2588 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.1503 gap_t1=3.7180 alt_min=0.0000 | KL_pf_t1=0.165431 KL_t1_pf=0.111636 JS=0.031850 max_d=3.1720
+[KL-ROW] kl_07_loop_2604        len=2604 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.4687 gap_t1=1.6729 alt_min=0.0000 | KL_pf_t1=0.031670 KL_t1_pf=0.033065 JS=0.007727 max_d=3.2953
+[KL-ROW] kl_08_arena_2619       len=2619 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.5849 gap_t1=3.6165 alt_min=0.0000 | KL_pf_t1=0.025567 KL_t1_pf=0.031772 JS=0.006670 max_d=3.5867
+[KL-ROW] kl_09_sched_2633       len=2633 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.8930 gap_t1=2.8736 alt_min=0.0000 | KL_pf_t1=0.033919 KL_t1_pf=0.049340 JS=0.009613 max_d=3.4746
+[KL-ROW] kl_10_gguf_2647        len=2647 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.7878 gap_t1=4.1923 alt_min=0.0000 | KL_pf_t1=0.004652 KL_t1_pf=0.005897 JS=0.001244 max_d=4.5672
+[KL-ROW] kl_11_eng2gpu_2661     len=2661 | tok=   760 vs    332 (FLIP    ) | gap_pf=1.1912 gap_t1=0.0831 alt_min=0.0831 | KL_pf_t1=0.167483 KL_t1_pf=0.184638 JS=0.042988 max_d=3.0725
+[KL-ROW] kl_12_eng1gpu_2675     len=2675 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.7151 gap_t1=4.6440 alt_min=0.0000 | KL_pf_t1=0.016815 KL_t1_pf=0.032483 JS=0.005020 max_d=5.1354
+[KL-ROW] kl_13_batch_2689       len=2689 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.4314 gap_t1=1.0257 alt_min=0.0000 | KL_pf_t1=0.131478 KL_t1_pf=0.142539 JS=0.032484 max_d=3.4146
+[KL-ROW] kl_14_hosttest_2703    len=2703 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.1340 gap_t1=2.0912 alt_min=0.0000 | KL_pf_t1=0.175788 KL_t1_pf=0.293782 JS=0.049946 max_d=5.2792
+[KL-ROW] kl_15_gpuvfy_2717      len=2717 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.8423 gap_t1=3.3679 alt_min=0.0000 | KL_pf_t1=0.668884 KL_t1_pf=0.334156 JS=0.099341 max_d=5.0598
+[KL-ROW] kl_16_pytests_2535     len=2535 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.2595 gap_t1=0.8463 alt_min=0.0000 | KL_pf_t1=0.207512 KL_t1_pf=0.162960 JS=0.043718 max_d=3.4869
+[KL-ROW] kl_17_json_2591        len=2591 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.1352 gap_t1=2.2961 alt_min=0.0000 | KL_pf_t1=0.061220 KL_t1_pf=0.047935 JS=0.013008 max_d=3.4678
+[KL-ROW] real_cpp_2560          len=2560 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.1818 gap_t1=2.2115 alt_min=0.0000 | KL_pf_t1=0.225569 KL_t1_pf=0.182864 JS=0.046782 max_d=5.1025
+[KL-ROW] real_prose_2563        len=2563 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.2264 gap_t1=0.6199 alt_min=0.0000 | KL_pf_t1=0.174870 KL_t1_pf=0.228019 JS=0.045534 max_d=4.8998
+[KL-ROW] real_python_2601       len=2601 | tok=     7 vs      7 (MATCH   ) | gap_pf=1.6857 gap_t1=2.7699 alt_min=0.0000 | KL_pf_t1=0.503816 KL_t1_pf=0.310384 JS=0.088086 max_d=3.9408
 
 === KL SWEEP SUMMARY (2gpu / Q8_0, f32_router=0, f32_allreduce=1, N=20) ===
-[KL-STAT] Top-1 match  | 18/20 (90.0%) | near_ties=2 | confident_flips=0 (0.0%)
-[KL-STAT] KL(pf||t1)   | mean=0.126188 median=0.115402 p95=0.272630 max=0.274444
-[KL-STAT] KL(t1||pf)   | mean=0.128213 median=0.111466 p95=0.266573 max=0.324373
-[KL-STAT] JS(pf,t1)    | mean=0.028964 median=0.026083 p95=0.058118 max=0.062853
-[KL-STAT] max_d_logit  | mean=3.960072 median=3.929914 p95=5.099320 max=6.207957
+[KL-STAT] Top-1 match  | 19/20 (95.0%) | near_ties=0 | confident_flips=1 (5.0%)
+[KL-STAT] KL(pf||t1)   | mean=0.167518 median=0.134635 p95=0.503816 max=0.668884
+[KL-STAT] KL(t1||pf)   | mean=0.154377 median=0.123829 p95=0.334156 max=0.598193
+[KL-STAT] JS(pf,t1)    | mean=0.035014 median=0.031850 p95=0.095291 max=0.099341
+[KL-STAT] max_d_logit  | mean=4.208639 median=3.642693 p95=5.481342 max=7.733071
 [KL-GATE] budget(top1>=85%, mean_KL<=0.30, mean_JS<=0.06) -> PASS
 [EXIT=0] 2gpu_Q8_0_f32_router=0_f32_ar=1
 
@@ -126,39 +126,39 @@
 # SWEEP: 2gpu_UD-IQ4_XS_f32_router=0
 ########################################################################
 [silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
-[silex] Loaded UD-IQ4_XS SOA TP=2/EP=2 (172/224 experts, 140 shared [32..172)) in 47.40 s | GPU0=13.20/19.25 GiB clean, GPU1=16.76/22.56 GiB clean
-[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
+[silex] Loaded UD-IQ4_XS SOA TP=2/EP=2 (dense_q41=0x15, 212/256 experts, 212 shared [0..212)) in 46.00 s | GPU0=15.70/19.25 GiB clean, GPU1=18.71/22.56 GiB clean
+[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=2048 TC prefill + commit[1..8], 40L)
 ========================================================================
-[KL-SWEEP-HEADER] engine=2gpu quant=UD-IQ4_XS git_commit=7f110ce git_dirty=0 utc=2026-12-11T05:58:15Z
-[KL-SWEEP-HEADER] chunk_size=256 moe_hw16=1 f32_router=0 f32_allreduce=0 prompts=20
+[KL-SWEEP-HEADER] engine=2gpu quant=UD-IQ4_XS git_commit=3b7f464 git_dirty=0 utc=2026-12-11T20:33:13Z
+[KL-SWEEP-HEADER] chunk_size=2048 moe_hw16=1 f32_router=0 f32_allreduce=0 prompts=20
 ========================================================================
-[KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.0982 gap_t1=1.8023 alt_min=0.0000 | KL_pf_t1=0.060728 KL_t1_pf=0.054305 JS=0.014140 max_d=2.4241
-[KL-ROW] kl_02_kvcache_2527     len=2527 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.3896 gap_t1=3.5613 alt_min=0.0000 | KL_pf_t1=0.035999 KL_t1_pf=0.059822 JS=0.010583 max_d=4.5907
-[KL-ROW] kl_03_quantsoa_2541    len=2541 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.7385 gap_t1=0.8544 alt_min=0.0000 | KL_pf_t1=0.236998 KL_t1_pf=0.321091 JS=0.065214 max_d=3.5294
-[KL-ROW] kl_04_tc_gemm_2555     len=2555 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.4107 gap_t1=1.8577 alt_min=0.0000 | KL_pf_t1=0.053821 KL_t1_pf=0.069589 JS=0.014840 max_d=2.4431
-[KL-ROW] kl_05_ragged_2573      len=2573 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.4644 gap_t1=1.0421 alt_min=0.0000 | KL_pf_t1=0.059277 KL_t1_pf=0.055494 JS=0.014011 max_d=3.0081
-[KL-ROW] kl_06_dflash2_2588     len=2588 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.5677 gap_t1=2.7662 alt_min=0.0000 | KL_pf_t1=0.109933 KL_t1_pf=0.161444 JS=0.029509 max_d=4.8883
-[KL-ROW] kl_07_loop_2604        len=2604 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.5846 gap_t1=2.2880 alt_min=0.0000 | KL_pf_t1=0.025340 KL_t1_pf=0.024001 JS=0.005786 max_d=3.0917
-[KL-ROW] kl_08_arena_2619       len=2619 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.7353 gap_t1=5.2637 alt_min=0.0000 | KL_pf_t1=0.033590 KL_t1_pf=0.021197 JS=0.006286 max_d=3.6779
-[KL-ROW] kl_09_sched_2633       len=2633 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.0553 gap_t1=3.9641 alt_min=0.0000 | KL_pf_t1=0.007962 KL_t1_pf=0.008406 JS=0.001915 max_d=3.3926
-[KL-ROW] kl_10_gguf_2647        len=2647 | tok=   760 vs    760 (MATCH   ) | gap_pf=5.8838 gap_t1=5.5607 alt_min=0.0000 | KL_pf_t1=0.005355 KL_t1_pf=0.006357 JS=0.001321 max_d=5.3984
-[KL-ROW] kl_11_eng2gpu_2661     len=2661 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.8996 gap_t1=2.8877 alt_min=0.0000 | KL_pf_t1=0.135783 KL_t1_pf=0.266983 JS=0.040807 max_d=6.4173
-[KL-ROW] kl_12_eng1gpu_2675     len=2675 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.3158 gap_t1=2.8688 alt_min=0.0000 | KL_pf_t1=0.071316 KL_t1_pf=0.058772 JS=0.014895 max_d=3.8009
-[KL-ROW] kl_13_batch_2689       len=2689 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.9917 gap_t1=4.3654 alt_min=0.0000 | KL_pf_t1=0.197372 KL_t1_pf=0.116302 JS=0.033070 max_d=5.1879
-[KL-ROW] kl_14_hosttest_2703    len=2703 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.5494 gap_t1=2.5402 alt_min=0.0000 | KL_pf_t1=0.192629 KL_t1_pf=0.398209 JS=0.057919 max_d=4.9702
-[KL-ROW] kl_15_gpuvfy_2717      len=2717 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.0260 gap_t1=0.5765 alt_min=0.0000 | KL_pf_t1=0.177289 KL_t1_pf=0.212420 JS=0.046462 max_d=3.7099
-[KL-ROW] kl_16_pytests_2535     len=2535 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.1141 gap_t1=1.0440 alt_min=0.0000 | KL_pf_t1=0.174682 KL_t1_pf=0.246269 JS=0.047060 max_d=4.8237
-[KL-ROW] kl_17_json_2591        len=2591 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.9278 gap_t1=2.0497 alt_min=0.0000 | KL_pf_t1=0.079408 KL_t1_pf=0.068559 JS=0.017132 max_d=3.7849
-[KL-ROW] real_cpp_2560          len=2560 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.9865 gap_t1=2.1505 alt_min=0.0000 | KL_pf_t1=0.053737 KL_t1_pf=0.054474 JS=0.013151 max_d=3.0438
-[KL-ROW] real_prose_2563        len=2563 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.3487 gap_t1=1.8840 alt_min=0.0000 | KL_pf_t1=0.339648 KL_t1_pf=0.308037 JS=0.073146 max_d=5.4668
-[KL-ROW] real_python_2601       len=2601 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.5813 gap_t1=1.6035 alt_min=0.0000 | KL_pf_t1=0.624409 KL_t1_pf=0.341274 JS=0.094019 max_d=4.6431
+[KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.8590 gap_t1=0.6234 alt_min=0.0000 | KL_pf_t1=0.115710 KL_t1_pf=0.163711 JS=0.031318 max_d=4.6459
+[KL-ROW] kl_02_kvcache_2527     len=2527 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.8503 gap_t1=1.2259 alt_min=0.0000 | KL_pf_t1=0.323569 KL_t1_pf=0.398664 JS=0.081489 max_d=4.0595
+[KL-ROW] kl_03_quantsoa_2541    len=2541 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.9535 gap_t1=2.2737 alt_min=0.0000 | KL_pf_t1=0.143884 KL_t1_pf=0.122496 JS=0.030799 max_d=4.7184
+[KL-ROW] kl_04_tc_gemm_2555     len=2555 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.0755 gap_t1=2.1650 alt_min=0.0000 | KL_pf_t1=0.037631 KL_t1_pf=0.036526 JS=0.009108 max_d=2.2262
+[KL-ROW] kl_05_ragged_2573      len=2573 | tok=  9764 vs    760 (NEAR-TIE) | gap_pf=0.0763 gap_t1=0.5937 alt_min=0.0763 | KL_pf_t1=0.166270 KL_t1_pf=0.145783 JS=0.037849 max_d=2.3843
+[KL-ROW] kl_06_dflash2_2588     len=2588 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.4292 gap_t1=2.4179 alt_min=0.0000 | KL_pf_t1=0.041608 KL_t1_pf=0.060881 JS=0.011653 max_d=4.4490
+[KL-ROW] kl_07_loop_2604        len=2604 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.7747 gap_t1=2.9706 alt_min=0.0000 | KL_pf_t1=0.017322 KL_t1_pf=0.019873 JS=0.004493 max_d=3.3370
+[KL-ROW] kl_08_arena_2619       len=2619 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.9437 gap_t1=3.9112 alt_min=0.0000 | KL_pf_t1=0.058582 KL_t1_pf=0.126054 JS=0.018366 max_d=4.2779
+[KL-ROW] kl_09_sched_2633       len=2633 | tok=   760 vs    760 (MATCH   ) | gap_pf=5.0412 gap_t1=4.3968 alt_min=0.0000 | KL_pf_t1=0.031129 KL_t1_pf=0.055679 JS=0.009471 max_d=3.1988
+[KL-ROW] kl_10_gguf_2647        len=2647 | tok=   760 vs    760 (MATCH   ) | gap_pf=6.2139 gap_t1=6.3833 alt_min=0.0000 | KL_pf_t1=0.001090 KL_t1_pf=0.000804 JS=0.000222 max_d=3.0818
+[KL-ROW] kl_11_eng2gpu_2661     len=2661 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.2725 gap_t1=2.4271 alt_min=0.0000 | KL_pf_t1=0.211543 KL_t1_pf=0.218521 JS=0.047044 max_d=3.3594
+[KL-ROW] kl_12_eng1gpu_2675     len=2675 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.9444 gap_t1=4.2329 alt_min=0.0000 | KL_pf_t1=0.004679 KL_t1_pf=0.006399 JS=0.001316 max_d=3.7539
+[KL-ROW] kl_13_batch_2689       len=2689 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.4074 gap_t1=2.3196 alt_min=0.0000 | KL_pf_t1=0.061777 KL_t1_pf=0.109938 JS=0.018384 max_d=4.2496
+[KL-ROW] kl_14_hosttest_2703    len=2703 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.7327 gap_t1=0.5180 alt_min=0.0000 | KL_pf_t1=0.456081 KL_t1_pf=0.674435 JS=0.120411 max_d=5.4466
+[KL-ROW] kl_15_gpuvfy_2717      len=2717 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.8983 gap_t1=0.7992 alt_min=0.0000 | KL_pf_t1=0.176605 KL_t1_pf=0.228878 JS=0.046467 max_d=5.0145
+[KL-ROW] kl_16_pytests_2535     len=2535 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.0542 gap_t1=0.1394 alt_min=0.0000 | KL_pf_t1=0.490949 KL_t1_pf=0.330153 JS=0.085143 max_d=5.6029
+[KL-ROW] kl_17_json_2591        len=2591 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.8569 gap_t1=1.4568 alt_min=0.0000 | KL_pf_t1=0.093511 KL_t1_pf=0.076349 JS=0.020333 max_d=2.5284
+[KL-ROW] real_cpp_2560          len=2560 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.7475 gap_t1=1.0225 alt_min=0.0000 | KL_pf_t1=0.100437 KL_t1_pf=0.122568 JS=0.026537 max_d=3.1872
+[KL-ROW] real_prose_2563        len=2563 | tok=   760 vs   1596 (FLIP    ) | gap_pf=0.1259 gap_t1=1.4056 alt_min=0.1259 | KL_pf_t1=0.341517 KL_t1_pf=0.361000 JS=0.081283 max_d=4.8714
+[KL-ROW] real_python_2601       len=2601 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.7394 gap_t1=0.7646 alt_min=0.0000 | KL_pf_t1=0.229437 KL_t1_pf=0.189257 JS=0.046219 max_d=4.3483
 
 === KL SWEEP SUMMARY (2gpu / UD-IQ4_XS, f32_router=0, f32_allreduce=0, N=20) ===
-[KL-STAT] Top-1 match  | 20/20 (100.0%) | near_ties=0 | confident_flips=0 (0.0%)
-[KL-STAT] KL(pf||t1)   | mean=0.133764 median=0.079408 p95=0.339648 max=0.624409
-[KL-STAT] KL(t1||pf)   | mean=0.142650 median=0.069589 p95=0.341274 max=0.398209
-[KL-STAT] JS(pf,t1)    | mean=0.030063 median=0.017132 p95=0.073146 max=0.094019
-[KL-STAT] max_d_logit  | mean=4.114635 median=3.800903 p95=5.466807 max=6.417283
+[KL-STAT] Top-1 match  | 18/20 (90.0%) | near_ties=1 | confident_flips=1 (5.0%)
+[KL-STAT] KL(pf||t1)   | mean=0.155167 median=0.115710 p95=0.456081 max=0.490949
+[KL-STAT] KL(t1||pf)   | mean=0.172398 median=0.126054 p95=0.398664 max=0.674435
+[KL-STAT] JS(pf,t1)    | mean=0.036395 median=0.030799 p95=0.085143 max=0.120411
+[KL-STAT] max_d_logit  | mean=3.937040 median=4.249585 p95=5.446584 max=5.602894
 [KL-GATE] budget(top1>=85%, mean_KL<=0.30, mean_JS<=0.06) -> PASS
 [EXIT=0] 2gpu_UD-IQ4_XS_f32_router=0
 
@@ -166,116 +166,195 @@
 # SWEEP: 2gpu_UD-IQ4_XS_f32_router=1
 ########################################################################
 [silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
-[silex] Loaded UD-IQ4_XS SOA TP=2/EP=2 (172/224 experts, 140 shared [32..172)) in 48.72 s | GPU0=13.20/19.25 GiB clean, GPU1=16.76/22.56 GiB clean
-[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
+[silex] Loaded UD-IQ4_XS SOA TP=2/EP=2 (dense_q41=0x15, 212/256 experts, 212 shared [0..212)) in 45.10 s | GPU0=15.70/19.25 GiB clean, GPU1=18.71/22.56 GiB clean
+[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=2048 TC prefill + commit[1..8], 40L)
 ========================================================================
-[KL-SWEEP-HEADER] engine=2gpu quant=UD-IQ4_XS git_commit=7f110ce git_dirty=0 utc=2026-12-11T06:04:17Z
-[KL-SWEEP-HEADER] chunk_size=256 moe_hw16=1 f32_router=1 f32_allreduce=0 prompts=20
+[KL-SWEEP-HEADER] engine=2gpu quant=UD-IQ4_XS git_commit=3b7f464 git_dirty=0 utc=2026-12-11T20:38:46Z
+[KL-SWEEP-HEADER] chunk_size=2048 moe_hw16=1 f32_router=1 f32_allreduce=0 prompts=20
 ========================================================================
-[KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.0836 gap_t1=1.1400 alt_min=0.0000 | KL_pf_t1=0.036348 KL_t1_pf=0.033442 JS=0.008340 max_d=3.2719
-[KL-ROW] kl_02_kvcache_2527     len=2527 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.5174 gap_t1=2.5401 alt_min=0.0000 | KL_pf_t1=0.131442 KL_t1_pf=0.221816 JS=0.037385 max_d=4.9549
-[KL-ROW] kl_03_quantsoa_2541    len=2541 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.9934 gap_t1=1.4301 alt_min=0.0000 | KL_pf_t1=0.121512 KL_t1_pf=0.114253 JS=0.028351 max_d=3.0974
-[KL-ROW] kl_04_tc_gemm_2555     len=2555 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.8755 gap_t1=2.5938 alt_min=0.0000 | KL_pf_t1=0.044090 KL_t1_pf=0.056428 JS=0.012100 max_d=2.6257
-[KL-ROW] kl_05_ragged_2573      len=2573 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.6370 gap_t1=0.7959 alt_min=0.0000 | KL_pf_t1=0.099434 KL_t1_pf=0.108464 JS=0.025490 max_d=2.4874
-[KL-ROW] kl_06_dflash2_2588     len=2588 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.6658 gap_t1=1.7194 alt_min=0.0000 | KL_pf_t1=0.062230 KL_t1_pf=0.078012 JS=0.016615 max_d=3.6668
-[KL-ROW] kl_07_loop_2604        len=2604 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.8035 gap_t1=1.6945 alt_min=0.0000 | KL_pf_t1=0.016345 KL_t1_pf=0.015443 JS=0.003847 max_d=3.5100
-[KL-ROW] kl_08_arena_2619       len=2619 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.7118 gap_t1=3.5909 alt_min=0.0000 | KL_pf_t1=0.026407 KL_t1_pf=0.042083 JS=0.007797 max_d=3.0189
-[KL-ROW] kl_09_sched_2633       len=2633 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.7715 gap_t1=4.2612 alt_min=0.0000 | KL_pf_t1=0.006980 KL_t1_pf=0.009036 JS=0.001889 max_d=2.7632
-[KL-ROW] kl_10_gguf_2647        len=2647 | tok=   760 vs    760 (MATCH   ) | gap_pf=5.7927 gap_t1=6.2453 alt_min=0.0000 | KL_pf_t1=0.003798 KL_t1_pf=0.006331 JS=0.001053 max_d=4.2436
-[KL-ROW] kl_11_eng2gpu_2661     len=2661 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.6239 gap_t1=2.8378 alt_min=0.0000 | KL_pf_t1=0.092396 KL_t1_pf=0.145973 JS=0.024697 max_d=4.8513
-[KL-ROW] kl_12_eng1gpu_2675     len=2675 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.2730 gap_t1=3.5816 alt_min=0.0000 | KL_pf_t1=0.026074 KL_t1_pf=0.018450 JS=0.005243 max_d=3.5105
-[KL-ROW] kl_13_batch_2689       len=2689 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.3363 gap_t1=0.9410 alt_min=0.0000 | KL_pf_t1=0.229597 KL_t1_pf=0.171690 JS=0.042344 max_d=4.8590
-[KL-ROW] kl_14_hosttest_2703    len=2703 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.3166 gap_t1=0.2933 alt_min=0.0000 | KL_pf_t1=0.206148 KL_t1_pf=0.200512 JS=0.047275 max_d=5.5392
-[KL-ROW] kl_15_gpuvfy_2717      len=2717 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.9305 gap_t1=4.1179 alt_min=0.0000 | KL_pf_t1=0.092071 KL_t1_pf=0.053412 JS=0.016021 max_d=4.1632
-[KL-ROW] kl_16_pytests_2535     len=2535 | tok=   760 vs   1919 (FLIP    ) | gap_pf=1.9201 gap_t1=0.2488 alt_min=0.2488 | KL_pf_t1=0.551493 KL_t1_pf=0.723703 JS=0.139540 max_d=7.4321
-[KL-ROW] kl_17_json_2591        len=2591 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.0391 gap_t1=2.0522 alt_min=0.0000 | KL_pf_t1=0.048812 KL_t1_pf=0.044477 JS=0.011255 max_d=3.1384
-[KL-ROW] real_cpp_2560          len=2560 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.4306 gap_t1=1.4085 alt_min=0.0000 | KL_pf_t1=0.197557 KL_t1_pf=0.268681 JS=0.052073 max_d=4.1199
-[KL-ROW] real_prose_2563        len=2563 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.4395 gap_t1=0.1090 alt_min=0.0000 | KL_pf_t1=0.385535 KL_t1_pf=0.465361 JS=0.096061 max_d=4.0491
-[KL-ROW] real_python_2601       len=2601 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.4219 gap_t1=0.9322 alt_min=0.0000 | KL_pf_t1=0.678066 KL_t1_pf=0.769083 JS=0.153440 max_d=5.1813
+[KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.9436 gap_t1=1.2129 alt_min=0.0000 | KL_pf_t1=0.029299 KL_t1_pf=0.029090 JS=0.007011 max_d=3.2357
+[KL-ROW] kl_02_kvcache_2527     len=2527 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.8419 gap_t1=1.1655 alt_min=0.0000 | KL_pf_t1=0.382510 KL_t1_pf=0.443249 JS=0.090429 max_d=5.0102
+[KL-ROW] kl_03_quantsoa_2541    len=2541 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.2268 gap_t1=2.3769 alt_min=0.0000 | KL_pf_t1=0.112812 KL_t1_pf=0.145198 JS=0.029694 max_d=3.7197
+[KL-ROW] kl_04_tc_gemm_2555     len=2555 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.2069 gap_t1=2.4167 alt_min=0.0000 | KL_pf_t1=0.026538 KL_t1_pf=0.024743 JS=0.006254 max_d=3.2307
+[KL-ROW] kl_05_ragged_2573      len=2573 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.4526 gap_t1=0.5173 alt_min=0.0000 | KL_pf_t1=0.043138 KL_t1_pf=0.051172 JS=0.011504 max_d=2.2362
+[KL-ROW] kl_06_dflash2_2588     len=2588 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.0409 gap_t1=2.7264 alt_min=0.0000 | KL_pf_t1=0.042477 KL_t1_pf=0.030655 JS=0.008602 max_d=2.6667
+[KL-ROW] kl_07_loop_2604        len=2604 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.7521 gap_t1=3.9529 alt_min=0.0000 | KL_pf_t1=0.019218 KL_t1_pf=0.023907 JS=0.004973 max_d=3.8849
+[KL-ROW] kl_08_arena_2619       len=2619 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.6771 gap_t1=3.8534 alt_min=0.0000 | KL_pf_t1=0.032077 KL_t1_pf=0.039122 JS=0.008120 max_d=4.4260
+[KL-ROW] kl_09_sched_2633       len=2633 | tok=   760 vs    760 (MATCH   ) | gap_pf=5.2202 gap_t1=5.1741 alt_min=0.0000 | KL_pf_t1=0.014509 KL_t1_pf=0.009153 JS=0.002708 max_d=2.8219
+[KL-ROW] kl_10_gguf_2647        len=2647 | tok=   760 vs    760 (MATCH   ) | gap_pf=6.0999 gap_t1=6.3166 alt_min=0.0000 | KL_pf_t1=0.003393 KL_t1_pf=0.001874 JS=0.000555 max_d=5.5639
+[KL-ROW] kl_11_eng2gpu_2661     len=2661 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.1271 gap_t1=2.9092 alt_min=0.0000 | KL_pf_t1=0.039510 KL_t1_pf=0.040702 JS=0.009698 max_d=2.5222
+[KL-ROW] kl_12_eng1gpu_2675     len=2675 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.5598 gap_t1=4.1492 alt_min=0.0000 | KL_pf_t1=0.037895 KL_t1_pf=0.028385 JS=0.007597 max_d=4.1033
+[KL-ROW] kl_13_batch_2689       len=2689 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.2113 gap_t1=1.0929 alt_min=0.0000 | KL_pf_t1=0.203523 KL_t1_pf=0.306930 JS=0.058019 max_d=4.1850
+[KL-ROW] kl_14_hosttest_2703    len=2703 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.4754 gap_t1=1.1051 alt_min=0.0000 | KL_pf_t1=0.136002 KL_t1_pf=0.141761 JS=0.032832 max_d=5.1633
+[KL-ROW] kl_15_gpuvfy_2717      len=2717 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.5157 gap_t1=1.4826 alt_min=0.0000 | KL_pf_t1=0.129223 KL_t1_pf=0.148900 JS=0.032906 max_d=4.3977
+[KL-ROW] kl_16_pytests_2535     len=2535 | tok=  1596 vs    760 (FLIP    ) | gap_pf=0.5017 gap_t1=0.6578 alt_min=0.5017 | KL_pf_t1=0.269467 KL_t1_pf=0.218087 JS=0.055879 max_d=6.4310
+[KL-ROW] kl_17_json_2591        len=2591 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.6830 gap_t1=1.7287 alt_min=0.0000 | KL_pf_t1=0.050457 KL_t1_pf=0.037380 JS=0.010436 max_d=2.4759
+[KL-ROW] real_cpp_2560          len=2560 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.6655 gap_t1=1.9655 alt_min=0.0000 | KL_pf_t1=0.080234 KL_t1_pf=0.078963 JS=0.019071 max_d=3.2572
+[KL-ROW] real_prose_2563        len=2563 | tok=  1596 vs   1596 (MATCH   ) | gap_pf=1.6336 gap_t1=1.7434 alt_min=0.0000 | KL_pf_t1=0.030454 KL_t1_pf=0.034418 JS=0.007636 max_d=3.6264
+[KL-ROW] real_python_2601       len=2601 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.1597 gap_t1=2.3618 alt_min=0.0000 | KL_pf_t1=0.287125 KL_t1_pf=0.222795 JS=0.058860 max_d=4.1160
 
 === KL SWEEP SUMMARY (2gpu / UD-IQ4_XS, f32_router=1, f32_allreduce=0, N=20) ===
 [KL-STAT] Top-1 match  | 19/20 (95.0%) | near_ties=0 | confident_flips=1 (5.0%)
-[KL-STAT] KL(pf||t1)   | mean=0.152817 median=0.092396 p95=0.551493 max=0.678066
-[KL-STAT] KL(t1||pf)   | mean=0.177333 median=0.108464 p95=0.723703 max=0.769083
-[KL-STAT] JS(pf,t1)    | mean=0.036541 median=0.024697 p95=0.139540 max=0.153440
-[KL-STAT] max_d_logit  | mean=4.024176 median=4.049056 p95=5.539201 max=7.432069
+[KL-STAT] KL(pf||t1)   | mean=0.098493 median=0.043138 p95=0.287125 max=0.382510
+[KL-STAT] KL(t1||pf)   | mean=0.102824 median=0.040702 p95=0.306930 max=0.443249
+[KL-STAT] JS(pf,t1)    | mean=0.023139 median=0.010436 p95=0.058860 max=0.090429
+[KL-STAT] max_d_logit  | mean=3.853691 median=3.884933 p95=5.563857 max=6.431011
 [KL-GATE] budget(top1>=85%, mean_KL<=0.30, mean_JS<=0.06) -> PASS
 [EXIT=0] 2gpu_UD-IQ4_XS_f32_router=1
 
 ########################################################################
 # SWEEP: 1gpu_UD-IQ4_XS_f32_router=0
 ########################################################################
-[silex-1gpu] Loaded UD-IQ4_XS EP=1/TP=1 on GPU1 in 17.77 s | weights=19.79 GiB, free=3.28 GiB | q6k_lm=1 q6k_hc=0
+[silex-1gpu] Loaded UD-IQ4_XS EP=1/TP=1 on GPU1 (dense_q41=0x15) in 25.08 s | weights=19.36 GiB, free=3.71 GiB | q6k_lm=1 q6k_hc=0
 [silex-1gpu] Captured CUDA Graphs on GPU1 (T=1 + T=2..8 greedy/stoch + T=16 verify + commit[1..8], 40L, ZERO AllReduce!)
 ========================================================================
-[KL-SWEEP-HEADER] engine=1gpu quant=UD-IQ4_XS git_commit=7f110ce git_dirty=0 utc=2026-12-11T06:09:51Z
-[KL-SWEEP-HEADER] chunk_size=64 moe_hw16=1 f32_router=0 f32_allreduce=0 prompts=20
+[KL-SWEEP-HEADER] engine=1gpu quant=UD-IQ4_XS git_commit=3b7f464 git_dirty=0 utc=2026-12-11T20:44:03Z
+[KL-SWEEP-HEADER] chunk_size=2048 moe_hw16=1 f32_router=0 f32_allreduce=0 prompts=20
 ========================================================================
-[KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.2852 gap_t1=0.4351 alt_min=0.0000 | KL_pf_t1=0.086414 KL_t1_pf=0.096852 JS=0.019310 max_d=5.0663
-[KL-ROW] kl_02_kvcache_2527     len=2527 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.3338 gap_t1=2.5176 alt_min=0.0000 | KL_pf_t1=0.199484 KL_t1_pf=0.369232 JS=0.059078 max_d=6.1378
-[KL-ROW] kl_03_quantsoa_2541    len=2541 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.1168 gap_t1=1.5369 alt_min=0.0000 | KL_pf_t1=0.183165 KL_t1_pf=0.198817 JS=0.045172 max_d=3.7344
-[KL-ROW] kl_04_tc_gemm_2555     len=2555 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.7644 gap_t1=2.7294 alt_min=0.0000 | KL_pf_t1=0.026550 KL_t1_pf=0.030327 JS=0.006869 max_d=2.4641
-[KL-ROW] kl_05_ragged_2573      len=2573 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.0865 gap_t1=0.2495 alt_min=0.0000 | KL_pf_t1=0.110702 KL_t1_pf=0.096217 JS=0.024685 max_d=3.3002
-[KL-ROW] kl_06_dflash2_2588     len=2588 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.4157 gap_t1=2.8997 alt_min=0.0000 | KL_pf_t1=0.099653 KL_t1_pf=0.091277 JS=0.021258 max_d=4.6792
-[KL-ROW] kl_07_loop_2604        len=2604 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.3383 gap_t1=2.2636 alt_min=0.0000 | KL_pf_t1=0.096320 KL_t1_pf=0.064880 JS=0.018777 max_d=3.1375
-[KL-ROW] kl_08_arena_2619       len=2619 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.8181 gap_t1=3.8390 alt_min=0.0000 | KL_pf_t1=0.026567 KL_t1_pf=0.028565 JS=0.006321 max_d=3.8854
-[KL-ROW] kl_09_sched_2633       len=2633 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.6940 gap_t1=3.3978 alt_min=0.0000 | KL_pf_t1=0.016529 KL_t1_pf=0.025079 JS=0.004560 max_d=3.3608
-[KL-ROW] kl_10_gguf_2647        len=2647 | tok=   760 vs    760 (MATCH   ) | gap_pf=5.4484 gap_t1=6.3256 alt_min=0.0000 | KL_pf_t1=0.006894 KL_t1_pf=0.004276 JS=0.001261 max_d=4.1577
-[KL-ROW] kl_11_eng2gpu_2661     len=2661 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.9112 gap_t1=2.5011 alt_min=0.0000 | KL_pf_t1=0.025622 KL_t1_pf=0.023033 JS=0.005991 max_d=2.4544
-[KL-ROW] kl_12_eng1gpu_2675     len=2675 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.4537 gap_t1=2.1988 alt_min=0.0000 | KL_pf_t1=0.126376 KL_t1_pf=0.337786 JS=0.040391 max_d=4.1004
-[KL-ROW] kl_13_batch_2689       len=2689 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.3877 gap_t1=2.6730 alt_min=0.0000 | KL_pf_t1=0.108805 KL_t1_pf=0.103624 JS=0.023958 max_d=4.7340
-[KL-ROW] kl_14_hosttest_2703    len=2703 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.4881 gap_t1=2.7272 alt_min=0.0000 | KL_pf_t1=0.232691 KL_t1_pf=0.256076 JS=0.051415 max_d=5.2411
-[KL-ROW] kl_15_gpuvfy_2717      len=2717 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.8662 gap_t1=1.0735 alt_min=0.0000 | KL_pf_t1=0.155744 KL_t1_pf=0.225251 JS=0.043872 max_d=3.5771
-[KL-ROW] kl_16_pytests_2535     len=2535 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.3630 gap_t1=0.3575 alt_min=0.0000 | KL_pf_t1=0.204453 KL_t1_pf=0.176649 JS=0.044522 max_d=4.9539
-[KL-ROW] kl_17_json_2591        len=2591 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.4655 gap_t1=1.6927 alt_min=0.0000 | KL_pf_t1=0.077408 KL_t1_pf=0.074988 JS=0.018385 max_d=2.9233
-[KL-ROW] real_cpp_2560          len=2560 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.6416 gap_t1=2.2337 alt_min=0.0000 | KL_pf_t1=0.124497 KL_t1_pf=0.142822 JS=0.030623 max_d=5.0952
-[KL-ROW] real_prose_2563        len=2563 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.2501 gap_t1=0.9108 alt_min=0.0000 | KL_pf_t1=0.359827 KL_t1_pf=0.217079 JS=0.059700 max_d=4.5993
-[KL-ROW] real_python_2601       len=2601 | tok=   760 vs      7 (FLIP    ) | gap_pf=1.6011 gap_t1=0.7707 alt_min=0.7707 | KL_pf_t1=0.766480 KL_t1_pf=1.606196 JS=0.200323 max_d=4.8574
+[KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.3073 gap_t1=1.0715 alt_min=0.0000 | KL_pf_t1=0.023863 KL_t1_pf=0.021782 JS=0.005612 max_d=2.4056
+[KL-ROW] kl_02_kvcache_2527     len=2527 | tok=  1596 vs    760 (FLIP    ) | gap_pf=2.5542 gap_t1=0.6232 alt_min=0.6232 | KL_pf_t1=0.742683 KL_t1_pf=0.955449 JS=0.189386 max_d=4.3465
+[KL-ROW] kl_03_quantsoa_2541    len=2541 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.9973 gap_t1=2.9818 alt_min=0.0000 | KL_pf_t1=0.181318 KL_t1_pf=0.140331 JS=0.037957 max_d=3.9163
+[KL-ROW] kl_04_tc_gemm_2555     len=2555 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.8470 gap_t1=2.2371 alt_min=0.0000 | KL_pf_t1=0.063555 KL_t1_pf=0.053221 JS=0.014278 max_d=2.7697
+[KL-ROW] kl_05_ragged_2573      len=2573 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.0481 gap_t1=0.9795 alt_min=0.0000 | KL_pf_t1=0.041581 KL_t1_pf=0.037216 JS=0.009503 max_d=3.7193
+[KL-ROW] kl_06_dflash2_2588     len=2588 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.5665 gap_t1=2.5245 alt_min=0.0000 | KL_pf_t1=0.014114 KL_t1_pf=0.015371 JS=0.003593 max_d=3.1508
+[KL-ROW] kl_07_loop_2604        len=2604 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.0492 gap_t1=2.3036 alt_min=0.0000 | KL_pf_t1=0.069738 KL_t1_pf=0.111388 JS=0.020456 max_d=3.2160
+[KL-ROW] kl_08_arena_2619       len=2619 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.0406 gap_t1=3.9143 alt_min=0.0000 | KL_pf_t1=0.028239 KL_t1_pf=0.023193 JS=0.005771 max_d=3.9467
+[KL-ROW] kl_09_sched_2633       len=2633 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.9843 gap_t1=4.5398 alt_min=0.0000 | KL_pf_t1=0.006888 KL_t1_pf=0.007424 JS=0.001745 max_d=2.5010
+[KL-ROW] kl_10_gguf_2647        len=2647 | tok=   760 vs    760 (MATCH   ) | gap_pf=5.2333 gap_t1=5.1439 alt_min=0.0000 | KL_pf_t1=0.005131 KL_t1_pf=0.004382 JS=0.001112 max_d=3.6281
+[KL-ROW] kl_11_eng2gpu_2661     len=2661 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.9913 gap_t1=2.0477 alt_min=0.0000 | KL_pf_t1=0.029188 KL_t1_pf=0.036911 JS=0.008015 max_d=2.7152
+[KL-ROW] kl_12_eng1gpu_2675     len=2675 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.6749 gap_t1=4.1847 alt_min=0.0000 | KL_pf_t1=0.005829 KL_t1_pf=0.007592 JS=0.001599 max_d=3.2742
+[KL-ROW] kl_13_batch_2689       len=2689 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.7785 gap_t1=0.1249 alt_min=0.0000 | KL_pf_t1=0.325540 KL_t1_pf=0.318747 JS=0.071756 max_d=5.9658
+[KL-ROW] kl_14_hosttest_2703    len=2703 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.3138 gap_t1=1.6511 alt_min=0.0000 | KL_pf_t1=0.332963 KL_t1_pf=0.230012 JS=0.059963 max_d=4.9641
+[KL-ROW] kl_15_gpuvfy_2717      len=2717 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.6484 gap_t1=0.6820 alt_min=0.0000 | KL_pf_t1=0.472367 KL_t1_pf=0.714304 JS=0.128462 max_d=4.7218
+[KL-ROW] kl_16_pytests_2535     len=2535 | tok=   760 vs   1596 (NEAR-TIE) | gap_pf=0.7287 gap_t1=0.0576 alt_min=0.0576 | KL_pf_t1=0.401855 KL_t1_pf=0.213898 JS=0.058434 max_d=7.5028
+[KL-ROW] kl_17_json_2591        len=2591 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.6801 gap_t1=1.4615 alt_min=0.0000 | KL_pf_t1=0.130005 KL_t1_pf=0.163819 JS=0.035288 max_d=2.4763
+[KL-ROW] real_cpp_2560          len=2560 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.6338 gap_t1=1.7597 alt_min=0.0000 | KL_pf_t1=0.155101 KL_t1_pf=0.125932 JS=0.033760 max_d=3.6825
+[KL-ROW] real_prose_2563        len=2563 | tok=  1596 vs   1596 (MATCH   ) | gap_pf=0.7827 gap_t1=1.1454 alt_min=0.0000 | KL_pf_t1=0.068044 KL_t1_pf=0.079292 JS=0.017757 max_d=2.9278
+[KL-ROW] real_python_2601       len=2601 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.9196 gap_t1=0.8807 alt_min=0.0000 | KL_pf_t1=0.209386 KL_t1_pf=0.243327 JS=0.053442 max_d=3.6594
 
 === KL SWEEP SUMMARY (1gpu / UD-IQ4_XS, f32_router=0, f32_allreduce=0, N=20) ===
-[KL-STAT] Top-1 match  | 19/20 (95.0%) | near_ties=0 | confident_flips=1 (5.0%)
-[KL-STAT] KL(pf||t1)   | mean=0.151709 median=0.110702 p95=0.359827 max=0.766480
-[KL-STAT] KL(t1||pf)   | mean=0.208451 median=0.103624 p95=0.369232 max=1.606196
-[KL-STAT] JS(pf,t1)    | mean=0.036324 median=0.024685 p95=0.059700 max=0.200323
-[KL-STAT] max_d_logit  | mean=4.122967 median=4.157727 p95=5.241062 max=6.137789
+[KL-STAT] Top-1 match  | 18/20 (90.0%) | near_ties=1 | confident_flips=1 (5.0%)
+[KL-STAT] KL(pf||t1)   | mean=0.165369 median=0.069738 p95=0.472367 max=0.742683
+[KL-STAT] KL(t1||pf)   | mean=0.175180 median=0.111388 p95=0.714304 max=0.955449
+[KL-STAT] JS(pf,t1)    | mean=0.037894 median=0.020456 p95=0.128462 max=0.189386
+[KL-STAT] max_d_logit  | mean=3.774495 median=3.659440 p95=5.965837 max=7.502818
 [KL-GATE] budget(top1>=85%, mean_KL<=0.30, mean_JS<=0.06) -> PASS
 [EXIT=0] 1gpu_UD-IQ4_XS_f32_router=0
 
 ########################################################################
 # SWEEP: 1gpu_UD-IQ4_XS_f32_router=1
 ########################################################################
-[silex-1gpu] Loaded UD-IQ4_XS EP=1/TP=1 on GPU1 in 15.81 s | weights=19.79 GiB, free=3.28 GiB | q6k_lm=1 q6k_hc=0
+[silex-1gpu] Loaded UD-IQ4_XS EP=1/TP=1 on GPU1 (dense_q41=0x15) in 12.38 s | weights=19.36 GiB, free=3.71 GiB | q6k_lm=1 q6k_hc=0
 [silex-1gpu] Captured CUDA Graphs on GPU1 (T=1 + T=2..8 greedy/stoch + T=16 verify + commit[1..8], 40L, ZERO AllReduce!)
 ========================================================================
-[KL-SWEEP-HEADER] engine=1gpu quant=UD-IQ4_XS git_commit=7f110ce git_dirty=0 utc=2026-12-11T06:16:04Z
-[KL-SWEEP-HEADER] chunk_size=64 moe_hw16=1 f32_router=1 f32_allreduce=0 prompts=20
+[KL-SWEEP-HEADER] engine=1gpu quant=UD-IQ4_XS git_commit=3b7f464 git_dirty=0 utc=2026-12-11T20:48:59Z
+[KL-SWEEP-HEADER] chunk_size=2048 moe_hw16=1 f32_router=1 f32_allreduce=0 prompts=20
 ========================================================================
-[KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.9718 gap_t1=0.5421 alt_min=0.0000 | KL_pf_t1=0.105181 KL_t1_pf=0.126549 JS=0.026832 max_d=4.3485
-[KL-ROW] kl_02_kvcache_2527     len=2527 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.0851 gap_t1=2.1582 alt_min=0.0000 | KL_pf_t1=0.153026 KL_t1_pf=0.264953 JS=0.043151 max_d=3.5560
-[KL-ROW] kl_03_quantsoa_2541    len=2541 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.5114 gap_t1=2.5058 alt_min=0.0000 | KL_pf_t1=0.115465 KL_t1_pf=0.094106 JS=0.023893 max_d=3.4517
-[KL-ROW] kl_04_tc_gemm_2555     len=2555 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.7335 gap_t1=2.8097 alt_min=0.0000 | KL_pf_t1=0.090990 KL_t1_pf=0.063901 JS=0.018106 max_d=4.4324
-[KL-ROW] kl_05_ragged_2573      len=2573 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.6587 gap_t1=1.6717 alt_min=0.0000 | KL_pf_t1=0.131344 KL_t1_pf=0.115817 JS=0.029789 max_d=3.0632
-[KL-ROW] kl_06_dflash2_2588     len=2588 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.9705 gap_t1=2.9060 alt_min=0.0000 | KL_pf_t1=0.064593 KL_t1_pf=0.052993 JS=0.014182 max_d=4.1852
-[KL-ROW] kl_07_loop_2604        len=2604 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.5708 gap_t1=2.1779 alt_min=0.0000 | KL_pf_t1=0.037008 KL_t1_pf=0.051175 JS=0.010262 max_d=3.2104
-[KL-ROW] kl_08_arena_2619       len=2619 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.5696 gap_t1=4.1497 alt_min=0.0000 | KL_pf_t1=0.012587 KL_t1_pf=0.020527 JS=0.003606 max_d=4.0256
-[KL-ROW] kl_09_sched_2633       len=2633 | tok=   760 vs    760 (MATCH   ) | gap_pf=5.2411 gap_t1=4.2658 alt_min=0.0000 | KL_pf_t1=0.012867 KL_t1_pf=0.020126 JS=0.003792 max_d=3.4149
-[KL-ROW] kl_10_gguf_2647        len=2647 | tok=   760 vs    760 (MATCH   ) | gap_pf=6.2209 gap_t1=4.6387 alt_min=0.0000 | KL_pf_t1=0.007295 KL_t1_pf=0.010811 JS=0.002034 max_d=5.4007
-[KL-ROW] kl_11_eng2gpu_2661     len=2661 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.2960 gap_t1=2.6822 alt_min=0.0000 | KL_pf_t1=0.142604 KL_t1_pf=0.141838 JS=0.030846 max_d=5.1229
-[KL-ROW] kl_12_eng1gpu_2675     len=2675 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.4753 gap_t1=3.0013 alt_min=0.0000 | KL_pf_t1=0.032080 KL_t1_pf=0.031283 JS=0.007561 max_d=3.4451
-[KL-ROW] kl_13_batch_2689       len=2689 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.5784 gap_t1=2.8539 alt_min=0.0000 | KL_pf_t1=0.252575 KL_t1_pf=0.167087 JS=0.046570 max_d=4.5140
-[KL-ROW] kl_14_hosttest_2703    len=2703 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.1390 gap_t1=0.2817 alt_min=0.0000 | KL_pf_t1=0.537444 KL_t1_pf=0.749527 JS=0.141479 max_d=4.9631
-[KL-ROW] kl_15_gpuvfy_2717      len=2717 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.9798 gap_t1=2.6815 alt_min=0.0000 | KL_pf_t1=0.273526 KL_t1_pf=0.178537 JS=0.051181 max_d=5.2038
-[KL-ROW] kl_16_pytests_2535     len=2535 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.4378 gap_t1=1.7162 alt_min=0.0000 | KL_pf_t1=0.403404 KL_t1_pf=0.299004 JS=0.079543 max_d=4.2221
-[KL-ROW] kl_17_json_2591        len=2591 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.1778 gap_t1=1.9246 alt_min=0.0000 | KL_pf_t1=0.077315 KL_t1_pf=0.067254 JS=0.017650 max_d=2.1344
-[KL-ROW] real_cpp_2560          len=2560 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.1840 gap_t1=2.3868 alt_min=0.0000 | KL_pf_t1=0.242276 KL_t1_pf=0.205297 JS=0.052954 max_d=2.8804
-[KL-ROW] real_prose_2563        len=2563 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.5891 gap_t1=1.3037 alt_min=0.0000 | KL_pf_t1=0.194160 KL_t1_pf=0.163597 JS=0.040774 max_d=5.1560
-[KL-ROW] real_python_2601       len=2601 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.4133 gap_t1=0.3726 alt_min=0.0000 | KL_pf_t1=0.629806 KL_t1_pf=1.061683 JS=0.146009 max_d=5.6733
+[KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.2833 gap_t1=0.9551 alt_min=0.0000 | KL_pf_t1=0.114169 KL_t1_pf=0.058273 JS=0.016616 max_d=5.3664
+[KL-ROW] kl_02_kvcache_2527     len=2527 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.8436 gap_t1=1.5651 alt_min=0.0000 | KL_pf_t1=0.030294 KL_t1_pf=0.037443 JS=0.008086 max_d=3.6550
+[KL-ROW] kl_03_quantsoa_2541    len=2541 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.4266 gap_t1=2.7903 alt_min=0.0000 | KL_pf_t1=0.084649 KL_t1_pf=0.063954 JS=0.017498 max_d=3.8056
+[KL-ROW] kl_04_tc_gemm_2555     len=2555 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.0679 gap_t1=2.3488 alt_min=0.0000 | KL_pf_t1=0.056056 KL_t1_pf=0.045276 JS=0.012227 max_d=2.4253
+[KL-ROW] kl_05_ragged_2573      len=2573 | tok=   760 vs   9764 (NEAR-TIE) | gap_pf=0.7945 gap_t1=0.1007 alt_min=0.1007 | KL_pf_t1=0.095809 KL_t1_pf=0.102964 JS=0.024337 max_d=2.3774
+[KL-ROW] kl_06_dflash2_2588     len=2588 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.5367 gap_t1=2.5411 alt_min=0.0000 | KL_pf_t1=0.016921 KL_t1_pf=0.017154 JS=0.004087 max_d=2.9651
+[KL-ROW] kl_07_loop_2604        len=2604 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.0470 gap_t1=2.8868 alt_min=0.0000 | KL_pf_t1=0.048134 KL_t1_pf=0.053282 JS=0.011910 max_d=3.1684
+[KL-ROW] kl_08_arena_2619       len=2619 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.6160 gap_t1=4.3255 alt_min=0.0000 | KL_pf_t1=0.012720 KL_t1_pf=0.012087 JS=0.002808 max_d=4.2579
+[KL-ROW] kl_09_sched_2633       len=2633 | tok=   760 vs    760 (MATCH   ) | gap_pf=5.1847 gap_t1=3.5530 alt_min=0.0000 | KL_pf_t1=0.046153 KL_t1_pf=0.100547 JS=0.014391 max_d=3.0208
+[KL-ROW] kl_10_gguf_2647        len=2647 | tok=   760 vs    760 (MATCH   ) | gap_pf=5.9718 gap_t1=5.2576 alt_min=0.0000 | KL_pf_t1=0.004531 KL_t1_pf=0.005035 JS=0.001136 max_d=4.2457
+[KL-ROW] kl_11_eng2gpu_2661     len=2661 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.2515 gap_t1=2.8574 alt_min=0.0000 | KL_pf_t1=0.049981 KL_t1_pf=0.039839 JS=0.010772 max_d=2.9102
+[KL-ROW] kl_12_eng1gpu_2675     len=2675 | tok=   760 vs    760 (MATCH   ) | gap_pf=5.2311 gap_t1=3.5354 alt_min=0.0000 | KL_pf_t1=0.024804 KL_t1_pf=0.043022 JS=0.007523 max_d=3.3083
+[KL-ROW] kl_13_batch_2689       len=2689 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.9157 gap_t1=3.2899 alt_min=0.0000 | KL_pf_t1=0.201788 KL_t1_pf=0.122204 JS=0.035177 max_d=4.7366
+[KL-ROW] kl_14_hosttest_2703    len=2703 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.9664 gap_t1=0.4110 alt_min=0.0000 | KL_pf_t1=0.192416 KL_t1_pf=0.170416 JS=0.042668 max_d=3.9938
+[KL-ROW] kl_15_gpuvfy_2717      len=2717 | tok=   760 vs     16 (FLIP    ) | gap_pf=1.6349 gap_t1=0.4773 alt_min=0.4773 | KL_pf_t1=0.440404 KL_t1_pf=0.523380 JS=0.112144 max_d=4.8400
+[KL-ROW] kl_16_pytests_2535     len=2535 | tok=  1596 vs    760 (FLIP    ) | gap_pf=0.1996 gap_t1=1.7360 alt_min=0.1996 | KL_pf_t1=0.620680 KL_t1_pf=0.743870 JS=0.139485 max_d=7.0751
+[KL-ROW] kl_17_json_2591        len=2591 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.0909 gap_t1=2.1397 alt_min=0.0000 | KL_pf_t1=0.157807 KL_t1_pf=0.141439 JS=0.034878 max_d=3.4088
+[KL-ROW] real_cpp_2560          len=2560 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.6763 gap_t1=0.7794 alt_min=0.0000 | KL_pf_t1=0.203125 KL_t1_pf=0.231599 JS=0.052267 max_d=3.9114
+[KL-ROW] real_prose_2563        len=2563 | tok=  1596 vs   1596 (MATCH   ) | gap_pf=1.2684 gap_t1=0.4460 alt_min=0.0000 | KL_pf_t1=0.253364 KL_t1_pf=0.363823 JS=0.070485 max_d=4.1414
+[KL-ROW] real_python_2601       len=2601 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.6940 gap_t1=0.2442 alt_min=0.0000 | KL_pf_t1=0.296618 KL_t1_pf=0.264218 JS=0.064208 max_d=4.1478
 
 === KL SWEEP SUMMARY (1gpu / UD-IQ4_XS, f32_router=1, f32_allreduce=0, N=20) ===
-[KL-STAT] Top-1 match  | 20/20 (100.0%) | near_ties=0 | confident_flips=0 (0.0%)
-[KL-STAT] KL(pf||t1)   | mean=0.175777 median=0.131344 p95=0.537444 max=0.629806
-[KL-STAT] KL(t1||pf)   | mean=0.194303 median=0.126549 p95=0.749527 max=1.061683
-[KL-STAT] JS(pf,t1)    | mean=0.039511 median=0.029789 p95=0.141479 max=0.146009
-[KL-STAT] max_d_logit  | mean=4.120181 median=4.222126 p95=5.400713 max=5.673331
+[KL-STAT] Top-1 match  | 17/20 (85.0%) | near_ties=1 | confident_flips=2 (10.0%)
+[KL-STAT] KL(pf||t1)   | mean=0.147521 median=0.095809 p95=0.440404 max=0.620680
+[KL-STAT] KL(t1||pf)   | mean=0.156991 median=0.100547 p95=0.523380 max=0.743870
+[KL-STAT] JS(pf,t1)    | mean=0.034135 median=0.017498 p95=0.112144 max=0.139485
+[KL-STAT] max_d_logit  | mean=3.888048 median=3.911381 p95=5.366442 max=7.075118
 [KL-GATE] budget(top1>=85%, mean_KL<=0.30, mean_JS<=0.06) -> PASS
 [EXIT=0] 1gpu_UD-IQ4_XS_f32_router=1
+
+########################################################################
+# SWEEP: 2gpu_NVFP4_f32_router=0
+########################################################################
+[silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
+[silex] Loaded NVFP4+FP8 SOA TP=2/EP=2 (dense_q41=0x15, q6k_lm=1, ple=Q8_0, 212/256 experts, 212 shared [0..212)) in 15.92 s | GPU0=15.18/19.25 GiB clean, GPU1=18.09/22.56 GiB clean
+[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=2048 TC prefill + commit[1..8], 40L)
+========================================================================
+[KL-SWEEP-HEADER] engine=2gpu quant=NVFP4 git_commit=3b7f464 git_dirty=0 utc=2026-12-11T20:54:02Z
+[KL-SWEEP-HEADER] chunk_size=2048 moe_hw16=1 f32_router=0 f32_allreduce=0 prompts=20
+========================================================================
+[KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.2482 gap_t1=2.7382 alt_min=0.0000 | KL_pf_t1=0.293513 KL_t1_pf=0.183949 JS=0.052961 max_d=3.1514
+[KL-ROW] kl_02_kvcache_2527     len=2527 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.8454 gap_t1=1.9890 alt_min=0.0000 | KL_pf_t1=0.195018 KL_t1_pf=0.158889 JS=0.041988 max_d=5.1989
+[KL-ROW] kl_03_quantsoa_2541    len=2541 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.5510 gap_t1=1.5826 alt_min=0.0000 | KL_pf_t1=0.136858 KL_t1_pf=0.131824 JS=0.032341 max_d=3.3940
+[KL-ROW] kl_04_tc_gemm_2555     len=2555 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.5526 gap_t1=2.1820 alt_min=0.0000 | KL_pf_t1=0.056029 KL_t1_pf=0.062791 JS=0.013651 max_d=3.7731
+[KL-ROW] kl_05_ragged_2573      len=2573 | tok=  9764 vs   9764 (MATCH   ) | gap_pf=0.4457 gap_t1=0.4887 alt_min=0.0000 | KL_pf_t1=0.051264 KL_t1_pf=0.048579 JS=0.011771 max_d=3.3385
+[KL-ROW] kl_06_dflash2_2588     len=2588 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.2219 gap_t1=2.6482 alt_min=0.0000 | KL_pf_t1=0.115540 KL_t1_pf=0.072952 JS=0.019671 max_d=3.7073
+[KL-ROW] kl_07_loop_2604        len=2604 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.6237 gap_t1=3.8179 alt_min=0.0000 | KL_pf_t1=0.372481 KL_t1_pf=0.245318 JS=0.070270 max_d=3.5338
+[KL-ROW] kl_08_arena_2619       len=2619 | tok=   760 vs    760 (MATCH   ) | gap_pf=5.2025 gap_t1=4.8931 alt_min=0.0000 | KL_pf_t1=0.009109 KL_t1_pf=0.010878 JS=0.002299 max_d=3.4562
+[KL-ROW] kl_09_sched_2633       len=2633 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.1250 gap_t1=4.2174 alt_min=0.0000 | KL_pf_t1=0.193136 KL_t1_pf=0.095285 JS=0.029569 max_d=4.5561
+[KL-ROW] kl_10_gguf_2647        len=2647 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.1690 gap_t1=4.6905 alt_min=0.0000 | KL_pf_t1=0.011389 KL_t1_pf=0.008371 JS=0.002323 max_d=4.7335
+[KL-ROW] kl_11_eng2gpu_2661     len=2661 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.4216 gap_t1=2.7147 alt_min=0.0000 | KL_pf_t1=0.091086 KL_t1_pf=0.066205 JS=0.018288 max_d=4.0170
+[KL-ROW] kl_12_eng1gpu_2675     len=2675 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.7484 gap_t1=4.9012 alt_min=0.0000 | KL_pf_t1=0.014651 KL_t1_pf=0.008881 JS=0.002621 max_d=4.1394
+[KL-ROW] kl_13_batch_2689       len=2689 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.4380 gap_t1=1.6069 alt_min=0.0000 | KL_pf_t1=0.180096 KL_t1_pf=0.197218 JS=0.042618 max_d=4.2687
+[KL-ROW] kl_14_hosttest_2703    len=2703 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.6200 gap_t1=2.8338 alt_min=0.0000 | KL_pf_t1=0.107607 KL_t1_pf=0.094084 JS=0.022289 max_d=4.3355
+[KL-ROW] kl_15_gpuvfy_2717      len=2717 | tok=  1596 vs    760 (FLIP    ) | gap_pf=0.0921 gap_t1=1.5507 alt_min=0.0921 | KL_pf_t1=0.308709 KL_t1_pf=0.269283 JS=0.069548 max_d=3.7265
+[KL-ROW] kl_16_pytests_2535     len=2535 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.6563 gap_t1=1.4049 alt_min=0.0000 | KL_pf_t1=0.293598 KL_t1_pf=0.254768 JS=0.062184 max_d=4.5217
+[KL-ROW] kl_17_json_2591        len=2591 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.0871 gap_t1=2.7278 alt_min=0.0000 | KL_pf_t1=0.127543 KL_t1_pf=0.099830 JS=0.027358 max_d=3.3381
+[KL-ROW] real_cpp_2560          len=2560 | tok=  1596 vs    760 (FLIP    ) | gap_pf=0.0793 gap_t1=1.6963 alt_min=0.0793 | KL_pf_t1=0.335703 KL_t1_pf=0.285817 JS=0.073945 max_d=2.9483
+[KL-ROW] real_prose_2563        len=2563 | tok=   760 vs   1596 (NEAR-TIE) | gap_pf=0.2758 gap_t1=0.4134 alt_min=0.4134 | KL_pf_t1=0.186210 KL_t1_pf=0.183924 JS=0.044717 max_d=3.5407
+[KL-ROW] real_python_2601       len=2601 | tok=  9764 vs   9764 (MATCH   ) | gap_pf=0.4137 gap_t1=0.0376 alt_min=0.0000 | KL_pf_t1=0.145051 KL_t1_pf=0.140738 JS=0.033250 max_d=3.3196
+
+=== KL SWEEP SUMMARY (2gpu / NVFP4, f32_router=0, f32_allreduce=0, N=20) ===
+[KL-STAT] Top-1 match  | 17/20 (85.0%) | near_ties=1 | confident_flips=2 (10.0%)
+[KL-STAT] KL(pf||t1)   | mean=0.161230 median=0.145051 p95=0.335703 max=0.372481
+[KL-STAT] KL(t1||pf)   | mean=0.130979 median=0.131824 p95=0.269283 max=0.285817
+[KL-STAT] JS(pf,t1)    | mean=0.033683 median=0.032341 p95=0.070270 max=0.073945
+[KL-STAT] max_d_logit  | mean=3.849921 median=3.726519 p95=4.733510 max=5.198949
+[KL-GATE] budget(top1>=85%, mean_KL<=0.30, mean_JS<=0.06) -> PASS
+[EXIT=0] 2gpu_NVFP4_f32_router=0
+
+########################################################################
+# SWEEP: 1gpu_NVFP4_f32_router=0
+########################################################################
+[silex-1gpu] Loaded NVFP4+FP8 EP=1/TP=1 on GPU1 (dense_q41=0x15, q6k_lm=1, ple=Q8_0) in 13.43 s | weights=18.74 GiB, free=4.33 GiB
+[silex-1gpu] Captured CUDA Graphs on GPU1 (T=1 + T=2..8 greedy/stoch + T=16 verify + commit[1..8], 40L, ZERO AllReduce!)
+========================================================================
+[KL-SWEEP-HEADER] engine=1gpu quant=NVFP4 git_commit=3b7f464 git_dirty=0 utc=2026-12-11T20:59:00Z
+[KL-SWEEP-HEADER] chunk_size=2048 moe_hw16=1 f32_router=0 f32_allreduce=0 prompts=20
+========================================================================
+[KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.1079 gap_t1=2.3057 alt_min=0.0000 | KL_pf_t1=0.210407 KL_t1_pf=0.156765 JS=0.043337 max_d=3.9686
+[KL-ROW] kl_02_kvcache_2527     len=2527 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.7089 gap_t1=1.0451 alt_min=0.0000 | KL_pf_t1=0.156480 KL_t1_pf=0.180445 JS=0.038983 max_d=5.3876
+[KL-ROW] kl_03_quantsoa_2541    len=2541 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.3209 gap_t1=1.9949 alt_min=0.0000 | KL_pf_t1=0.151260 KL_t1_pf=0.117929 JS=0.031809 max_d=3.8116
+[KL-ROW] kl_04_tc_gemm_2555     len=2555 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.4952 gap_t1=2.2967 alt_min=0.0000 | KL_pf_t1=0.042615 KL_t1_pf=0.045182 JS=0.010400 max_d=3.1566
+[KL-ROW] kl_05_ragged_2573      len=2573 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.2767 gap_t1=0.1443 alt_min=0.0000 | KL_pf_t1=0.171073 KL_t1_pf=0.144549 JS=0.038345 max_d=2.5892
+[KL-ROW] kl_06_dflash2_2588     len=2588 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.7831 gap_t1=2.3353 alt_min=0.0000 | KL_pf_t1=0.027595 KL_t1_pf=0.041518 JS=0.007357 max_d=3.6655
+[KL-ROW] kl_07_loop_2604        len=2604 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.0013 gap_t1=0.4452 alt_min=0.0000 | KL_pf_t1=0.245011 KL_t1_pf=0.313216 JS=0.065661 max_d=2.8132
+[KL-ROW] kl_08_arena_2619       len=2619 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.8657 gap_t1=4.4453 alt_min=0.0000 | KL_pf_t1=0.041223 KL_t1_pf=0.025597 JS=0.007038 max_d=3.2859
+[KL-ROW] kl_09_sched_2633       len=2633 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.1498 gap_t1=4.1422 alt_min=0.0000 | KL_pf_t1=0.126738 KL_t1_pf=0.068032 JS=0.020709 max_d=5.5789
+[KL-ROW] kl_10_gguf_2647        len=2647 | tok=   760 vs    760 (MATCH   ) | gap_pf=3.6302 gap_t1=3.8390 alt_min=0.0000 | KL_pf_t1=0.021139 KL_t1_pf=0.012865 JS=0.003809 max_d=4.1612
+[KL-ROW] kl_11_eng2gpu_2661     len=2661 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.2957 gap_t1=1.3679 alt_min=0.0000 | KL_pf_t1=0.172840 KL_t1_pf=0.144951 JS=0.036777 max_d=3.8154
+[KL-ROW] kl_12_eng1gpu_2675     len=2675 | tok=   760 vs    760 (MATCH   ) | gap_pf=4.7634 gap_t1=4.0894 alt_min=0.0000 | KL_pf_t1=0.044244 KL_t1_pf=0.094725 JS=0.013263 max_d=6.1927
+[KL-ROW] kl_13_batch_2689       len=2689 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.0389 gap_t1=2.2358 alt_min=0.0000 | KL_pf_t1=0.143338 KL_t1_pf=0.125247 JS=0.031535 max_d=4.0425
+[KL-ROW] kl_14_hosttest_2703    len=2703 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.1485 gap_t1=2.4969 alt_min=0.0000 | KL_pf_t1=0.063641 KL_t1_pf=0.068773 JS=0.015751 max_d=3.9762
+[KL-ROW] kl_15_gpuvfy_2717      len=2717 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.3036 gap_t1=0.0106 alt_min=0.0000 | KL_pf_t1=0.049445 KL_t1_pf=0.041468 JS=0.010853 max_d=3.3399
+[KL-ROW] kl_16_pytests_2535     len=2535 | tok=  1919 vs    760 (FLIP    ) | gap_pf=0.6416 gap_t1=1.9203 alt_min=0.6416 | KL_pf_t1=0.834799 KL_t1_pf=0.691222 JS=0.165958 max_d=5.2174
+[KL-ROW] kl_17_json_2591        len=2591 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.0635 gap_t1=2.7365 alt_min=0.0000 | KL_pf_t1=0.117885 KL_t1_pf=0.102958 JS=0.026452 max_d=2.7376
+[KL-ROW] real_cpp_2560          len=2560 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.0314 gap_t1=2.1671 alt_min=0.0000 | KL_pf_t1=0.130168 KL_t1_pf=0.104037 JS=0.027985 max_d=2.6190
+[KL-ROW] real_prose_2563        len=2563 | tok=  1596 vs    760 (NEAR-TIE) | gap_pf=0.8065 gap_t1=0.0212 alt_min=0.1831 | KL_pf_t1=0.178584 KL_t1_pf=0.175252 JS=0.042943 max_d=3.6745
+[KL-ROW] real_python_2601       len=2601 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.3735 gap_t1=0.8854 alt_min=0.0000 | KL_pf_t1=0.225308 KL_t1_pf=0.299289 JS=0.060652 max_d=4.3435
+
+=== KL SWEEP SUMMARY (1gpu / NVFP4, f32_router=0, f32_allreduce=0, N=20) ===
+[KL-STAT] Top-1 match  | 18/20 (90.0%) | near_ties=1 | confident_flips=1 (5.0%)
+[KL-STAT] KL(pf||t1)   | mean=0.157690 median=0.143338 p95=0.245011 max=0.834799
+[KL-STAT] KL(t1||pf)   | mean=0.147701 median=0.117929 p95=0.313216 max=0.691222
+[KL-STAT] JS(pf,t1)    | mean=0.034981 median=0.031535 p95=0.065661 max=0.165958
+[KL-STAT] max_d_logit  | mean=3.918841 median=3.815355 p95=5.578929 max=6.192696
+[KL-GATE] budget(top1>=85%, mean_KL<=0.30, mean_JS<=0.06) -> PASS
+[EXIT=0] 1gpu_NVFP4_f32_router=0

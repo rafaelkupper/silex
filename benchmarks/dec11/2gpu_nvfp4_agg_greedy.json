@@ -1,7 +1,7 @@
 {
   "_meta": {
-    "daemon_git_commit": "unknown",
-    "daemon_git_dirty": true,
+    "daemon_git_commit": "3b7f464",
+    "daemon_git_dirty": false,
     "daemon_config": {
       "ep_g1_wt": 100,
       "ep_shared": 212,
@@ -20,9 +20,9 @@
       "dense_q41_mask": 21
     },
     "daemon_silex_env": {},
-    "client_git_commit": "unknown",
-    "client_git_dirty": null,
-    "timestamp_utc": "2026-12-11T17:06:17Z",
+    "client_git_commit": "3b7f464",
+    "client_git_dirty": false,
+    "timestamp_utc": "2026-12-11T21:55:15Z",
     "model_id": "silex-nvfp4-2gpu",
     "seeded": false,
     "seed": null,
@@ -39,8 +39,8 @@
       "cvec": false,
       "free_mib_gpu0": 2265.9,
       "free_mib_gpu1": 2880.5,
-      "git_commit": "unknown",
-      "git_dirty": true,
+      "git_commit": "3b7f464",
+      "git_dirty": false,
       "config": {
         "ep_g1_wt": 100,
         "ep_shared": 212,
@@ -66,22 +66,22 @@
       "concurrency": 1,
       "repeats": 5,
       "temperature": 0.0,
-      "wall_agg_tok_s": 619.27,
-      "per_user_wall_tok_s": 619.27,
-      "decode_agg_tok_s": 690.62,
-      "per_user_decode_tok_s": 690.62
+      "wall_agg_tok_s": 576.82,
+      "per_user_wall_tok_s": 576.82,
+      "decode_agg_tok_s": 643.87,
+      "per_user_decode_tok_s": 643.87
     },
     "best": {
       "concurrency": 1,
       "ok": 1,
       "distinct": 1,
       "total_tokens": 256,
-      "wall_s": 0.3939,
-      "prefill_sum_s": 0.0416,
-      "wall_agg_tok_s": 649.9,
-      "per_user_wall_tok_s": 649.9,
-      "decode_agg_tok_s": 726.62,
-      "per_user_decode_tok_s": 726.62,
+      "wall_s": 0.4052,
+      "prefill_sum_s": 0.0458,
+      "wall_agg_tok_s": 631.74,
+      "per_user_wall_tok_s": 631.74,
+      "decode_agg_tok_s": 712.27,
+      "per_user_decode_tok_s": 712.27,
       "modes": [
         "spec"
       ]
@@ -92,12 +92,12 @@
         "ok": 1,
         "distinct": 1,
         "total_tokens": 256,
-        "wall_s": 0.4145,
-        "prefill_sum_s": 0.0457,
-        "wall_agg_tok_s": 617.55,
-        "per_user_wall_tok_s": 617.55,
-        "decode_agg_tok_s": 694.07,
-        "per_user_decode_tok_s": 694.07,
+        "wall_s": 0.4052,
+        "prefill_sum_s": 0.0458,
+        "wall_agg_tok_s": 631.74,
+        "per_user_wall_tok_s": 631.74,
+        "decode_agg_tok_s": 712.27,
+        "per_user_decode_tok_s": 712.27,
         "modes": [
           "spec"
         ]
@@ -107,12 +107,12 @@
         "ok": 1,
         "distinct": 1,
         "total_tokens": 256,
-        "wall_s": 0.4802,
-        "prefill_sum_s": 0.0418,
-        "wall_agg_tok_s": 533.13,
-        "per_user_wall_tok_s": 533.13,
-        "decode_agg_tok_s": 584.02,
-        "per_user_decode_tok_s": 584.02,
+        "wall_s": 0.514,
+        "prefill_sum_s": 0.0459,
+        "wall_agg_tok_s": 498.04,
+        "per_user_wall_tok_s": 498.04,
+        "decode_agg_tok_s": 546.83,
+        "per_user_decode_tok_s": 546.83,
         "modes": [
           "spec"
         ]
@@ -122,12 +122,12 @@
         "ok": 1,
         "distinct": 1,
         "total_tokens": 256,
-        "wall_s": 0.3957,
-        "prefill_sum_s": 0.0417,
-        "wall_agg_tok_s": 646.97,
-        "per_user_wall_tok_s": 646.97,
-        "decode_agg_tok_s": 723.11,
-        "per_user_decode_tok_s": 723.11,
+        "wall_s": 0.4382,
+        "prefill_sum_s": 0.0458,
+        "wall_agg_tok_s": 584.23,
+        "per_user_wall_tok_s": 584.23,
+        "decode_agg_tok_s": 652.39,
+        "per_user_decode_tok_s": 652.39,
         "modes": [
           "spec"
         ]
@@ -137,12 +137,12 @@
         "ok": 1,
         "distinct": 1,
         "total_tokens": 256,
-        "wall_s": 0.3946,
-        "prefill_sum_s": 0.0416,
-        "wall_agg_tok_s": 648.8,
-        "per_user_wall_tok_s": 648.8,
-        "decode_agg_tok_s": 725.28,
-        "per_user_decode_tok_s": 725.28,
+        "wall_s": 0.4697,
+        "prefill_sum_s": 0.0458,
+        "wall_agg_tok_s": 545.03,
+        "per_user_wall_tok_s": 545.03,
+        "decode_agg_tok_s": 603.96,
+        "per_user_decode_tok_s": 603.96,
         "modes": [
           "spec"
         ]
@@ -152,12 +152,12 @@
         "ok": 1,
         "distinct": 1,
         "total_tokens": 256,
-        "wall_s": 0.3939,
-        "prefill_sum_s": 0.0416,
-        "wall_agg_tok_s": 649.9,
-        "per_user_wall_tok_s": 649.9,
-        "decode_agg_tok_s": 726.62,
-        "per_user_decode_tok_s": 726.62,
+        "wall_s": 0.4096,
+        "prefill_sum_s": 0.0459,
+        "wall_agg_tok_s": 625.07,
+        "per_user_wall_tok_s": 625.07,
+        "decode_agg_tok_s": 703.92,
+        "per_user_decode_tok_s": 703.92,
         "modes": [
           "spec"
         ]
@@ -169,22 +169,22 @@
       "concurrency": 8,
       "repeats": 5,
       "temperature": 0.0,
-      "wall_agg_tok_s": 785.43,
-      "per_user_wall_tok_s": 98.18,
-      "decode_agg_tok_s": 903.15,
-      "per_user_decode_tok_s": 112.89
+      "wall_agg_tok_s": 799.89,
+      "per_user_wall_tok_s": 99.99,
+      "decode_agg_tok_s": 924.79,
+      "per_user_decode_tok_s": 115.6
     },
     "best": {
       "concurrency": 8,
       "ok": 8,
       "distinct": 8,
       "total_tokens": 2048,
-      "wall_s": 2.5928,
-      "prefill_sum_s": 0.3271,
-      "wall_agg_tok_s": 789.88,
-      "per_user_wall_tok_s": 98.74,
-      "decode_agg_tok_s": 903.94,
-      "per_user_decode_tok_s": 112.99,
+      "wall_s": 2.5549,
+      "prefill_sum_s": 0.3433,
+      "wall_agg_tok_s": 801.6,
+      "per_user_wall_tok_s": 100.2,
+      "decode_agg_tok_s": 926.04,
+      "per_user_decode_tok_s": 115.75,
       "modes": [
         "ragged"
       ]
@@ -195,12 +195,12 @@
         "ok": 8,
         "distinct": 8,
         "total_tokens": 2048,
-        "wall_s": 2.5928,
-        "prefill_sum_s": 0.3271,
-        "wall_agg_tok_s": 789.88,
-        "per_user_wall_tok_s": 98.74,
-        "decode_agg_tok_s": 903.94,
-        "per_user_decode_tok_s": 112.99,
+        "wall_s": 2.5642,
+        "prefill_sum_s": 0.3476,
+        "wall_agg_tok_s": 798.69,
+        "per_user_wall_tok_s": 99.84,
+        "decode_agg_tok_s": 923.95,
+        "per_user_decode_tok_s": 115.49,
         "modes": [
           "ragged"
         ]
@@ -210,12 +210,12 @@
         "ok": 8,
         "distinct": 8,
         "total_tokens": 2048,
-        "wall_s": 2.593,
-        "prefill_sum_s": 0.3281,
-        "wall_agg_tok_s": 789.82,
-        "per_user_wall_tok_s": 98.73,
-        "decode_agg_tok_s": 904.22,
-        "per_user_decode_tok_s": 113.03,
+        "wall_s": 2.5549,
+        "prefill_sum_s": 0.3433,
+        "wall_agg_tok_s": 801.6,
+        "per_user_wall_tok_s": 100.2,
+        "decode_agg_tok_s": 926.04,
+        "per_user_decode_tok_s": 115.75,
         "modes": [
           "ragged"
         ]
@@ -225,12 +225,12 @@
         "ok": 8,
         "distinct": 8,
         "total_tokens": 2048,
-        "wall_s": 2.6181,
-        "prefill_sum_s": 0.3501,
-        "wall_agg_tok_s": 782.24,
-        "per_user_wall_tok_s": 97.78,
-        "decode_agg_tok_s": 903.0,
-        "per_user_decode_tok_s": 112.87,
+        "wall_s": 2.566,
+        "prefill_sum_s": 0.3527,
+        "wall_agg_tok_s": 798.13,
+        "per_user_wall_tok_s": 99.77,
+        "decode_agg_tok_s": 925.31,
+        "per_user_decode_tok_s": 115.66,
         "modes": [
           "ragged"
         ]
@@ -240,12 +240,12 @@
         "ok": 8,
         "distinct": 8,
         "total_tokens": 2048,
-        "wall_s": 2.6139,
+        "wall_s": 2.5605,
         "prefill_sum_s": 0.3446,
-        "wall_agg_tok_s": 783.5,
-        "per_user_wall_tok_s": 97.94,
-        "decode_agg_tok_s": 902.5,
-        "per_user_decode_tok_s": 112.81,
+        "wall_agg_tok_s": 799.85,
+        "per_user_wall_tok_s": 99.98,
+        "decode_agg_tok_s": 924.22,
+        "per_user_decode_tok_s": 115.53,
         "modes": [
           "ragged"
         ]
@@ -255,12 +255,12 @@
         "ok": 8,
         "distinct": 8,
         "total_tokens": 2048,
-        "wall_s": 2.6199,
-        "prefill_sum_s": 0.3496,
-        "wall_agg_tok_s": 781.7,
-        "per_user_wall_tok_s": 97.71,
-        "decode_agg_tok_s": 902.08,
-        "per_user_decode_tok_s": 112.76,
+        "wall_s": 2.5562,
+        "prefill_sum_s": 0.3408,
+        "wall_agg_tok_s": 801.19,
+        "per_user_wall_tok_s": 100.15,
+        "decode_agg_tok_s": 924.44,
+        "per_user_decode_tok_s": 115.55,
         "modes": [
           "ragged"
         ]
@@ -272,22 +272,22 @@
       "concurrency": 16,
       "repeats": 5,
       "temperature": 0.0,
-      "wall_agg_tok_s": 939.67,
-      "per_user_wall_tok_s": 58.73,
-      "decode_agg_tok_s": 1109.03,
-      "per_user_decode_tok_s": 69.31
+      "wall_agg_tok_s": 959.42,
+      "per_user_wall_tok_s": 59.96,
+      "decode_agg_tok_s": 1133.78,
+      "per_user_decode_tok_s": 70.86
     },
     "best": {
       "concurrency": 16,
       "ok": 16,
       "distinct": 16,
       "total_tokens": 4096,
-      "wall_s": 4.3181,
-      "prefill_sum_s": 0.6642,
-      "wall_agg_tok_s": 948.56,
-      "per_user_wall_tok_s": 59.29,
-      "decode_agg_tok_s": 1120.98,
-      "per_user_decode_tok_s": 70.06,
+      "wall_s": 4.2594,
+      "prefill_sum_s": 0.6488,
+      "wall_agg_tok_s": 961.63,
+      "per_user_wall_tok_s": 60.1,
+      "decode_agg_tok_s": 1134.43,
+      "per_user_decode_tok_s": 70.9,
       "modes": [
         "ragged"
       ]
@@ -298,12 +298,12 @@
         "ok": 16,
         "distinct": 16,
         "total_tokens": 4096,
-        "wall_s": 4.3181,
-        "prefill_sum_s": 0.6642,
-        "wall_agg_tok_s": 948.56,
-        "per_user_wall_tok_s": 59.29,
-        "decode_agg_tok_s": 1120.98,
-        "per_user_decode_tok_s": 70.06,
+        "wall_s": 4.2824,
+        "prefill_sum_s": 0.6612,
+        "wall_agg_tok_s": 956.48,
+        "per_user_wall_tok_s": 59.78,
+        "decode_agg_tok_s": 1131.12,
+        "per_user_decode_tok_s": 70.7,
         "modes": [
           "ragged"
         ]
@@ -313,12 +313,12 @@
         "ok": 16,
         "distinct": 16,
         "total_tokens": 4096,
-        "wall_s": 4.4927,
-        "prefill_sum_s": 0.673,
-        "wall_agg_tok_s": 911.7,
-        "per_user_wall_tok_s": 56.98,
-        "decode_agg_tok_s": 1072.33,
-        "per_user_decode_tok_s": 67.02,
+        "wall_s": 4.2737,
+        "prefill_sum_s": 0.6637,
+        "wall_agg_tok_s": 958.42,
+        "per_user_wall_tok_s": 59.9,
+        "decode_agg_tok_s": 1134.61,
+        "per_user_decode_tok_s": 70.91,
         "modes": [
           "ragged"
         ]
@@ -328,12 +328,12 @@
         "ok": 16,
         "distinct": 16,
         "total_tokens": 4096,
-        "wall_s": 4.3206,
-        "prefill_sum_s": 0.6595,
-        "wall_agg_tok_s": 948.01,
-        "per_user_wall_tok_s": 59.25,
-        "decode_agg_tok_s": 1118.78,
-        "per_user_decode_tok_s": 69.92,
+        "wall_s": 4.2596,
+        "prefill_sum_s": 0.6556,
+        "wall_agg_tok_s": 961.59,
+        "per_user_wall_tok_s": 60.1,
+        "decode_agg_tok_s": 1136.52,
+        "per_user_decode_tok_s": 71.03,
         "modes": [
           "ragged"
         ]
@@ -343,12 +343,12 @@
         "ok": 16,
         "distinct": 16,
         "total_tokens": 4096,
-        "wall_s": 4.3339,
-        "prefill_sum_s": 0.6614,
-        "wall_agg_tok_s": 945.11,
-        "per_user_wall_tok_s": 59.07,
-        "decode_agg_tok_s": 1115.33,
-        "per_user_decode_tok_s": 69.71,
+        "wall_s": 4.2713,
+        "prefill_sum_s": 0.6537,
+        "wall_agg_tok_s": 958.96,
+        "per_user_wall_tok_s": 59.93,
+        "decode_agg_tok_s": 1132.24,
+        "per_user_decode_tok_s": 70.76,
         "modes": [
           "ragged"
         ]
@@ -358,12 +358,12 @@
         "ok": 16,
         "distinct": 16,
         "total_tokens": 4096,
-        "wall_s": 4.3346,
-        "prefill_sum_s": 0.6701,
-        "wall_agg_tok_s": 944.95,
-        "per_user_wall_tok_s": 59.06,
-        "decode_agg_tok_s": 1117.73,
-        "per_user_decode_tok_s": 69.86,
+        "wall_s": 4.2594,
+        "prefill_sum_s": 0.6488,
+        "wall_agg_tok_s": 961.63,
+        "per_user_wall_tok_s": 60.1,
+        "decode_agg_tok_s": 1134.43,
+        "per_user_decode_tok_s": 70.9,
         "modes": [
           "ragged"
         ]

@@ -73,13 +73,13 @@ def main():
     x_1gpu = 632.1
 
     # Latest verified 5-run mean decode speeds on identical strata_code_cpp_512 (stock 370W/350W):
-    #   2x 3090 NVFP4+FP8 (128K): 566.9 tok/s mean (597.8 peak, 487 real coding, 835 edit, 1,109 B=16)
-    #   2x 3090 UD-IQ4_XS (128K): 547.3 tok/s mean (576.2 peak, 483 real coding, 552 think, 821 edit)
-    #   1x 3090 NVFP4/IQ4  (64K): 468.1 tok/s mean (482.3 peak, 422 real coding, 474 think, 712 edit)
+    #   2x 3090 NVFP4+FP8 (128K): 560.2 tok/s mean (588.9 peak, 491 real coding, 831 edit, 1,134 B=16)
+    #   2x 3090 UD-IQ4_XS (128K): 559.3 tok/s mean (583.7 peak, 468 real coding, 549 think, 799 edit)
+    #   1x 3090 NVFP4/IQ4  (64K): 464.5 tok/s mean (484.2 peak, 406 real coding, 459 think, 710 edit)
     #   2x 3090 True Q8_0  (64K): 445.4 tok/s mean (456.5 peak, 397 real coding, 476 think, 738 edit)
-    y_q4_2gpu = y_of(566.9)
-    y_q4_peak = y_of(597.8)
-    y_q4_1gpu = y_of(468.1)
+    y_q4_2gpu = y_of(560.2)
+    y_q4_peak = y_of(588.9)
+    y_q4_1gpu = y_of(464.5)
     y_q8_2gpu = y_of(445.4)
 
     MAG_DARK  = (157, 23, 77, 255)
@@ -142,7 +142,7 @@ def main():
            "2× RTX 3090 · Silex (SM86) · NVFP4+FP8 / IQ4_XS",
            font=f_h1, fill=MAG_DARK)
     d.text((tx, (hero_box[1] + 41) * S),
-           "567 C++ LRU (598 pk) · 487 real-code · 552 think · 835 edit",
+           "560 C++ LRU (589 pk) · 491 real-code · 559 think · 831 edit",
            font=f_h2, fill=TEXT_MAIN)
     d.text((tx, (hero_box[1] + 70) * S),
            "5-run avg @ 128K ctx · Beats 5090 think (510) & 2×5080 (461) · 0-KL",
@@ -155,7 +155,7 @@ def main():
            "1× RTX 3090 · NVFP4 / IQ4",
            font=f_sub1, fill=TEAL_DARK)
     d.text((gx, (teal_box[1] + 35) * S),
-           "468 code · 474 think · 422 4K",
+           "465 code · 459 think · 406 4K",
            font=f_sub2, fill=TEXT_MAIN)
     d.text((gx, (teal_box[1] + 59) * S),
            "Beats 5090 Strata (419) · 9/9 vs Strata",
@@ -190,7 +190,7 @@ def main():
     draw_diamond(d, x_1gpu * S, y_q4_1gpu * S, 10.5 * S, TEAL_MAIN, (255, 255, 255, 255), 2.5 * S)
     pb1 = (554, int(y_q4_1gpu - 11), 614, int(y_q4_1gpu + 10))
     d.rounded_rectangle([v * S for v in pb1], radius=5 * S, fill=TEAL_MAIN)
-    d.text(((pb1[0] + 8) * S, (pb1[1] + 3) * S), "468 t/s", font=f_pill, fill=(255, 255, 255, 255))
+    d.text(((pb1[0] + 8) * S, (pb1[1] + 3) * S), "465 t/s", font=f_pill, fill=(255, 255, 255, 255))
 
     # 2x 3090 True Q8_0 (445 t/s)
     draw_diamond(d, x_2gpu * S, y_q8_2gpu * S, 10.5 * S, PURP_MAIN, (255, 255, 255, 255), 2.5 * S)
@@ -205,11 +205,11 @@ def main():
 
     pb4 = (824, int(y_q4_peak - 16), 904, int(y_q4_peak + 4))
     d.rounded_rectangle([v * S for v in pb4], radius=5 * S, fill=(255, 248, 252, 248), outline=MAG_MAIN, width=int(1.4 * S))
-    d.text(((pb4[0] + 7) * S, (pb4[1] + 2) * S), "598 peak", font=f_pill, fill=MAG_DARK)
+    d.text(((pb4[0] + 7) * S, (pb4[1] + 2) * S), "589 peak", font=f_pill, fill=MAG_DARK)
 
     pb3 = (824, int(y_q4_2gpu - 7), 884, int(y_q4_2gpu + 14))
     d.rounded_rectangle([v * S for v in pb3], radius=5 * S, fill=MAG_MAIN)
-    d.text(((pb3[0] + 8) * S, (pb3[1] + 3) * S), "567 t/s", font=f_pill, fill=(255, 255, 255, 255))
+    d.text(((pb3[0] + 8) * S, (pb3[1] + 3) * S), "560 t/s", font=f_pill, fill=(255, 255, 255, 255))
 
     ov_small = ov.resize((W, H), Image.Resampling.LANCZOS)
     out = Image.alpha_composite(base, ov_small).convert("RGB")

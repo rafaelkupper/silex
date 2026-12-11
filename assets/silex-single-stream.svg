@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 376" width="1200" height="376" role="img" aria-labelledby="t d">
   <title id="t">Silex single-stream decode speed on the C++ coding prompt</title>
-  <desc id="d">Tokens per second, 5-run averages on strata_code_cpp_512: 2x 3090 NVFP4+FP8 567, 2x 3090 UD-IQ4_XS 547, 1x 3090 NVFP4+FP8 468, 1x 3090 UD-IQ4_XS 468, 2x 3090 True Q8_0 445, Strata on 1x 3090 322.</desc>
+  <desc id="d">Tokens per second, 5-run averages on strata_code_cpp_512: 2x 3090 NVFP4+FP8 560, 2x 3090 UD-IQ4_XS 559, 1x 3090 NVFP4+FP8 465, 1x 3090 UD-IQ4_XS 452, 2x 3090 True Q8_0 445, Strata on 1x 3090 322.</desc>
   <defs>
     <linearGradient id="amber" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0" stop-color="#b8591a"/>
@@ -41,10 +41,10 @@
 
     <!-- bars -->
     <g fill="url(#amber)">
-      <rect x="320" y="86" width="680.3" height="18" rx="4"/>
-      <rect x="320" y="124" width="656.8" height="18" rx="4"/>
-      <rect x="320" y="162" width="561.7" height="18" rx="4"/>
-      <rect x="320" y="200" width="561.4" height="18" rx="4"/>
+      <rect x="320" y="86" width="672.2" height="18" rx="4"/>
+      <rect x="320" y="124" width="671.2" height="18" rx="4"/>
+      <rect x="320" y="162" width="557.4" height="18" rx="4"/>
+      <rect x="320" y="200" width="541.9" height="18" rx="4"/>
       <rect x="320" y="238" width="534.5" height="18" rx="4"/>
     </g>
     <rect x="320" y="284" width="385.9" height="18" rx="4" fill="#4a505a"/>
@@ -61,10 +61,10 @@
 
     <!-- values -->
     <g font-size="19" font-weight="700" fill="#ffffff" text-anchor="end">
-      <text x="1164" y="102" fill="#f59a45">567</text>
-      <text x="1164" y="140">547</text>
-      <text x="1164" y="178">468</text>
-      <text x="1164" y="216">468</text>
+      <text x="1164" y="102" fill="#f59a45">560</text>
+      <text x="1164" y="140">559</text>
+      <text x="1164" y="178">465</text>
+      <text x="1164" y="216">452</text>
       <text x="1164" y="254">445</text>
       <text x="1164" y="300" fill="#8b929c" font-weight="400">322</text>
     </g>
