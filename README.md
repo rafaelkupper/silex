@@ -10,13 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/2×_3090_Real_Coding_(0--KL)-471--487_tok%2Fs-ff7a1a?style=for-the-badge" alt="471-487 tok/s real coding low/med/high (5-run mean)" />
-  <img src="https://img.shields.io/badge/2×_3090_Peak_Code-567_tok%2Fs-ff7a1a?style=for-the-badge" alt="567 tok/s C++ LRU code (5-run mean)" />
-  <img src="https://img.shields.io/badge/1×_3090_Real_Coding-402--422_tok%2Fs-ff7a1a?style=for-the-badge" alt="402-422 tok/s single 3090 real coding (5-run mean)" />
-  <img src="https://img.shields.io/badge/TC_Prefill-5.4K_tok%2Fs-ff7a1a?style=for-the-badge" alt="5.4K tok/s SM86 Tensor Core prefill" />
-  <img src="https://img.shields.io/badge/16--Slot_Batch-1109_tok%2Fs-ff7a1a?style=for-the-badge" alt="1109 tok/s 16-slot decode" />
-  <img src="https://img.shields.io/badge/Formats-GGUF_%2B_NVFP4%2FFP8-18181c?style=for-the-badge" alt="Native GGUF and Hugging Face NVFP4+FP8 Safetensors" />
-  <img src="https://img.shields.io/badge/License-MIT-18181c?style=for-the-badge" alt="MIT License" />
+  <img src="assets/silex-metrics.png" alt="Silex Headline Metrics — 487 tok/s 2×3090 Real Coding, 567 tok/s Peak Code, 422 tok/s 1×3090 Real Coding, 5.4K tok/s TC Prefill, 1,109 tok/s 16-Slot Batching" width="100%" />
 </p>
 
 ### Headline Performance *(5-run averages, stock `370 W / 350 W`, compiled-in defaults, PCIe 3.0 PHB — no NVLink / no CUDA P2P; raw JSON in [`benchmarks/dec11/`](benchmarks/dec11/))*
