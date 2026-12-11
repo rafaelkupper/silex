@@ -1,15 +1,78 @@
 #include "daemon_common.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <istream>
+#include <mutex>
 #include <sstream>
+#include <streambuf>
 #include <string>
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+struct ReadyLatch {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool ready = false;
+    void open() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            ready = true;
+        }
+        cv.notify_all();
+    }
+    void wait() {
+        std::unique_lock<std::mutex> lk(mtx);
+        cv.wait(lk, [&]() { return ready; });
+    }
+};
+
+// Deterministic line-by-line streambuf: feeds one line per underflow() so that when
+// the reader thread requests the trailing "QUIT" line, every preceding SUBMIT line has
+// already been parsed and pushed into run_daemon_loop's pending queue under q_mtx.
+class LatchedLineStreamBuf : public std::streambuf {
+public:
+    LatchedLineStreamBuf(const std::string& script, ReadyLatch* latch) : latch_(latch) {
+        size_t pos = 0;
+        while (pos < script.size()) {
+            size_t nl = script.find('\n', pos);
+            if (nl == std::string::npos) {
+                lines_.push_back(script.substr(pos));
+                break;
+            }
+            lines_.push_back(script.substr(pos, nl - pos + 1));
+            pos = nl + 1;
+        }
+    }
+
+protected:
+    int_type underflow() override {
+        if (gptr() < egptr()) return traits_type::to_int_type(*gptr());
+        if (idx_ >= lines_.size()) {
+            if (latch_) latch_->open();
+            return traits_type::eof();
+        }
+        cur_ = lines_[idx_++];
+        // Opening the latch right before delivering "QUIT" guarantees all prior SUBMIT lines
+        // have already been parsed and pushed to pending by the reader thread (zero sleeps!).
+        if (latch_ && (cur_ == "QUIT\n" || cur_ == "QUIT")) {
+            latch_->open();
+        }
+        setg(&cur_[0], &cur_[0], &cur_[0] + cur_.size());
+        return traits_type::to_int_type(*gptr());
+    }
+
+private:
+    std::vector<std::string> lines_;
+    size_t idx_ = 0;
+    std::string cur_;
+    ReadyLatch* latch_ = nullptr;
+};
 
 using namespace q4;
 
@@ -64,7 +127,7 @@ public:
     bool last_spec_use_df2 = true;
     int fail_slot1_at_pos = -1;
     int slow_step_ms = 0;
-    int prefill_sleep_ms = 0;
+    ReadyLatch* prefill_latch = nullptr;
 
     explicit FakeEngine(int max_seq = 1024, int max_slots = 4, int pages = 8)
         : max_seq_val(max_seq), max_slots_val(max_slots), total_pages(pages), free_pages(pages),
@@ -121,7 +184,7 @@ public:
         const float* /*img*/, int /*n_img*/,
         const SamplingParams& sp, FastRng& /*rng*/, bool& out_of_kv
     ) {
-        if (prefill_sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(prefill_sleep_ms));
+        if (prefill_latch && prefill_calls == 0) prefill_latch->wait();
         prefill_calls++;
         last_top_k = sp.top_k;
         out_of_kv = false;
@@ -200,10 +263,14 @@ std::string write_prompt_file(const std::string& tag, const std::vector<int32_t>
     return path;
 }
 
-std::string run_script_through_loop(FakeEngine& eng, const std::string& commands) {
-    std::istringstream in(commands);
+std::string run_script_through_loop(FakeEngine& eng, const std::string& commands, bool wait_all_submits = false) {
+    ReadyLatch latch;
+    if (wait_all_submits) eng.prefill_latch = &latch;
+    LatchedLineStreamBuf sbuf(commands, wait_all_submits ? &latch : nullptr);
+    std::istream in(&sbuf);
     FILE* out = std::tmpfile();
     run_daemon_loop<FakeEngine, FakeTraits>(eng, in, out);
+    eng.prefill_latch = nullptr;
     std::rewind(out);
     std::string result;
     char buf[4096];
@@ -310,7 +377,6 @@ void test_kv_hol_bypass_for_small_requests() {
     // rsmall MUST bypass rbig and run concurrently with ra (no head-of-line blocking),
     // and then rbig runs cleanly once ra+rsmall drain.
     FakeEngine eng(2048, 4, 16);
-    eng.prefill_sleep_ms = 10; // Let reader thread enqueue all SUBMIT lines before ra finishes prefill
     std::string pa = write_prompt_file("hol_a", {1, 2, 3, 4});
     std::string pb = write_prompt_file("hol_big", {5, 6, 7, 8});
     std::string ps = write_prompt_file("hol_small", {9, 10, 11, 12});
@@ -320,7 +386,7 @@ void test_kv_hol_bypass_for_small_requests() {
         "SUBMIT rbig 1300 0.0 1.0 0.0 42 1 248046 " + pb + " -\n"
         "SUBMIT rsmall 16 0.0 1.0 0.0 42 1 248046 " + ps + " -\n"
         "QUIT\n";
-    std::string out = run_script_through_loop(eng, cmds);
+    std::string out = run_script_through_loop(eng, cmds, /*wait_all_submits=*/true);
     auto pos_done_a = out.find("DONE ra ");
     auto pos_tok_s  = out.find("TOK rsmall ");
     auto pos_done_s = out.find("DONE rsmall ");
@@ -344,7 +410,6 @@ void test_kv_hol_anti_starvation_cap() {
     //   - rs5 and rs6 MUST NOT bypass rbig (anti-starvation cap stops bypass even in the same burst!)
     //   - rbig runs immediately after ra drains, BEFORE rs5 and rs6!
     FakeEngine eng(2048, 8, 16);
-    eng.prefill_sleep_ms = 10; // Let reader thread enqueue the entire burst before ra drains
     std::string pa = write_prompt_file("as_a", {1, 2, 3, 4});
     std::string pb = write_prompt_file("as_big", {5, 6, 7, 8});
     std::vector<std::string> ps;
@@ -361,7 +426,7 @@ void test_kv_hol_anti_starvation_cap() {
     }
     cmds += "QUIT\n";
 
-    std::string out = run_script_through_loop(eng, cmds);
+    std::string out = run_script_through_loop(eng, cmds, /*wait_all_submits=*/true);
     auto pos_done_a  = out.find("DONE ra ");
     auto pos_tok_big = out.find("TOK rbig ");
     auto pos_done_big = out.find("DONE rbig ");
@@ -421,7 +486,6 @@ void test_daemon_provenance_json() {
 
 void test_ragged_concurrent_and_suffix_recovery() {
     FakeEngine eng(2048, 4, 16);
-    eng.prefill_sleep_ms = 10; // Ensure rb is queued before ra finishes its 6-token decode
     std::string pa = write_prompt_file("rga", {10, 11, 12});
     std::string pb = write_prompt_file("rgb", {20, 21, 22});
     // ra generates 6 tokens, rb generates 2 tokens -> both enter ragged, rb finishes first,
@@ -430,7 +494,7 @@ void test_ragged_concurrent_and_suffix_recovery() {
         "SUBMIT ra 6 0.0 1.0 0.0 42 1 248046 " + pa + " -\n"
         "SUBMIT rb 2 0.0 1.0 0.0 42 1 248046 " + pb + " -\n"
         "QUIT\n";
-    std::string out = run_script_through_loop(eng, cmds);
+    std::string out = run_script_through_loop(eng, cmds, /*wait_all_submits=*/true);
     CHECK(out.find("DONE rb ") != std::string::npos, "rb finished");
     CHECK(out.find("DONE ra ") != std::string::npos, "ra finished");
     CHECK(eng.ragged_calls >= 1, "concurrent requests ran in ragged batch");
@@ -443,7 +507,6 @@ void test_ragged_concurrent_and_suffix_recovery() {
 
 void test_mid_decode_single_slot_oom_isolation() {
     FakeEngine eng(2048, 4, 16);
-    eng.prefill_sleep_ms = 10; // Ensure both ra and rb enter ragged together
     eng.fail_slot1_at_pos = 5; // slot 1 will fail ensure_slot_pages mid-decode!
     std::string pa = write_prompt_file("ooma", {10, 11, 12, 13});
     std::string pb = write_prompt_file("oomb", {20, 21, 22, 23});
@@ -452,7 +515,7 @@ void test_mid_decode_single_slot_oom_isolation() {
         "SUBMIT ra 6 0.0 1.0 0.0 42 1 248046 " + pa + " -\n"
         "SUBMIT rb 6 0.0 1.0 0.0 42 1 248046 " + pb + " -\n"
         "QUIT\n";
-    std::string out = run_script_through_loop(eng, cmds);
+    std::string out = run_script_through_loop(eng, cmds, /*wait_all_submits=*/true);
     CHECK(out.find("ERR rb KV cache pool exhausted during decode") != std::string::npos, "exhausted slot 1 fails cleanly with ERR");
     CHECK(out.find("DONE ra ") != std::string::npos, "healthy peer slot 0 finishes with DONE");
     CHECK(out.find("ERR ra ") == std::string::npos, "healthy peer slot 0 never receives ERR");

@@ -5,7 +5,7 @@ PYTHON    ?= python3
 ARCH      ?= sm_86
 
 GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
-GIT_DIRTY  ?= $(shell git status --porcelain 2>/dev/null | grep -q . && echo 1 || echo 0)
+GIT_DIRTY  ?= $(shell git rev-parse --is-inside-work-tree >/dev/null 2>&1 && (git status --porcelain | grep -q . && echo 1 || echo 0) || echo 1)
 GIT_DEFS   := -DSILEX_GIT_COMMIT=\"$(GIT_COMMIT)\" -DSILEX_GIT_DIRTY=$(GIT_DIRTY)
 
 CXXFLAGS  := -O3 -std=c++20 -Wall -Wextra -Isrc $(GIT_DEFS)

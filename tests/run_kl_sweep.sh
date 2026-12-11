@@ -21,7 +21,7 @@ FIXTURE_DIR="${SILEX_FIXTURE_DIR:-tests/fixtures}"
 
 declare -a ARGS_2GPU=()
 declare -a ARGS_1GPU=()
-for f in $(LC_ALL=C ls "${FIXTURE_DIR}"/*.bin); do
+for f in $(LC_ALL=C ls "${FIXTURE_DIR}"/kl_*.bin "${FIXTURE_DIR}"/real_*.bin); do
     base="$(basename "$f" .bin)"
     ARGS_2GPU+=(--prompt-file "${base}:${f}")
     ARGS_1GPU+=(--sp-prompt "${base}:${f}")
@@ -36,6 +36,7 @@ mkdir -p "$(dirname "$OUT_LOG")"
     echo "# Prompts: $((${#ARGS_2GPU[@]} / 2))"
 } | tee -a "$OUT_LOG"
 
+any_fail=0
 run_sweep() {
     local name="$1"
     shift
@@ -46,7 +47,9 @@ run_sweep() {
         echo "########################################################################"
     } | tee -a "$OUT_LOG"
     "$@" 2>&1 | tee -a "$OUT_LOG"
-    echo "[EXIT=${PIPESTATUS[0]}] ${name}" | tee -a "$OUT_LOG"
+    local rc="${PIPESTATUS[0]}"
+    echo "[EXIT=${rc}] ${name}" | tee -a "$OUT_LOG"
+    if [[ "$rc" -ne 0 ]]; then any_fail=1; fi
 }
 
 run_sweep "2gpu_Q8_0_f32_router=0_f32_ar=0" \
@@ -63,3 +66,5 @@ run_sweep "1gpu_UD-IQ4_XS_f32_router=0" \
     env SILEX_F32_ROUTER=0 ./build/test_m5_1gpu --gpu-id "$GPU1_ID" --trunk "$TRUNK_IQ4" --ple "$PLE_PATH" --kl-sweep "${ARGS_1GPU[@]}"
 run_sweep "1gpu_UD-IQ4_XS_f32_router=1" \
     env SILEX_F32_ROUTER=1 ./build/test_m5_1gpu --gpu-id "$GPU1_ID" --trunk "$TRUNK_IQ4" --ple "$PLE_PATH" --kl-sweep "${ARGS_1GPU[@]}"
+
+exit "$any_fail"

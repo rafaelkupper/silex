@@ -63,6 +63,13 @@ SWEEP_EXTRA_SPECS = [
     ("kl_17_json_2591",      2591, "Summarize the throughput and variance trends in this benchmark JSON:", ["benchmarks/dec10/2gpu_iq4_shootout.json", "benchmarks/dec10/2gpu_q8_shootout.json"]),
 ]
 
+# Length-scaling fixtures (8K, 16K, 32K) built from tracked repo files (~120K+ tokens available)
+LENGTH_SCAN_SPECS = [
+    ("len_8192",  8192,  "Audit this CUDA inference engine implementation:", ["src/engine.cu", "src/kernels_batch.cuh", "src/kv_cache.cuh"]),
+    ("len_16384", 16384, "Audit this CUDA inference engine implementation:", ["src/engine.cu", "src/kernels_batch.cuh", "src/kv_cache.cuh", "src/dflash2.cu"]),
+    ("len_32768", 32768, "Audit this CUDA inference engine implementation:", ["src/engine.cu", "src/kernels_batch.cuh", "src/kv_cache.cuh", "src/dflash2.cu", "src/engine_1gpu.cu", "src/quant_soa.cuh"]),
+]
+
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -70,6 +77,7 @@ def main() -> None:
     ap.add_argument("--tokenizer", default=os.environ.get("SILEX_TOKENIZER", f"{mdir}/tokenizer.json"))
     ap.add_argument("--out-dir", default="/tmp/silex_sp_prompts")
     ap.add_argument("--sweep-extra", action="store_true", help="Generate the 17 additional kl_*.bin fixtures (for 20-prompt KL sweep)")
+    ap.add_argument("--length-scan", action="store_true", help="Generate 8K, 16K, 32K fixtures (len_*.bin) for length-scaling scan")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -77,7 +85,7 @@ def main() -> None:
     tok, _ = load_qwen4_tokenizer(args.tokenizer)
     suffix = tok.encode("\n\nGive a concise technical summary.<|im_end|>\n<|im_start|>assistant\n<think>\n")
 
-    specs = SWEEP_EXTRA_SPECS if args.sweep_extra else PROMPT_SPECS
+    specs = LENGTH_SCAN_SPECS if args.length_scan else (SWEEP_EXTRA_SPECS if args.sweep_extra else PROMPT_SPECS)
     for name, target_len, header, rel_files in specs:
         body = "\n\n".join((REPO_ROOT / rf).read_text(encoding="utf-8") for rf in rel_files)
         text = f"<|im_start|>system\nYou are an expert systems engineer.<|im_end|>\n<|im_start|>user\n{header}\n\n{body}"

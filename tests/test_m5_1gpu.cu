@@ -116,6 +116,9 @@ int main(int argc, char** argv) {
     bool sparse_parity = false;
     bool bisect_layers = false;
     bool kl_sweep = false;
+    bool verify_vs_step = false;
+    bool length_scan = false;
+    bool dump_top20 = false;
     bool stdin_fidelity = false;
     bool ingest_prefill = false;
     std::vector<NamedPrompt> sp_prompts;
@@ -135,6 +138,9 @@ int main(int argc, char** argv) {
         else if (a == "--sparse-parity") sparse_parity = true;
         else if (a == "--bisect-layers") bisect_layers = true;
         else if (a == "--kl-sweep") kl_sweep = true;
+        else if (a == "--verify-vs-step") verify_vs_step = true;
+        else if (a == "--length-scan") length_scan = true;
+        else if (a == "--dump-top20") dump_top20 = true;
         else if (a == "--stdin") stdin_fidelity = true;
         else if (a == "--ingest-prefill") ingest_prefill = true;
         else if (a == "--sp-prompt") {
@@ -223,13 +229,14 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (sparse_parity || bisect_layers || kl_sweep) {
+    if (sparse_parity || bisect_layers || kl_sweep || verify_vs_step || length_scan || dump_top20) {
         if (sp_prompts.empty()) {
             sp_prompts.push_back({"synthetic_2560", make_synthetic_prompt(2560)});
         }
         int max_plen = 0;
         for (const auto& p : sp_prompts) max_plen = std::max(max_plen, static_cast<int>(p.tokens.size()));
-        const int sp_max_seq = std::max(8192, (max_plen + 512) * 2);
+        const int n_slots = (sparse_parity || bisect_layers) ? 2 : 1;
+        const int sp_max_seq = sparse_parity ? std::max(8192, (max_plen + 512) * 2) : std::max(8192, max_plen + 1024);
         Qwen4Model1GPU model;
         std::string err;
         if (!model.load(iq4_path, ple_path, cvec_path, 1.0f, gpu_id, err)) {
@@ -237,7 +244,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         Qwen4Engine1GPU engine;
-        if (!engine.init(&model, sp_max_seq, /*use_graphs=*/true, /*max_slots=*/2)) {
+        if (!engine.init(&model, sp_max_seq, /*use_graphs=*/true, /*max_slots=*/n_slots)) {
             std::fprintf(stderr, "Engine init FAILED\n");
             return 1;
         }
@@ -255,6 +262,33 @@ int main(int argc, char** argv) {
         } else if (kl_sweep) {
             rc = run_longctx_kl_sweep(
                 engine, "1gpu", "UD-IQ4_XS", Qwen4Engine1GPU::kMaxChunkT, sp_prompts,
+                [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
+                    return engine.prefill_tokens(toks, n, nullptr, 0, out_logits);
+                },
+                [&](int32_t tok, bool compute_logits, float* out_logits) -> int32_t {
+                    return engine.step_token(tok, compute_logits, out_logits);
+                });
+        } else if (verify_vs_step) {
+            rc = run_verify_vs_step_longctx(
+                engine, "1gpu", "UD-IQ4_XS", sp_prompts,
+                [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
+                    return engine.prefill_tokens(toks, n, nullptr, 0, out_logits);
+                },
+                [&](int32_t tok, bool compute_logits, float* out_logits) -> int32_t {
+                    return engine.step_token(tok, compute_logits, out_logits);
+                });
+        } else if (length_scan) {
+            rc = run_length_scan(
+                engine, "1gpu", "UD-IQ4_XS", Qwen4Engine1GPU::kMaxChunkT, sp_prompts,
+                [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
+                    return engine.prefill_tokens(toks, n, nullptr, 0, out_logits);
+                },
+                [&](int32_t tok, bool compute_logits, float* out_logits) -> int32_t {
+                    return engine.step_token(tok, compute_logits, out_logits);
+                });
+        } else if (dump_top20) {
+            rc = run_dump_top20(
+                engine, sp_prompts,
                 [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
                     return engine.prefill_tokens(toks, n, nullptr, 0, out_logits);
                 },

@@ -18,8 +18,8 @@
 #include <vector>
 
 static int run_sparse_parity(int argc, char** argv, int mode = 0) {
-    // mode: 0 = --sparse-parity, 1 = --bisect-layers, 2 = --kl-sweep
-    // Usage: test_m3_longctx (--sparse-parity | --bisect-layers | --kl-sweep) <trunk.gguf> <ple.gguf> [--prompt-file name:path.bin ...] [--prompt-len 2560]
+    // mode: 0 = --sparse-parity, 1 = --bisect-layers, 2 = --kl-sweep, 3 = --verify-vs-step, 4 = --length-scan, 5 = --dump-top20
+    // Usage: test_m3_longctx (--sparse-parity | --bisect-layers | --kl-sweep | --verify-vs-step | --length-scan | --dump-top20) <trunk.gguf> <ple.gguf> [--prompt-file name:path.bin ...]
     std::string trunk = argv[2];
     std::string ple   = argv[3];
     int default_len = 2560;
@@ -49,7 +49,8 @@ static int run_sparse_parity(int argc, char** argv, int mode = 0) {
     }
     int max_plen = 0;
     for (const auto& p : prompts) max_plen = std::max(max_plen, static_cast<int>(p.tokens.size()));
-    const int max_seq = std::max(8192, (max_plen + 512) * 2);
+    const int n_slots = (mode == 0 || mode == 1) ? 2 : 1;
+    const int max_seq = (mode == 0) ? std::max(8192, (max_plen + 512) * 2) : std::max(8192, max_plen + 1024);
 
     q4::Qwen4Model model;
     std::string err;
@@ -58,7 +59,7 @@ static int run_sparse_parity(int argc, char** argv, int mode = 0) {
         return 2;
     }
     q4::Qwen4Engine eng;
-    if (!eng.init(&model, max_seq, /*use_graphs=*/true, /*max_slots=*/2)) {
+    if (!eng.init(&model, max_seq, /*use_graphs=*/true, /*max_slots=*/n_slots)) {
         std::fprintf(stderr, "Engine init failed\n");
         return 3;
     }
@@ -82,6 +83,33 @@ static int run_sparse_parity(int argc, char** argv, int mode = 0) {
     } else if (mode == 2) {
         rc = q4::run_longctx_kl_sweep(
             eng, "2gpu", qlabel, chunk_sz, prompts,
+            [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
+                return eng.prefill_tokens(toks, n, /*compute_last_logits=*/true, out_logits).next_token;
+            },
+            [&](int32_t tok, bool compute_logits, float* out_logits) -> int32_t {
+                return eng.step_token(tok, compute_logits, out_logits).next_token;
+            });
+    } else if (mode == 3) {
+        rc = q4::run_verify_vs_step_longctx(
+            eng, "2gpu", qlabel, prompts,
+            [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
+                return eng.prefill_tokens(toks, n, /*compute_last_logits=*/true, out_logits).next_token;
+            },
+            [&](int32_t tok, bool compute_logits, float* out_logits) -> int32_t {
+                return eng.step_token(tok, compute_logits, out_logits).next_token;
+            });
+    } else if (mode == 4) {
+        rc = q4::run_length_scan(
+            eng, "2gpu", qlabel, chunk_sz, prompts,
+            [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
+                return eng.prefill_tokens(toks, n, /*compute_last_logits=*/true, out_logits).next_token;
+            },
+            [&](int32_t tok, bool compute_logits, float* out_logits) -> int32_t {
+                return eng.step_token(tok, compute_logits, out_logits).next_token;
+            });
+    } else if (mode == 5) {
+        rc = q4::run_dump_top20(
+            eng, prompts,
             [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
                 return eng.prefill_tokens(toks, n, /*compute_last_logits=*/true, out_logits).next_token;
             },
@@ -123,6 +151,15 @@ int main(int argc, char** argv) {
     }
     if (argc >= 4 && std::string(argv[1]) == "--kl-sweep") {
         return run_sparse_parity(argc, argv, 2);
+    }
+    if (argc >= 4 && std::string(argv[1]) == "--verify-vs-step") {
+        return run_sparse_parity(argc, argv, 3);
+    }
+    if (argc >= 4 && std::string(argv[1]) == "--length-scan") {
+        return run_sparse_parity(argc, argv, 4);
+    }
+    if (argc >= 4 && std::string(argv[1]) == "--dump-top20") {
+        return run_sparse_parity(argc, argv, 5);
     }
     if (argc < 6) {
         std::fprintf(stderr, "Usage: %s <trunk.gguf> <ple.gguf> <dflash2.pack> <max_seq> --stdin\n"
