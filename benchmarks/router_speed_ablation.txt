@@ -1,0 +1,14 @@
+# Router & AllReduce Speed Ablation (commit 45353df, dirty=0)
+# UTC: 2026-12-11T02:49:22Z
+=== 2GPU UD-IQ4_XS DFlash2+Suffix f32_router=0 f32_allreduce=0 ===
+NEEDLE cpp              ctx=  2560 | pf= 1946.9 tok/s (1.31s) | dec= 349.4 tok/s (acc=3.34) | IDS:760,115
+NEEDLE prose            ctx=  2563 | pf= 1997.6 tok/s (1.28s) | dec= 467.7 tok/s (acc=4.78) | IDS:760,115
+NEEDLE py               ctx=  2601 | pf= 1935.6 tok/s (1.34s) | dec= 283.2 tok/s (acc=2.72) | IDS:760,115
+=== 2GPU UD-IQ4_XS DFlash2+Suffix f32_router=1 f32_allreduce=0 ===
+NEEDLE cpp              ctx=  2560 | pf= 1899.7 tok/s (1.35s) | dec= 311.0 tok/s (acc=3.01) | IDS:760,115
+NEEDLE prose            ctx=  2563 | pf= 1952.9 tok/s (1.31s) | dec= 424.9 tok/s (acc=4.44) | IDS:760,115
+NEEDLE py               ctx=  2601 | pf= 1893.3 tok/s (1.37s) | dec= 275.1 tok/s (acc=2.63) | IDS:760,115
+=== 2GPU UD-IQ4_XS DFlash2+Suffix f32_router=0 f32_allreduce=1 ===
+NEEDLE cpp              ctx=  2560 | pf= 1406.8 tok/s (1.82s) | dec= 307.1 tok/s (acc=3.08) | IDS:760,115
+NEEDLE prose            ctx=  2563 | pf= 1427.8 tok/s (1.80s) | dec= 413.3 tok/s (acc=4.82) | IDS:760,115
+NEEDLE py               ctx=  2601 | pf= 1402.1 tok/s (1.86s) | dec= 251.5 tok/s (acc=2.50) | IDS:760,115

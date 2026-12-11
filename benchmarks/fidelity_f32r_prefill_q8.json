@@ -1,0 +1,86 @@
+{
+  "_meta": {
+    "git_commit": "45353df",
+    "engine": "2gpu",
+    "ingest": "prefill",
+    "gpu_id": "0,1",
+    "timestamp_utc": "2026-12-11T02:48:04Z",
+    "silex_env": {
+      "SILEX_F32_ROUTER": "1",
+      "SILEX_PLE": "/data/Strata-data/models/Qwen4-35B-A3B/Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+      "SILEX_TOKENIZER": "/data/Strata-data/models/Qwen4-35B-A3B/pack-Q8_0-trunk40/tokenizer",
+      "SILEX_TRUNK": "/data/Strata-data/models/Qwen4-35B-A3B/qwen4-35b-a3b-Q8_0-trunk40.gguf",
+      "SILEX_TRUNK_IQ4": "/data/Strata-data/models/Qwen4-35B-A3B/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf",
+      "SILEX_TRUNK_Q8": "/data/Strata-data/models/Qwen4-35B-A3B/qwen4-35b-a3b-Q8_0-trunk40.gguf"
+    }
+  },
+  "trunk": "qwen4-35b-a3b-Q8_0-trunk40.gguf",
+  "mean_raw_t1_tok_s": 161.27,
+  "raw_t1_per_prompt": [
+    165.13,
+    164.7,
+    161.43,
+    165.9,
+    164.45,
+    148.47,
+    159.58,
+    163.55,
+    160.5,
+    159.0
+  ],
+  "comparisons": {
+    "sim-llamacpp-q8-nospec": {
+      "top1_hits": 47,
+      "top1_total": 48,
+      "top1_pct": 97.92,
+      "mean_kl": 0.063012,
+      "median_kl": 0.026951,
+      "max_kl": 0.410221,
+      "greedy_exact": 4,
+      "greedy_total": 10,
+      "mean_char_sim": 0.786,
+      "per_prompt": {
+        "code_bsearch": {
+          "exact": false,
+          "char_sim": 0.9813
+        },
+        "code_lru": {
+          "exact": false,
+          "char_sim": 0.939
+        },
+        "code_sql": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "math_vram": {
+          "exact": false,
+          "char_sim": 0.7586
+        },
+        "math_throughput": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "logic_engines": {
+          "exact": false,
+          "char_sim": 0.5122
+        },
+        "json_schema": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "prose_hybrid": {
+          "exact": false,
+          "char_sim": 0.241
+        },
+        "prose_spec": {
+          "exact": false,
+          "char_sim": 0.4281
+        },
+        "factual_cuda": {
+          "exact": true,
+          "char_sim": 1.0
+        }
+      }
+    }
+  }
+}

@@ -1,15 +1,15 @@
-# Live 1-GPU silex-1gpu-daemon Verification (commit a575557, dirty=0)
-# UTC: 2026-12-11T01:47:23Z
+# Live 1-GPU silex-1gpu-daemon Verification (commit 45353df, dirty=0)
+# UTC: 2026-12-11T03:38:44Z
 === /health ===
-{"status": "ok", "engine": "silex", "model": "silex-iq4xs-1gpu", "gpus": 1, "gpu_id": 1, "quant": "UD-IQ4_XS", "max_seq": 16384, "max_slots": 4, "dflash2": true, "loop": false, "cvec": false, "free_mib": 2402.5, "git_commit": "a575557", "git_dirty": false, "config": {"ep_g1_wt": 100, "ep_shared": 0, "df2_vocab": 0, "optk": -1, "gamma": 1.35, "min_k": 1, "dr_ms_override": -1, "vr_ms_fixed": false, "block_verify": false, "moe_hw16": true, "f32_router": false, "q6k_lm": true, "q6k_hc": false}, "silex_env": {}}
+{"status": "ok", "engine": "silex", "model": "silex-iq4xs-1gpu", "gpus": 1, "gpu_id": 1, "quant": "UD-IQ4_XS", "max_seq": 16384, "max_slots": 4, "dflash2": true, "loop": false, "cvec": false, "free_mib": 2402.5, "git_commit": "45353df", "git_dirty": false, "config": {"ep_g1_wt": 100, "ep_shared": 0, "df2_vocab": 0, "optk": -1, "gamma": 1.35, "min_k": 1, "dr_ms_override": -1, "vr_ms_fixed": false, "block_verify": false, "moe_hw16": true, "f32_router": false, "f32_allreduce": false, "q6k_lm": true, "q6k_hc": false}, "silex_env": {}}
 === verify_gpu_hardening.py ===
-[HEALTH] {"status": "ok", "engine": "silex", "model": "silex-iq4xs-1gpu", "gpus": 1, "gpu_id": 1, "quant": "UD-IQ4_XS", "max_seq": 16384, "max_slots": 4, "dflash2": true, "loop": false, "cvec": false, "free_mib": 2402.5, "git_commit": "a575557", "git_dirty": false, "config": {"ep_g1_wt": 100, "ep_shared": 0, "df2_vocab": 0, "optk": -1, "gamma": 1.35, "min_k": 1, "dr_ms_override": -1, "vr_ms_fixed": false, "block_verify": false, "moe_hw16": true, "f32_router": false, "q6k_lm": true, "q6k_hc": false}, "silex_env": {}}
+[HEALTH] {"status": "ok", "engine": "silex", "model": "silex-iq4xs-1gpu", "gpus": 1, "gpu_id": 1, "quant": "UD-IQ4_XS", "max_seq": 16384, "max_slots": 4, "dflash2": true, "loop": false, "cvec": false, "free_mib": 2402.5, "git_commit": "45353df", "git_dirty": false, "config": {"ep_g1_wt": 100, "ep_shared": 0, "df2_vocab": 0, "optk": -1, "gamma": 1.35, "min_k": 1, "dr_ms_override": -1, "vr_ms_fixed": false, "block_verify": false, "moe_hw16": true, "f32_router": false, "f32_allreduce": false, "q6k_lm": true, "q6k_hc": false}, "silex_env": {}}
 [SPARSE-PARITY] prompt_tokens=5734 | needle=OK | solo_repeat_0diff=False | ragged_ab_0diff=True | solo_vs_ragged_lcp=74 chars | modes=(spec, ragged, ragged)
-[HTTP-HARDENING] 400(json_schema)=OK | 400(oversized)=OK | stop=OK | stream+nonstream cancel=OK | mixed-temp B=4=266.3 agg tok/s (220 tok in 0.83s)
+[HTTP-HARDENING] 400(json_schema)=OK | 400(oversized)=OK | stop=OK | stream+nonstream cancel=OK | mixed-temp B=4=260.6 agg tok/s (220 tok in 0.84s)
 
 === POST-FIX SAMPLED BENCHMARKS (temp=0.6, top_p=0.95, min_p=0.05) ===
-  prose_stoch_400            | gen= 400 | decode= 257.3 tok/s | wall= 248.1 tok/s | mode=spec | dflash2=175 suffix=0 acc=223/443 | preview='# Virtual Memory, Page Tables, and TLBs in Modern Operating Systems  ## Introduction  One '
-  fresh_code_stoch_512       | gen= 512 | decode= 338.4 tok/s | wall= 327.7 tok/s | mode=spec | dflash2=142 suffix=5 acc=363/619 | preview='```rust use std::hash::{BuildHasher, Hash}; use std::marker::PhantomData;  // ------------'
-  real_coding_med_samp_t1    | gen=2047 | decode= 340.6 tok/s | wall= 336.9 tok/s | mode=spec | dflash2=570 suffix=7 acc=1471/2254 | preview='Here is a complete, from-scratch implementation of a thread-safe $O(1)$ LRU cache in Pytho'
+  prose_stoch_400            | gen= 400 | decode= 250.2 tok/s | wall= 242.0 tok/s | mode=spec | dflash2=173 suffix=0 acc=225/462 | preview='# Virtual Memory, Page Tables, and TLBs in Modern Operating Systems  ## Introduction  One '
+  fresh_code_stoch_512       | gen= 512 | decode= 359.8 tok/s | wall= 347.1 tok/s | mode=spec | dflash2=137 suffix=1 acc=374/557 | preview='```rust use std::hash::{BuildHasher, Hash}; use std::marker::PhantomData;  // ------------'
+  real_coding_med_samp_t1    | gen=2047 | decode= 303.8 tok/s | wall= 300.7 tok/s | mode=spec | dflash2=650 suffix=5 acc=1393/2283 | preview='Here is a complete, from-scratch implementation of a thread-safe, $O(1)$ LRU cache in Pyth'
 [PASS] ALL LIVE GPU HARDENING & PARITY CHECKS PASSED!
 [EXIT=0] verify_gpu_hardening.py
