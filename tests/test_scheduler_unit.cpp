@@ -394,9 +394,11 @@ void test_daemon_provenance_json() {
     cfg.block_verify   = false;
     cfg.moe_hw16       = true;
     cfg.f32_router     = true;
+    cfg.f32_allreduce  = true;
     cfg.q6k_lm         = true;
     cfg.q6k_hc         = false;
     setenv("SILEX_F32_ROUTER", "1", 1);
+    setenv("SILEX_F32_ALLREDUCE", "1", 1);
     std::string frag = format_daemon_provenance_json(cfg);
     unsetenv("SILEX_F32_ROUTER");
     CHECK(frag.find("\"git_commit\":\"") != std::string::npos, "provenance includes git_commit");
@@ -404,7 +406,9 @@ void test_daemon_provenance_json() {
     CHECK(frag.find("\"df2_vocab\":65536") != std::string::npos, "provenance includes effective df2_vocab");
     CHECK(frag.find("\"ep_shared\":140") != std::string::npos, "provenance includes effective ep_shared");
     CHECK(frag.find("\"f32_router\":true") != std::string::npos, "provenance includes f32_router");
+    CHECK(frag.find("\"f32_allreduce\":true") != std::string::npos, "provenance includes f32_allreduce");
     CHECK(frag.find("\"SILEX_F32_ROUTER\":\"1\"") != std::string::npos, "provenance whitelists SILEX_F32_ROUTER");
+    CHECK(frag.find("\"SILEX_F32_ALLREDUCE\":\"1\"") != std::string::npos, "provenance whitelists SILEX_F32_ALLREDUCE");
     CHECK(frag.find("\"q6k_lm\":true") != std::string::npos, "provenance includes q6k_lm");
     CHECK(frag.find("\"q6k_hc\":false") != std::string::npos, "provenance includes q6k_hc");
     CHECK(frag.find("\"silex_env\":{") != std::string::npos, "provenance includes silex_env");

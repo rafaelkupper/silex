@@ -42,12 +42,34 @@ PROMPT_SPECS = [
     ),
 ]
 
+# 17 additional diverse 2.5K+ prompts (for a 20-prompt long-context anchor-KL sweep)
+SWEEP_EXTRA_SPECS = [
+    ("kl_01_pcie_2512",      2512, "Audit this lock-free PCIe doorbell AllReduce implementation:", ["src/comm_pcie.cuh", "tests/bench_pcie_allreduce.cu"]),
+    ("kl_02_kvcache_2527",   2527, "Inspect the paged int8 KV cache and sparse indexer kernels:", ["src/kv_cache.cuh"]),
+    ("kl_03_quantsoa_2541",  2541, "Review these SM86 packed IQ4_XS and Q4_K CUDA kernels:", ["src/quant_soa.cuh"]),
+    ("kl_04_tc_gemm_2555",   2555, "Explain the PTX mma.m16n8k32 INT8 Tensor-Core GEMM layout:", ["src/kernels_tc.cuh", "src/kernels_q8.cuh"]),
+    ("kl_05_ragged_2573",    2573, "Check bounds and memory coalescing in these ragged kernels:", ["src/kernels_ragged.cuh", "src/kernels_layers.cuh"]),
+    ("kl_06_dflash2_2588",   2588, "Summarize the DFlash2 speculative drafter forward pass:", ["src/dflash2.cu"]),
+    ("kl_07_loop_2604",      2604, "Review the Looped T=2 adapter weight loading and LoRA application:", ["src/loop_adapter.cu", "src/model_common.hpp"]),
+    ("kl_08_arena_2619",     2619, "Audit VRAM quarantine and weight arena allocation logic:", ["src/model_arena.cuh", "src/model.cu"]),
+    ("kl_09_sched_2633",     2633, "Check KV page reservation and anti-starvation scheduling:", ["src/daemon_common.hpp"]),
+    ("kl_10_gguf_2647",      2647, "Verify GGUF parsing and host dequantization safety checks:", ["src/gguf.cpp", "src/quant_host.hpp"]),
+    ("kl_11_eng2gpu_2661",   2661, "Analyze 2-GPU CUDA Graph capture and batch dispatch:", ["src/engine.cu"]),
+    ("kl_12_eng1gpu_2675",   2675, "Compare 1-GPU engine execution and KV page management:", ["src/engine_1gpu.cu"]),
+    ("kl_13_batch_2689",     2689, "Review the batched attention, GDN, and MoE kernel launches:", ["src/kernels_batch.cuh"]),
+    ("kl_14_hosttest_2703",  2703, "Inspect the host C++20 unit tests and Monte Carlo sampler checks:", ["tests/test_host_unit.cpp"]),
+    ("kl_15_gpuvfy_2717",    2717, "Review the GPU sampler and top-512 kernel verification tests:", ["tests/test_gpu_sampler_verify.cu"]),
+    ("kl_16_pytests_2535",   2535, "Audit these Python benchmark and hardening test scripts:", ["tests/verify_gpu_hardening.py", "tests/verify_m1_parity.py", "tests/bench_aggregate.py"]),
+    ("kl_17_json_2591",      2591, "Summarize the throughput and variance trends in this benchmark JSON:", ["benchmarks/dec10/2gpu_iq4_shootout.json", "benchmarks/dec10/2gpu_q8_shootout.json"]),
+]
+
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     mdir = os.environ.get("MODELS_DIR", "./models/Qwen4-35B-A3B")
     ap.add_argument("--tokenizer", default=os.environ.get("SILEX_TOKENIZER", f"{mdir}/tokenizer.json"))
     ap.add_argument("--out-dir", default="/tmp/silex_sp_prompts")
+    ap.add_argument("--sweep-extra", action="store_true", help="Generate the 17 additional kl_*.bin fixtures (for 20-prompt KL sweep)")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -55,7 +77,8 @@ def main() -> None:
     tok, _ = load_qwen4_tokenizer(args.tokenizer)
     suffix = tok.encode("\n\nGive a concise technical summary.<|im_end|>\n<|im_start|>assistant\n<think>\n")
 
-    for name, target_len, header, rel_files in PROMPT_SPECS:
+    specs = SWEEP_EXTRA_SPECS if args.sweep_extra else PROMPT_SPECS
+    for name, target_len, header, rel_files in specs:
         body = "\n\n".join((REPO_ROOT / rf).read_text(encoding="utf-8") for rf in rel_files)
         text = f"<|im_start|>system\nYou are an expert systems engineer.<|im_end|>\n<|im_start|>user\n{header}\n\n{body}"
         ids = tok.encode(text)

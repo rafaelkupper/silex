@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <fstream>
 #include <numeric>
@@ -213,6 +214,51 @@ inline LogitGapInfo inspect_logit_gap(const std::vector<float>& logits, int32_t 
     return info;
 }
 
+struct LogitsDivReport {
+    double kl_ab = 0.0; // KL(softmax(a) || softmax(b))
+    double kl_ba = 0.0; // KL(softmax(b) || softmax(a))
+    double js    = 0.0; // Jensen-Shannon divergence (nats)
+    double max_abs_diff = 0.0;
+};
+
+inline LogitsDivReport compute_logits_kl_js(const std::vector<float>& la, const std::vector<float>& lb) {
+    LogitsDivReport r;
+    const size_t n = std::min(la.size(), lb.size());
+    if (n == 0) return r;
+    double ma = -1e300, mb = -1e300;
+    for (size_t i = 0; i < n; ++i) {
+        ma = std::max(ma, double(la[i]));
+        mb = std::max(mb, double(lb[i]));
+        r.max_abs_diff = std::max(r.max_abs_diff, std::abs(double(la[i]) - double(lb[i])));
+    }
+    double za = 0.0, zb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        za += std::exp(double(la[i]) - ma);
+        zb += std::exp(double(lb[i]) - mb);
+    }
+    const double lza = std::log(za) + ma;
+    const double lzb = std::log(zb) + mb;
+    double kl_ab = 0.0, kl_ba = 0.0, js = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double lpa = double(la[i]) - lza;
+        const double lpb = double(lb[i]) - lzb;
+        const double pa = std::exp(lpa);
+        const double pb = std::exp(lpb);
+        if (pa > 1e-30) kl_ab += pa * (lpa - lpb);
+        if (pb > 1e-30) kl_ba += pb * (lpb - lpa);
+        const double m = 0.5 * (pa + pb);
+        if (m > 1e-30) {
+            const double lm = std::log(m);
+            if (pa > 1e-30) js += 0.5 * pa * (lpa - lm);
+            if (pb > 1e-30) js += 0.5 * pb * (lpb - lm);
+        }
+    }
+    r.kl_ab = std::max(0.0, kl_ab);
+    r.kl_ba = std::max(0.0, kl_ba);
+    r.js    = std::max(0.0, js);
+    return r;
+}
+
 struct ScoreDiffReport {
     int exact_ordered = 0;
     int set_overlap = 0;
@@ -376,11 +422,11 @@ inline int run_sparse_parity_suite(
     std::printf(
         "========================================================================\n"
         "[SPARSE-PARITY-HEADER] engine=%s quant=%s git_commit=%s git_dirty=%d utc=%s\n"
-        "[SPARSE-PARITY-HEADER] gpu=%d (%s sm_%d%d) chunk_size=%d moe_hw16=%d f32_router=%d strict_det_repeat=%d prompts=%zu\n"
+        "[SPARSE-PARITY-HEADER] gpu=%d (%s sm_%d%d) chunk_size=%d moe_hw16=%d f32_router=%d f32_allreduce=%d strict_det_repeat=%d prompts=%zu\n"
         "========================================================================\n",
         engine_label, quant_label, SILEX_GIT_COMMIT, SILEX_GIT_DIRTY, utc_buf,
         gpu_id, prop.name, prop.major, prop.minor, chunk_size,
-        int(silex_moe_hw16()), int(silex_f32_router()), int(strict_det_repeat), prompts.size());
+        int(silex_moe_hw16()), int(silex_f32_router()), int(silex_f32_allreduce()), int(strict_det_repeat), prompts.size());
 
     constexpr int kRolloutSteps = 8;
     // Token-flip guardrail: only allow a greedy argmax flip when BOTH modes see a genuine
@@ -556,6 +602,12 @@ inline int run_sparse_parity_suite(
 
         bool tok_ok = true;
         tok_ok = check_tok_pair("anchor pf vs t1",  pf_anchor, logits_pf, t1_anchor, logits_t1) && tok_ok;
+        auto div_pf_t1 = compute_logits_kl_js(logits_pf, logits_t1);
+        auto div_c8_t1 = compute_logits_kl_js(logits_c8, logits_t1);
+        std::printf("[SPARSE-KL    ] anchor pf vs t1        | KL(pf||t1)=%.6f KL(t1||pf)=%.6f JS=%.6f max_d=%.4f\n",
+                    div_pf_t1.kl_ab, div_pf_t1.kl_ba, div_pf_t1.js, div_pf_t1.max_abs_diff);
+        std::printf("[SPARSE-KL    ] anchor c8 vs t1        | KL(c8||t1)=%.6f KL(t1||c8)=%.6f JS=%.6f max_d=%.4f\n",
+                    div_c8_t1.kl_ab, div_c8_t1.kl_ba, div_c8_t1.js, div_c8_t1.max_abs_diff);
         tok_ok = check_tok_pair("anchor c8 vs t1",  c8_anchor, logits_c8, t1_anchor, logits_t1) && tok_ok;
         tok_ok = check_tok_pair("step0  pf vs t1",  pf_rollout[0], logits_pf_s0, t1_rollout[0], logits_t1_s0) && tok_ok;
         if (rag_rollout[0][0] != pf_rollout[0]) {
@@ -642,19 +694,43 @@ struct PinnedLayerTrace {
     }
 };
 
+inline void format_diff_val(double d, bool bit_eq, char out[16]) {
+    if (bit_eq) {
+        std::snprintf(out, 16, "0.000000");
+    } else if (d < 1e-4) {
+        std::snprintf(out, 16, "%8.2e", d);
+    } else {
+        std::snprintf(out, 16, "%8.5f", d);
+    }
+}
+
 inline void print_layer_trace_diff(const char* title, const LayerTraceSink& a, const LayerTraceSink& b) {
-    auto vec_stats = [](const float* u, const float* v, size_t n) -> std::pair<double, double> {
+    struct VecStat { double max_d; double cos; bool bit_eq; };
+    auto vec_stats = [](const float* u, const float* v, size_t n) -> VecStat {
         double max_d = 0.0, dot = 0.0, nu = 0.0, nv = 0.0;
+        bool bit_eq = true;
         for (size_t i = 0; i < n; ++i) {
+            uint32_t bu = 0, bv = 0;
+            std::memcpy(&bu, &u[i], sizeof(uint32_t));
+            std::memcpy(&bv, &v[i], sizeof(uint32_t));
+            if (bu != bv) bit_eq = false;
             double x = double(u[i]), y = double(v[i]);
             max_d = std::max(max_d, std::abs(x - y));
             dot += x * y; nu += x * x; nv += y * y;
         }
-        return {max_d, dot / (std::sqrt(nu * nv) + 1e-12)};
+        return {max_d, dot / (std::sqrt(nu * nv) + 1e-12), bit_eq};
     };
-    auto top8_diff = [](const float* la, const float* lb) -> std::pair<double, int> {
+    struct RouterStat { double max_d; int diff; bool bit_eq; };
+    auto top8_diff = [](const float* la, const float* lb) -> RouterStat {
         double max_d = 0.0;
-        for (size_t i = 0; i < 256; ++i) max_d = std::max(max_d, std::abs(double(la[i]) - double(lb[i])));
+        bool bit_eq = true;
+        for (size_t i = 0; i < 256; ++i) {
+            uint32_t bu = 0, bv = 0;
+            std::memcpy(&bu, &la[i], sizeof(uint32_t));
+            std::memcpy(&bv, &lb[i], sizeof(uint32_t));
+            if (bu != bv) bit_eq = false;
+            max_d = std::max(max_d, std::abs(double(la[i]) - double(lb[i])));
+        }
         std::vector<int> oa(256), ob(256);
         std::iota(oa.begin(), oa.end(), 0);
         std::iota(ob.begin(), ob.end(), 0);
@@ -663,21 +739,27 @@ inline void print_layer_trace_diff(const char* title, const LayerTraceSink& a, c
         std::unordered_set<int> sa(oa.begin(), oa.begin() + 8);
         int diff = 0;
         for (int k = 0; k < 8; ++k) if (!sa.count(ob[k])) diff++;
-        return {max_d, diff};
+        return {max_d, diff, bit_eq};
     };
     std::printf("\n=== LAYER BISECT: %s ===\n", title);
-    int first_nonzero = -1, first_exp_flip = -1;
+    int first_bit_diff = -1, first_gt_1e6 = -1, first_exp_flip = -1;
     for (int il = 0; il < 40; ++il) {
-        auto [ad, ac] = vec_stats(a.attn_res[il], b.attn_res[il], 8192);
-        auto [rd, ed] = top8_diff(a.router_lg[il], b.router_lg[il]);
-        auto [md, mc] = vec_stats(a.moe_res[il],  b.moe_res[il], 8192);
-        if (first_nonzero < 0 && (ad > 1e-6 || rd > 1e-6 || md > 1e-6)) first_nonzero = il;
-        if (first_exp_flip < 0 && ed > 0) first_exp_flip = il;
-        std::printf("  L%02d (%s) | attn: max_d=%8.5f cos=%.6f | router: max_d=%8.5f exp_diff=%d/8 | moe: max_d=%8.5f cos=%.6f\n",
+        auto as = vec_stats(a.attn_res[il], b.attn_res[il], 8192);
+        auto rs = top8_diff(a.router_lg[il], b.router_lg[il]);
+        auto ms = vec_stats(a.moe_res[il],  b.moe_res[il], 8192);
+        if (first_bit_diff < 0 && (!as.bit_eq || !rs.bit_eq || !ms.bit_eq)) first_bit_diff = il;
+        if (first_gt_1e6 < 0 && (as.max_d > 1e-6 || rs.max_d > 1e-6 || ms.max_d > 1e-6)) first_gt_1e6 = il;
+        if (first_exp_flip < 0 && rs.diff > 0) first_exp_flip = il;
+        char sa_buf[16], sr_buf[16], sm_buf[16];
+        format_diff_val(as.max_d, as.bit_eq, sa_buf);
+        format_diff_val(rs.max_d, rs.bit_eq, sr_buf);
+        format_diff_val(ms.max_d, ms.bit_eq, sm_buf);
+        std::printf("  L%02d (%s) | attn: max_d=%8s cos=%.6f | router: max_d=%8s exp_diff=%d/8 | moe: max_d=%8s cos=%.6f\n",
                     il, Qwen4Config::is_qsa(il) ? "QSA" : (il == 1 ? "PLE" : "GDN"),
-                    ad, ac, rd, ed, md, mc);
+                    sa_buf, as.cos, sr_buf, rs.diff, sm_buf, ms.cos);
     }
-    std::printf("  SUMMARY: first_nonzero_diff_layer=%d | first_expert_flip_layer=%d\n", first_nonzero, first_exp_flip);
+    std::printf("  SUMMARY: first_bit_diff_layer=%d | first_gt_1e6_layer=%d | first_expert_flip_layer=%d\n",
+                first_bit_diff, first_gt_1e6, first_exp_flip);
 }
 
 template <typename EngineT, typename PrefillFn, typename StepFn>
@@ -685,23 +767,29 @@ inline int run_layer_bisect(
     EngineT& eng,
     const char* engine_label,
     const char* quant_label,
+    int chunk_size,
     const std::vector<int32_t>& prompt,
     PrefillFn&& do_prefill,
     StepFn&& do_step
 ) {
     std::printf("========================================================================\n"
-                "[LAYER-BISECT] engine=%s quant=%s git_commit=%s git_dirty=%d f32_router=%d moe_hw16=%d\n"
+                "[LAYER-BISECT] engine=%s quant=%s git_commit=%s git_dirty=%d f32_router=%d f32_allreduce=%d moe_hw16=%d chunk_size=%d\n"
                 "========================================================================\n",
                 engine_label, quant_label, SILEX_GIT_COMMIT, SILEX_GIT_DIRTY,
-                int(silex_f32_router()), int(silex_moe_hw16()));
+                int(silex_f32_router()), int(silex_f32_allreduce()), int(silex_moe_hw16()), chunk_size);
 
-    const int big_T = (prompt.size() >= 64) ? 64 : static_cast<int>(prompt.size());
+    const int N = static_cast<int>(prompt.size());
+    const int big_T = std::min(64, N);
     PinnedLayerTrace s_t1_0, s_t8_0, s_tb_0, s_rag_0;
     PinnedLayerTrace s_t1_7, s_t8_7, s_tb_7;
+    PinnedLayerTrace s_t1_end, s_pf_end;
     s_t1_0.init(0); s_t8_0.init(0); s_tb_0.init(0); s_rag_0.init(0);
     s_t1_7.init(0); s_t8_7.init(7); s_tb_7.init(7);
+    s_t1_end.init(0);
 
-    // 1. T=1 step_token for tokens 0..7 (capture token 0 and token 7)
+    // 1. T=1 step_token across entire prompt (capture pos=0, pos=7, and pos=N-1 + final logits)
+    std::vector<float> logits_t1_end(Qwen4Config::kVocab);
+    std::vector<float> logits_pf_end(Qwen4Config::kVocab);
     eng.reset_sequence();
     SparseParityProbe::set_trace_sink(eng, &s_t1_0.sink);
     do_step(prompt[0], true, nullptr);
@@ -709,6 +797,10 @@ inline int run_layer_bisect(
     for (int i = 1; i < 7; ++i) do_step(prompt[static_cast<size_t>(i)], false, nullptr);
     SparseParityProbe::set_trace_sink(eng, &s_t1_7.sink);
     do_step(prompt[7], true, nullptr);
+    SparseParityProbe::set_trace_sink(eng, nullptr);
+    for (int i = 8; i < N - 1; ++i) do_step(prompt[static_cast<size_t>(i)], false, nullptr);
+    SparseParityProbe::set_trace_sink(eng, &s_t1_end.sink);
+    int32_t t1_end_tok = do_step(prompt[static_cast<size_t>(N - 1)], true, logits_t1_end.data());
     SparseParityProbe::set_trace_sink(eng, nullptr);
 
     // 2. T=8 batch prefill (capture row 0 and row 7)
@@ -729,7 +821,19 @@ inline int run_layer_bisect(
     do_prefill(prompt.data(), big_T, nullptr);
     SparseParityProbe::set_trace_sink(eng, nullptr);
 
-    // 4. Ragged B=2 at pos=0 (slot 0 = prompt[0], slot 1 = prompt[1])
+    // 4. Full chunked prefill to pos=N-1 (trace ONLY the final chunk row at pos=N-1!)
+    const int n_prefix = ((N - 1) / chunk_size) * chunk_size;
+    const int tail_len = N - n_prefix;
+    s_pf_end.init(tail_len - 1);
+    eng.reset_sequence();
+    if (n_prefix > 0) {
+        do_prefill(prompt.data(), n_prefix, nullptr);
+    }
+    SparseParityProbe::set_trace_sink(eng, &s_pf_end.sink);
+    int32_t pf_end_tok = do_prefill(prompt.data() + n_prefix, tail_len, logits_pf_end.data());
+    SparseParityProbe::set_trace_sink(eng, nullptr);
+
+    // 5. Ragged B=2 at pos=0 (slot 0 = prompt[0], slot 1 = prompt[1])
     eng.reset_sequence();
     int sl0 = eng.alloc_slot();
     int sl1 = eng.alloc_slot();
@@ -752,6 +856,103 @@ inline int run_layer_bisect(
     print_layer_trace_diff("pos=0: T=1 vs Ragged B=2 (slot 0)", s_t1_0.sink, s_rag_0.sink);
     print_layer_trace_diff("pos=7: T=1 vs T=8 (row 7)", s_t1_7.sink, s_t8_7.sink);
     print_layer_trace_diff("pos=7: T=1 vs T=64 (row 7)", s_t1_7.sink, s_tb_7.sink);
+    char end_title[128];
+    std::snprintf(end_title, sizeof(end_title), "pos=%d (sparse active): T=1 vs chunked prefill(%d) (tail row %d)",
+                  N - 1, chunk_size, tail_len - 1);
+    print_layer_trace_diff(end_title, s_t1_end.sink, s_pf_end.sink);
+    auto div_end = compute_logits_kl_js(logits_pf_end, logits_t1_end);
+    auto ga = inspect_logit_gap(logits_pf_end, t1_end_tok);
+    auto gb = inspect_logit_gap(logits_t1_end, pf_end_tok);
+    std::printf("  FINAL LOGITS @ pos=%d: pf_tok=%d vs t1_tok=%d (%s) | gap_pf=%.4f gap_t1=%.4f | KL(pf||t1)=%.6f KL(t1||pf)=%.6f JS=%.6f max_d=%.4f\n",
+                N - 1, pf_end_tok, t1_end_tok, (pf_end_tok == t1_end_tok) ? "MATCH" : "FLIP",
+                ga.gap, gb.gap, div_end.kl_ab, div_end.kl_ba, div_end.js, div_end.max_abs_diff);
+    return 0;
+}
+
+// Long-context cross-ingest anchor KL & flip-rate sweep across N frozen prompts (no llama.cpp needed).
+template <typename EngineT, typename PrefillFn, typename StepFn>
+inline int run_longctx_kl_sweep(
+    EngineT& eng,
+    const char* engine_label,
+    const char* quant_label,
+    int chunk_size,
+    const std::vector<NamedPrompt>& prompts,
+    PrefillFn&& do_prefill,
+    StepFn&& do_step
+) {
+    std::time_t now = std::time(nullptr);
+    char utc_buf[64] = {};
+    std::strftime(utc_buf, sizeof(utc_buf), "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&now));
+    std::printf(
+        "========================================================================\n"
+        "[KL-SWEEP-HEADER] engine=%s quant=%s git_commit=%s git_dirty=%d utc=%s\n"
+        "[KL-SWEEP-HEADER] chunk_size=%d moe_hw16=%d f32_router=%d f32_allreduce=%d prompts=%zu\n"
+        "========================================================================\n",
+        engine_label, quant_label, SILEX_GIT_COMMIT, SILEX_GIT_DIRTY, utc_buf,
+        chunk_size, int(silex_moe_hw16()), int(silex_f32_router()), int(silex_f32_allreduce()), prompts.size());
+
+    std::vector<float> l_pf(Qwen4Config::kVocab);
+    std::vector<float> l_t1(Qwen4Config::kVocab);
+    std::vector<double> kls_ab, kls_ba, jss, max_ds;
+    int matches = 0, near_ties = 0, confident_flips = 0;
+
+    for (const auto& np : prompts) {
+        const int plen = static_cast<int>(np.tokens.size());
+        eng.reset_sequence();
+        int32_t pf_tok = do_prefill(np.tokens.data(), plen, l_pf.data());
+
+        eng.reset_sequence();
+        int32_t t1_tok = -1;
+        for (int i = 0; i < plen; ++i) {
+            const bool is_last = (i == plen - 1);
+            t1_tok = do_step(np.tokens[static_cast<size_t>(i)], is_last, is_last ? l_t1.data() : nullptr);
+        }
+
+        auto div = compute_logits_kl_js(l_pf, l_t1);
+        auto ga = inspect_logit_gap(l_pf, t1_tok);
+        auto gb = inspect_logit_gap(l_t1, pf_tok);
+        const bool match = (pf_tok == t1_tok);
+        const float min_gap = std::min(ga.gap, gb.gap);
+        const float max_gap = std::max(ga.gap, gb.gap);
+        const float min_alt = std::min(ga.other_delta, gb.other_delta);
+        const bool near_tie = !match && (min_gap <= 0.50f && max_gap <= 1.00f && min_alt <= 0.50f);
+        if (match) matches++;
+        else if (near_tie) near_ties++;
+        else confident_flips++;
+
+        kls_ab.push_back(div.kl_ab);
+        kls_ba.push_back(div.kl_ba);
+        jss.push_back(div.js);
+        max_ds.push_back(div.max_abs_diff);
+
+        std::printf("[KL-ROW] %-22s len=%4d | tok=%6d vs %6d (%-8s) | gap_pf=%.4f gap_t1=%.4f alt_min=%.4f | KL_pf_t1=%.6f KL_t1_pf=%.6f JS=%.6f max_d=%.4f\n",
+                    np.name.c_str(), plen, pf_tok, t1_tok,
+                    match ? "MATCH" : (near_tie ? "NEAR-TIE" : "FLIP"),
+                    ga.gap, gb.gap, min_alt, div.kl_ab, div.kl_ba, div.js, div.max_abs_diff);
+        std::fflush(stdout);
+    }
+
+    auto summarize = [](const char* label, std::vector<double> v) {
+        if (v.empty()) return;
+        std::sort(v.begin(), v.end());
+        double mean = 0.0;
+        for (double x : v) mean += x;
+        mean /= double(v.size());
+        double med = v[v.size() / 2];
+        double p95 = v[std::min(v.size() - 1, size_t(std::floor(0.95 * double(v.size() - 1))))];
+        double mx = v.back();
+        std::printf("[KL-STAT] %-12s | mean=%.6f median=%.6f p95=%.6f max=%.6f\n", label, mean, med, p95, mx);
+    };
+    const int total = static_cast<int>(prompts.size());
+    std::printf("\n=== KL SWEEP SUMMARY (%s / %s, f32_router=%d, f32_allreduce=%d, N=%d) ===\n",
+                engine_label, quant_label, int(silex_f32_router()), int(silex_f32_allreduce()), total);
+    std::printf("[KL-STAT] Top-1 match  | %d/%d (%.1f%%) | near_ties=%d | confident_flips=%d (%.1f%%)\n",
+                matches, total, total > 0 ? 100.0 * matches / total : 0.0,
+                near_ties, confident_flips, total > 0 ? 100.0 * confident_flips / total : 0.0);
+    summarize("KL(pf||t1)", kls_ab);
+    summarize("KL(t1||pf)", kls_ba);
+    summarize("JS(pf,t1)",  jss);
+    summarize("max_d_logit", max_ds);
     return 0;
 }
 

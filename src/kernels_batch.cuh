@@ -2485,6 +2485,110 @@ static __global__ void k_phb_doorbell_wait_reduce_f16(
     }
 }
 
+// Opt-in FP32 batched PHB AllReduce kernels (SILEX_F32_ALLREDUCE=1, T <= 128; matches T=1 FP32 precision).
+static __global__ void k_phb_push_batch_f32_exact(
+    const float* __restrict__ local_partial, // [T, 2048]
+    half* __restrict__ mapped_buf_h,
+    PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
+    uint64_t* __restrict__ step_ptr,
+    int rank,
+    int T
+) {
+    const int tid = threadIdx.x;
+    const uint64_t step = *step_ptr + 1;
+    const int slot = int(step % PhbAllReduce2::kSlots);
+    const int nvec4 = (T * 2048) >> 2;
+
+    const float4* loc4 = reinterpret_cast<const float4*>(local_partial);
+    float4* my_stage = reinterpret_cast<float4*>(
+        reinterpret_cast<float*>(mapped_buf_h) + (size_t(slot) * 2 + rank) * (PhbAllReduce2::kMaxElems / 2));
+
+    for (int i = tid; i < nvec4; i += blockDim.x) {
+        my_stage[i] = loc4[i];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        st_release_sys_u64(&mapped_flags[slot * 2 + rank].seq, step);
+        *step_ptr = step;
+    }
+}
+
+static __global__ void k_phb_push_and_wait_reduce_f32(
+    float* __restrict__ local_partial, // [T, 2048] (in: local partial, out: loc + peer in FP32)
+    half*  __restrict__ mapped_buf_h,
+    PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
+    uint64_t* __restrict__ step_ptr,
+    int rank,
+    int T
+) {
+    const int tid = threadIdx.x;
+    const uint64_t step = *step_ptr + 1;
+    const int slot = int(step % PhbAllReduce2::kSlots);
+    const int peer = 1 - rank;
+    const int nvec4 = (T * 2048) >> 2;
+
+    float4* loc4 = reinterpret_cast<float4*>(local_partial);
+    float4* my_stage = reinterpret_cast<float4*>(
+        reinterpret_cast<float*>(mapped_buf_h) + (size_t(slot) * 2 + rank) * (PhbAllReduce2::kMaxElems / 2));
+
+    for (int i = tid; i < nvec4; i += blockDim.x) {
+        my_stage[i] = loc4[i];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        st_release_sys_u64(&mapped_flags[slot * 2 + rank].seq, step);
+        phb_wait_peer_u64(&mapped_flags[slot * 2 + peer].seq, step, 0);
+        *step_ptr = step;
+    }
+    __syncthreads();
+
+    const float4* peer_stage = reinterpret_cast<const float4*>(
+        reinterpret_cast<const float*>(mapped_buf_h) + (size_t(slot) * 2 + peer) * (PhbAllReduce2::kMaxElems / 2));
+    for (int i = tid; i < nvec4; i += blockDim.x) {
+        float4 a = loc4[i];
+        float4 b = __ldcv(peer_stage + i);
+        loc4[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+    }
+}
+
+static __global__ void k_phb_doorbell_wait_reduce_f32(
+    float* __restrict__ local_partial,       // [T, 2048] (in: local moe, out: loc + peer + shared in FP32)
+    const float* __restrict__ shared_out,    // [T, 2048] or nullptr
+    const half*  __restrict__ mapped_buf_h,
+    const PhbAllReduce2::FlagLine* __restrict__ mapped_flags,
+    const uint64_t* __restrict__ step_ptr,
+    int rank,
+    int T
+) {
+    const int tid = threadIdx.x;
+    const uint64_t step = *step_ptr;
+    const int slot = int(step % PhbAllReduce2::kSlots);
+    const int peer = 1 - rank;
+    if (tid == 0) {
+        phb_wait_peer_u64(&mapped_flags[slot * 2 + peer].seq, step, 0);
+    }
+    __syncthreads();
+
+    const int nvec4 = (T * 2048) >> 2;
+    float4* loc4 = reinterpret_cast<float4*>(local_partial);
+    const float4* s4 = shared_out ? reinterpret_cast<const float4*>(shared_out) : nullptr;
+    const float4* peer_stage = reinterpret_cast<const float4*>(
+        reinterpret_cast<const float*>(mapped_buf_h) + (size_t(slot) * 2 + peer) * (PhbAllReduce2::kMaxElems / 2));
+
+    for (int i = tid; i < nvec4; i += blockDim.x) {
+        float4 a = loc4[i];
+        float4 b = __ldcv(peer_stage + i);
+        float4 c = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+        if (s4) {
+            float4 s = s4[i];
+            c.x += s.x; c.y += s.y; c.z += s.z; c.w += s.w;
+        }
+        loc4[i] = c;
+    }
+}
+
 // 4x-Parallel Stream-Level HC Combine + Optional cvec + Next-Layer RMSNorm & Q8_1 Quant!
 // 100% register-resident across combine -> cvec -> RMSNorm -> Q8_1 quant (ZERO s_add, ZERO L1 reload!).
 // Proven -0.745 ms across 80L on SM86 vs <<<T, 256>>>!

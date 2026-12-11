@@ -354,6 +354,14 @@ inline bool silex_f32_router() {
     return val;
 }
 
+inline bool silex_f32_allreduce() {
+    static const bool val = []() {
+        const char* e = std::getenv("SILEX_F32_ALLREDUCE");
+        return (e && *e) ? (std::atoi(e) != 0) : false;
+    }();
+    return val;
+}
+
 // Optional diagnostic sink used only by friend SparseParityProbe (null in production).
 // Buffers are pinned host pointers managed by the test harness so cudaMemcpyAsync never blocks.
 struct LayerTraceSink {

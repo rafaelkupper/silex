@@ -90,6 +90,7 @@ int main(int argc, char** argv) {
     rcfg.block_verify   = SpeculativeSampler::default_block_verify();
     rcfg.moe_hw16       = silex_moe_hw16();
     rcfg.f32_router     = silex_f32_router();
+    rcfg.f32_allreduce  = false;
     rcfg.q6k_lm         = (model.lm_head_q6k.qs != nullptr);
     rcfg.q6k_hc         = (model.layers[0].hc_attn_up_q6k.qs != nullptr);
     const std::string prov = format_daemon_provenance_json(rcfg);

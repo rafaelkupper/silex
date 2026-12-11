@@ -78,6 +78,10 @@ run_case "2gpu_Q8_0_f32_router=1" "$OUT_LOG" \
     env SILEX_F32_ROUTER=1 ./build/test_m3_longctx --sparse-parity "$TRUNK_Q8" "$PLE_PATH" \
         --prompt-file "$P_CPP" --prompt-file "$P_PROSE" --prompt-file "$P_PY"
 
+run_case "2gpu_Q8_0_f32_router=0_f32_ar=1" "$OUT_LOG" \
+    env SILEX_F32_ROUTER=0 SILEX_F32_ALLREDUCE=1 ./build/test_m3_longctx --sparse-parity "$TRUNK_Q8" "$PLE_PATH" \
+        --prompt-file "$P_CPP" --prompt-file "$P_PROSE" --prompt-file "$P_PY"
+
 run_case "2gpu_UD-IQ4_XS_f32_router=0" "$OUT_LOG" \
     env SILEX_F32_ROUTER=0 ./build/test_m3_longctx --sparse-parity "$TRUNK_IQ4" "$PLE_PATH" \
         --prompt-file "$P_CPP" --prompt-file "$P_PROSE" --prompt-file "$P_PY"
@@ -130,10 +134,14 @@ run_bisect() {
     if [[ "$rc" -ne 0 ]]; then bisect_fail=1; fi
 }
 
-run_bisect "2gpu_Q8_0_f32_router=0" \
-    env SILEX_F32_ROUTER=0 ./build/test_m3_longctx --bisect-layers "$TRUNK_Q8" "$PLE_PATH" --prompt-file "$P_PY"
-run_bisect "2gpu_Q8_0_f32_router=1" \
-    env SILEX_F32_ROUTER=1 ./build/test_m3_longctx --bisect-layers "$TRUNK_Q8" "$PLE_PATH" --prompt-file "$P_PY"
+run_bisect "2gpu_Q8_0_f32_router=0_f32_ar=0" \
+    env SILEX_F32_ROUTER=0 SILEX_F32_ALLREDUCE=0 ./build/test_m3_longctx --bisect-layers "$TRUNK_Q8" "$PLE_PATH" --prompt-file "$P_PY"
+run_bisect "2gpu_Q8_0_f32_router=0_f32_ar=1_COUNTERFACTUAL" \
+    env SILEX_F32_ROUTER=0 SILEX_F32_ALLREDUCE=1 ./build/test_m3_longctx --bisect-layers "$TRUNK_Q8" "$PLE_PATH" --prompt-file "$P_PY"
+run_bisect "2gpu_Q8_0_f32_router=1_f32_ar=0" \
+    env SILEX_F32_ROUTER=1 SILEX_F32_ALLREDUCE=0 ./build/test_m3_longctx --bisect-layers "$TRUNK_Q8" "$PLE_PATH" --prompt-file "$P_PY"
+run_bisect "2gpu_Q8_0_f32_router=1_f32_ar=1_COUNTERFACTUAL" \
+    env SILEX_F32_ROUTER=1 SILEX_F32_ALLREDUCE=1 ./build/test_m3_longctx --bisect-layers "$TRUNK_Q8" "$PLE_PATH" --prompt-file "$P_PY"
 run_bisect "1gpu_UD-IQ4_XS_f32_router=0" \
     env SILEX_F32_ROUTER=0 ./build/test_m5_1gpu --gpu-id "$GPU1_ID" --trunk "$TRUNK_IQ4" --ple "$PLE_PATH" --bisect-layers --sp-prompt "$P_PY"
 run_bisect "1gpu_UD-IQ4_XS_f32_router=1" \

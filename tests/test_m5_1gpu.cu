@@ -115,6 +115,7 @@ int main(int argc, char** argv) {
     std::string prompt_file;
     bool sparse_parity = false;
     bool bisect_layers = false;
+    bool kl_sweep = false;
     bool stdin_fidelity = false;
     bool ingest_prefill = false;
     std::vector<NamedPrompt> sp_prompts;
@@ -133,6 +134,7 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-file") prompt_file = next();
         else if (a == "--sparse-parity") sparse_parity = true;
         else if (a == "--bisect-layers") bisect_layers = true;
+        else if (a == "--kl-sweep") kl_sweep = true;
         else if (a == "--stdin") stdin_fidelity = true;
         else if (a == "--ingest-prefill") ingest_prefill = true;
         else if (a == "--sp-prompt") {
@@ -221,7 +223,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (sparse_parity || bisect_layers) {
+    if (sparse_parity || bisect_layers || kl_sweep) {
         if (sp_prompts.empty()) {
             sp_prompts.push_back({"synthetic_2560", make_synthetic_prompt(2560)});
         }
@@ -243,7 +245,16 @@ int main(int argc, char** argv) {
         int rc = 0;
         if (bisect_layers) {
             rc = run_layer_bisect(
-                engine, "1gpu", "UD-IQ4_XS", sp_prompts[0].tokens,
+                engine, "1gpu", "UD-IQ4_XS", Qwen4Engine1GPU::kMaxChunkT, sp_prompts[0].tokens,
+                [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
+                    return engine.prefill_tokens(toks, n, nullptr, 0, out_logits);
+                },
+                [&](int32_t tok, bool compute_logits, float* out_logits) -> int32_t {
+                    return engine.step_token(tok, compute_logits, out_logits);
+                });
+        } else if (kl_sweep) {
+            rc = run_longctx_kl_sweep(
+                engine, "1gpu", "UD-IQ4_XS", Qwen4Engine1GPU::kMaxChunkT, sp_prompts,
                 [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
                     return engine.prefill_tokens(toks, n, nullptr, 0, out_logits);
                 },

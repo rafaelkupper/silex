@@ -670,11 +670,12 @@ void Qwen4Engine::capture_graphs() {
         }
         capture_verify(16, s.graph_verify16, false);
 
-        // Capture T=256 Tensor-Core prefill chunk graph (1 launch per 256 tokens -> zero pushbuffer deadlock!)
+        // Capture Tensor-Core prefill chunk graph (T=256 default, T=128 if SILEX_F32_ALLREDUCE=1)
         {
+            const int prefill_chunk = silex_f32_allreduce() ? 128 : kMaxPrefillT;
             cudaGraph_t graph = nullptr;
             Q4_CUDA_CHECK(cudaStreamBeginCapture(s.comp_s, cudaStreamCaptureModeRelaxed));
-            record_batch_rank(r, kMaxPrefillT, /*commit_immediately=*/true, /*compute_logits=*/false,
+            record_batch_rank(r, prefill_chunk, /*commit_immediately=*/true, /*compute_logits=*/false,
                               /*need_sampling_stats=*/false, nullptr, 1.0f, /*capture_taps=*/false);
             Q4_CUDA_CHECK(cudaStreamEndCapture(s.comp_s, &graph));
             Q4_CUDA_CHECK(cudaGraphInstantiate(&s.graph_prefill256, graph, nullptr, nullptr, 0));
@@ -1063,7 +1064,13 @@ void Qwen4Engine::record_batch_rank(
         }
 
         // Batched TP=2 Attention PHB AllReduce -> FFN HC pre-mix!
-        if (T <= 8) {
+        if (silex_f32_allreduce()) {
+            k_phb_push_and_wait_reduce_f32<<<1, 512, 0, s.comp_s>>>(
+                s.b_attn_partial, ar_.d_buf[r], ar_.d_flags[r], ar_.d_step[r], r, T);
+            k_hc_combine_and_norm_stream_batch<<<dim3(4, T), 256, 0, s.comp_s>>>(
+                s.b_attn_partial, nullptr, s.b_res_hc, s.b_hc_lo_inj,
+                nullptr, 0.0f, lw.hc_ffn_norm, s.b_hc_xn, s.b_hc_xn_qs, s.b_hc_xn_d, Qwen4Config::kRmsEps);
+        } else if (T <= 8) {
             k_phb_push_and_wait_reduce_f16<<<1, 512, 0, s.comp_s>>>(
                 s.b_attn_partial, ar_.d_buf[r], ar_.d_flags[r], ar_.d_step[r], r, T);
             k_hc_combine_and_norm_stream_batch<<<dim3(4, T), 256, 0, s.comp_s>>>(
@@ -1177,7 +1184,10 @@ void Qwen4Engine::record_batch_rank(
 
         Q4_CUDA_CHECK(cudaEventRecord(s.ev_fork, s.comp_s));
         Q4_CUDA_CHECK(cudaStreamWaitEvent(s.copy_s, s.ev_fork, 0));
-        if (T <= 8) {
+        if (silex_f32_allreduce()) {
+            k_phb_push_batch_f32_exact<<<1, 512, 0, s.copy_s>>>(
+                s.b_moe_partial_f, ar_.d_buf[r], ar_.d_flags[r], ar_.d_step[r], r, T);
+        } else if (T <= 8) {
             k_phb_push_batch_f32<<<1, 512, 0, s.copy_s>>>(
                 s.b_moe_partial_f, ar_.d_buf[r], ar_.d_flags[r], ar_.d_step[r], r, T);
         } else {
@@ -1236,7 +1246,13 @@ void Qwen4Engine::record_batch_rank(
             const float* next_wn = fuse_next_attn ? gm.layers[il + 1].hc_attn_norm
                                  : (fuse_out_hc ? gm.out_hc_norm : nullptr);
 
-            if (T <= 8) {
+            if (silex_f32_allreduce()) {
+                k_phb_doorbell_wait_reduce_f32<<<1, 512, 0, s.comp_s>>>(
+                    s.b_moe_partial_f, s.b_shexp_out_f, ar_.d_buf[r], ar_.d_flags[r], ar_.d_step[r], r, T);
+                k_hc_combine_and_norm_stream_batch<<<dim3(4, T), 256, 0, s.comp_s>>>(
+                    s.b_moe_partial_f, nullptr, s.b_res_hc, s.b_hc_lo_inj,
+                    lw.cvec_dir, model_->cvec_scale, next_wn, s.b_hc_xn, s.b_hc_xn_qs, s.b_hc_xn_d, Qwen4Config::kRmsEps);
+            } else if (T <= 8) {
                 k_phb_doorbell_wait_reduce_f16<<<1, 512, 0, s.comp_s>>>(
                     s.b_moe_partial_f, s.b_shexp_out_f, ar_.d_buf[r], ar_.d_flags[r], ar_.d_step[r], r, T);
                 k_hc_combine_and_norm_stream_batch<<<dim3(4, T), 256, 0, s.comp_s>>>(
@@ -1405,8 +1421,9 @@ void Qwen4Engine::run_batch_forward(
                            (st_[0].d_page_table == st_[0].slot_page_tbl[0]);
     const bool use_v_graph = (can_graph && !commit_immediately && compute_logits &&
                               ((T >= 2 && T <= 8) || T == 16));
+    const int prefill_chunk = silex_f32_allreduce() ? 128 : kMaxPrefillT;
     const bool use_p256_graph = (can_graph && commit_immediately && !compute_logits && !capture_taps &&
-                                 T == kMaxPrefillT);
+                                 T == prefill_chunk);
 
     // 2. Launch ALL 40 layers on GPU 0 and GPU 1!
     // For eager multi-layer batches, launch both ranks concurrently on 2 host threads so neither GPU
@@ -1502,7 +1519,7 @@ StepResult Qwen4Engine::prefill_tokens_with_vision(
 ) {
     StepResult res;
     int img_cursor = 0;
-    constexpr int kPrefillChunk = kMaxPrefillT; // T=256 SM86 INT8 Tensor-Core chunks!
+    const int kPrefillChunk = silex_f32_allreduce() ? 128 : kMaxPrefillT; // T=256 TC default (128 if F32 AR)
     for (int off = 0; off < n; off += kPrefillChunk) {
         int nb = std::min(kPrefillChunk, n - off);
         bool is_last = (off + nb == n);
@@ -1894,7 +1911,7 @@ StepResult Qwen4Engine::prefill_slot(
         int img_cursor = 0;
         if (n > 1) {
             // Prefill first n-1 tokens (with vision), then sample the final token stochastically
-            constexpr int kPrefillChunk = kMaxPrefillT;
+            const int kPrefillChunk = silex_f32_allreduce() ? 128 : kMaxPrefillT;
             for (int off = 0; off < n - 1; off += kPrefillChunk) {
                 int nb = std::min(kPrefillChunk, (n - 1) - off);
                 bool need_taps = (sid == 0) && dflash2_.is_loaded() && (off + nb > n - DFlash2Drafter::kWindow);
@@ -2098,9 +2115,14 @@ void Qwen4Engine::record_ragged_rank(int r, int B, bool need_sampling_stats, flo
             }
         }
 
-        // Fast 512-thread FP16 PHB pull + 4x-parallel dim3(4, B) HC combine+norm (saves ~3-4 ms vs 1-CTA!)
-        k_phb_push_and_wait_reduce_f16<<<1, 512, 0, s.comp_s>>>(
-            s.b_attn_partial, ar_.d_buf[r], ar_.d_flags[r], ar_.d_step[r], r, B);
+        // Fast 512-thread FP16 PHB pull (or opt-in FP32 via SILEX_F32_ALLREDUCE=1) + 4x-parallel HC combine+norm
+        if (silex_f32_allreduce()) {
+            k_phb_push_and_wait_reduce_f32<<<1, 512, 0, s.comp_s>>>(
+                s.b_attn_partial, ar_.d_buf[r], ar_.d_flags[r], ar_.d_step[r], r, B);
+        } else {
+            k_phb_push_and_wait_reduce_f16<<<1, 512, 0, s.comp_s>>>(
+                s.b_attn_partial, ar_.d_buf[r], ar_.d_flags[r], ar_.d_step[r], r, B);
+        }
         k_hc_combine_and_norm_stream_batch<<<dim3(4, B), 256, 0, s.comp_s>>>(
             s.b_attn_partial, nullptr, s.b_res_hc, s.b_hc_lo_inj,
             nullptr, 0.0f, lw.hc_ffn_norm, s.b_hc_xn, s.b_hc_xn_qs, s.b_hc_xn_d, Qwen4Config::kRmsEps);
@@ -2171,8 +2193,13 @@ void Qwen4Engine::record_ragged_rank(int r, int B, bool need_sampling_stats, flo
 
         Q4_CUDA_CHECK(cudaEventRecord(s.ev_fork, s.comp_s));
         Q4_CUDA_CHECK(cudaStreamWaitEvent(s.copy_s, s.ev_fork, 0));
-        k_phb_push_batch_f32<<<1, 512, 0, s.copy_s>>>(
-            s.b_moe_partial_f, ar_.d_buf[r], ar_.d_flags[r], ar_.d_step[r], r, B);
+        if (silex_f32_allreduce()) {
+            k_phb_push_batch_f32_exact<<<1, 512, 0, s.copy_s>>>(
+                s.b_moe_partial_f, ar_.d_buf[r], ar_.d_flags[r], ar_.d_step[r], r, B);
+        } else {
+            k_phb_push_batch_f32<<<1, 512, 0, s.copy_s>>>(
+                s.b_moe_partial_f, ar_.d_buf[r], ar_.d_flags[r], ar_.d_step[r], r, B);
+        }
 
         if (B == 8) {
             k_shexp_gu_f32_exact<8><<<128, 128, 0, s.comp_s>>>(
@@ -2208,8 +2235,13 @@ void Qwen4Engine::record_ragged_rank(int r, int B, bool need_sampling_stats, flo
         if (!do_loop && il >= 1) {
             next_wn = (il < Qwen4Config::kLayers - 1) ? gm.layers[il + 1].hc_attn_norm : gm.out_hc_norm;
         }
-        k_phb_doorbell_wait_reduce_f16<<<1, 512, 0, s.comp_s>>>(
-            s.b_moe_partial_f, s.b_shexp_out_f, ar_.d_buf[r], ar_.d_flags[r], ar_.d_step[r], r, B);
+        if (silex_f32_allreduce()) {
+            k_phb_doorbell_wait_reduce_f32<<<1, 512, 0, s.comp_s>>>(
+                s.b_moe_partial_f, s.b_shexp_out_f, ar_.d_buf[r], ar_.d_flags[r], ar_.d_step[r], r, B);
+        } else {
+            k_phb_doorbell_wait_reduce_f16<<<1, 512, 0, s.comp_s>>>(
+                s.b_moe_partial_f, s.b_shexp_out_f, ar_.d_buf[r], ar_.d_flags[r], ar_.d_step[r], r, B);
+        }
         k_hc_combine_and_norm_stream_batch<<<dim3(4, B), 256, 0, s.comp_s>>>(
             s.b_moe_partial_f, nullptr, s.b_res_hc, s.b_hc_lo_inj,
             lw.cvec_dir, model_->cvec_scale, next_wn, s.b_hc_xn, s.b_hc_xn_qs, s.b_hc_xn_d, Qwen4Config::kRmsEps);
