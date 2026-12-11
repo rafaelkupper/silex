@@ -1,13 +1,19 @@
-# Prompt generator: python3 tests/gen_sparse_parity_prompts.py
-real_cpp_2560: len=2560 sha256=16dec7b89c8c6c9c path=/tmp/silex_sp_prompts/real_cpp_2560.bin
-real_prose_2563: len=2563 sha256=7a455867dc354fbc path=/tmp/silex_sp_prompts/real_prose_2563.bin
-real_python_2601: len=2601 sha256=18a401ab1f756228 path=/tmp/silex_sp_prompts/real_python_2601.bin
+# Silex Sparse Parity Verification Suite
+# UTC: 2026-12-11T01:26:54Z
+# Fixtures SHA-256:
+#   16dec7b89c8c6c9caa14f637d5d9b6c0f823f02e2013fdfbff5bc9a6f2d91a53  tests/fixtures/real_cpp_2560.bin
+#   7a455867dc354fbc5cb4eb2fc665ae96dd8b73ee03687649ee05cb0235b7f299  tests/fixtures/real_prose_2563.bin
+#   18a401ab1f7562288f9b1c73de02f3d4094b10592760d71089d11b6550709a83  tests/fixtures/real_python_2601.bin
 
+########################################################################
+# CASE: 2gpu_Q8_0_f32_router=0
+# CMD:  env SILEX_F32_ROUTER=0 ./build/test_m3_longctx --sparse-parity /data/Strata-data/models/Qwen4-35B-A3B/qwen4-35b-a3b-Q8_0-trunk40.gguf /data/Strata-data/models/Qwen4-35B-A3B/Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf --prompt-file real_cpp_2560:tests/fixtures/real_cpp_2560.bin --prompt-file real_prose_2563:tests/fixtures/real_prose_2563.bin --prompt-file real_python_2601:tests/fixtures/real_python_2601.bin
+########################################################################
 [silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
-[silex] Loaded Q8_0 SOA TP=2/EP=2 (116/140 experts, 0 shared [116..116)) in 40.95 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
+[silex] Loaded Q8_0 SOA TP=2/EP=2 (116/140 experts, 0 shared [116..116)) in 109.89 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
 [silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
 ========================================================================
-[SPARSE-PARITY-HEADER] engine=2gpu quant=Q8_0 git_commit=1117b1a git_dirty=0 utc=2026-12-10T23:37:47Z
+[SPARSE-PARITY-HEADER] engine=2gpu quant=Q8_0 git_commit=a575557 git_dirty=0 utc=2026-12-11T01:28:44Z
 [SPARSE-PARITY-HEADER] gpu=0 (NVIDIA GeForce RTX 3090 sm_86) chunk_size=256 moe_hw16=1 f32_router=0 strict_det_repeat=1 prompts=3
 ========================================================================
 
@@ -48,110 +54,21 @@ real_python_2601: len=2601 sha256=18a401ab1f756228 path=/tmp/silex_sp_prompts/re
 [SPARSE-LOGITS] anchor pf vs t1        | tok=7 vs 7 (MATCH) | gap_A=1.6292 (top2=40) alt_dA=0.0000 (rank=1) | gap_B=2.7699 (top2=760) alt_dB=0.0000 (rank=1) -> OK
 [SPARSE-LOGITS] anchor c8 vs t1        | tok=7 vs 7 (MATCH) | gap_A=1.5719 (top2=31248) alt_dA=0.0000 (rank=1) | gap_B=2.7699 (top2=760) alt_dB=0.0000 (rank=1) -> OK
 [SPARSE-LOGITS] step0  pf vs t1        | tok=11236 vs 11236 (MATCH) | gap_A=2.0102 (top2=25725) alt_dA=0.0000 (rank=1) | gap_B=0.6492 (top2=90700) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-LOGITS] step0  rag vs pf       | tok=11236 vs 90700 (NEAR-TIE) | gap_pf=2.0102 alt_d=2.2296 (rank=4) -> FAIL
+[SPARSE-LOGITS] step0  rag vs pf       | tok=11236 vs 90700 (DIFF) | gap_pf=2.0102 alt_d=2.2296 (rank=4) -> FAIL
 [SPARSE-ROLLOUT] anchor: pf=7 c8=7 t1=7 rag0=7 rag1=7 | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=0/8 rag_rep=8/8 (rag_ok=1)
 
+[FAIL] REAL-ENGINE SPARSE PARITY SUITE FAILED (2gpu / Q8_0)
+[EXIT=5] 2gpu_Q8_0_f32_router=0
+
+########################################################################
+# CASE: 2gpu_Q8_0_f32_router=1
+# CMD:  env SILEX_F32_ROUTER=1 ./build/test_m3_longctx --sparse-parity /data/Strata-data/models/Qwen4-35B-A3B/qwen4-35b-a3b-Q8_0-trunk40.gguf /data/Strata-data/models/Qwen4-35B-A3B/Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf --prompt-file real_cpp_2560:tests/fixtures/real_cpp_2560.bin --prompt-file real_prose_2563:tests/fixtures/real_prose_2563.bin --prompt-file real_python_2601:tests/fixtures/real_python_2601.bin
+########################################################################
 [silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
-[silex] Loaded UD-IQ4_XS SOA TP=2/EP=2 (172/224 experts, 140 shared [32..172)) in 43.71 s | GPU0=13.20/19.25 GiB clean, GPU1=16.76/22.56 GiB clean
+[silex] Loaded Q8_0 SOA TP=2/EP=2 (116/140 experts, 0 shared [116..116)) in 37.62 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
 [silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
 ========================================================================
-[SPARSE-PARITY-HEADER] engine=2gpu quant=UD-IQ4_XS git_commit=1117b1a git_dirty=0 utc=2026-12-10T23:40:40Z
-[SPARSE-PARITY-HEADER] gpu=0 (NVIDIA GeForce RTX 3090 sm_86) chunk_size=256 moe_hw16=1 f32_router=0 strict_det_repeat=0 prompts=3
-========================================================================
-
---- Prompt: real_cpp_2560 (len=2560, n_blocks_last=639, n_blocks_next=640) ---
-[SPARSE-KPOOL ] blocks=640 (boundary=20, chunk=256) | cos_mean=0.996749 cos_min=0.919735 (blk=465) | boundary_cos_min=0.952845 interior_cos_min=0.919735 | max_abs=1.4910
-[ABLATE-C8-KPL] blocks=640 (boundary=640, chunk=8) | cos_mean=0.996736 cos_min=0.923556 (blk=465) | boundary_cos_min=0.923556 interior_cos_min=1.000000 | max_abs=1.1774
-[SPARSE-PARITY] TC_prefill(256) vs 1tok (last)     | exact=140/512 set=490/512 | max_d=0.6368 (0.088xspan) rms_d=0.2191 (0.030xspan) span=7.25 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact=156/512 set=488/512 | max_d=0.9263 (0.124xspan) rms_d=0.3162 (0.042xspan) span=7.49 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] post_prefill vs 1tok (+1)          | exact=155/512 set=500/512 | max_d=0.7526 (0.099xspan) rms_d=0.1761 (0.023xspan) span=7.59 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] ragged_B2 vs single (+1)           | exact=112/512 set=504/512 | max_d=0.3424 (0.046xspan) rms_d=0.1560 (0.021xspan) span=7.43 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] ragged_B2 repeat (+1)              | exact=512/512 set=512/512 | max_d=0.0000 (0.000xspan) rms_d=0.0000 (0.000xspan) span=7.43 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-LOGITS] anchor pf vs t1        | tok=760 vs 760 (MATCH) | gap_A=2.9865 (top2=13784) alt_dA=0.0000 (rank=1) | gap_B=2.1505 (top2=1919) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 760 (MATCH) | gap_A=2.6120 (top2=1919) alt_dA=0.0000 (rank=1) | gap_B=2.1505 (top2=1919) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-LOGITS] step0  pf vs t1        | tok=1156 vs 1156 (MATCH) | gap_A=3.8813 (top2=1785) alt_dA=0.0000 (rank=1) | gap_B=5.2777 (top2=1785) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-ROLLOUT] anchor: pf=760 c8=760 t1=760 rag0=760 rag1=760 | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
-
---- Prompt: real_prose_2563 (len=2563, n_blocks_last=640, n_blocks_next=640) ---
-[SPARSE-KPOOL ] blocks=640 (boundary=20, chunk=256) | cos_mean=0.995648 cos_min=0.826479 (blk=496) | boundary_cos_min=0.991811 interior_cos_min=0.826479 | max_abs=1.9277
-[ABLATE-C8-KPL] blocks=640 (boundary=640, chunk=8) | cos_mean=0.995537 cos_min=0.847662 (blk=100) | boundary_cos_min=0.847662 interior_cos_min=1.000000 | max_abs=1.4051
-[SPARSE-PARITY] TC_prefill(256) vs 1tok (last)     | exact= 93/512 set=493/512 | max_d=1.0879 (0.147xspan) rms_d=0.2236 (0.030xspan) span=7.42 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact=105/512 set=489/512 | max_d=0.7470 (0.097xspan) rms_d=0.2430 (0.032xspan) span=7.67 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] post_prefill vs 1tok (+1)          | exact=234/512 set=501/512 | max_d=1.2405 (0.156xspan) rms_d=0.2009 (0.025xspan) span=7.95 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] ragged_B2 vs single (+1)           | exact=323/512 set=508/512 | max_d=0.1812 (0.022xspan) rms_d=0.0639 (0.008xspan) span=8.07 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] ragged_B2 repeat (+1)              | exact=351/512 set=506/512 | max_d=0.1899 (0.024xspan) rms_d=0.0730 (0.009xspan) span=8.07 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-LOGITS] anchor pf vs t1        | tok=760 vs 760 (MATCH) | gap_A=0.5471 (top2=1596) alt_dA=0.0000 (rank=1) | gap_B=1.8840 (top2=9764) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 760 (MATCH) | gap_A=1.4916 (top2=1596) alt_dA=0.0000 (rank=1) | gap_B=1.8840 (top2=9764) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-LOGITS] step0  pf vs t1        | tok=1156 vs 1156 (MATCH) | gap_A=7.4324 (top2=2128) alt_dA=0.0000 (rank=1) | gap_B=7.9908 (top2=2128) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-ROLLOUT] anchor: pf=760 c8=760 t1=760 rag0=760 rag1=760 | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
-
---- Prompt: real_python_2601 (len=2601, n_blocks_last=650, n_blocks_next=650) ---
-[SPARSE-KPOOL ] blocks=650 (boundary=22, chunk=256) | cos_mean=0.997032 cos_min=0.933261 (blk=447) | boundary_cos_min=0.933261 interior_cos_min=0.952303 | max_abs=1.0741
-[ABLATE-C8-KPL] blocks=650 (boundary=650, chunk=8) | cos_mean=0.996618 cos_min=0.860640 (blk=536) | boundary_cos_min=0.860640 interior_cos_min=1.000000 | max_abs=1.4322
-[SPARSE-PARITY] TC_prefill(256) vs 1tok (last)     | exact=121/512 set=479/512 | max_d=1.1884 (0.178xspan) rms_d=0.3015 (0.045xspan) span=6.68 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact= 85/512 set=481/512 | max_d=1.0073 (0.157xspan) rms_d=0.3223 (0.050xspan) span=6.42 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] post_prefill vs 1tok (+1)          | exact=147/512 set=497/512 | max_d=0.8214 (0.108xspan) rms_d=0.2400 (0.032xspan) span=7.61 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] ragged_B2 vs single (+1)           | exact=224/512 set=502/512 | max_d=0.4605 (0.059xspan) rms_d=0.1501 (0.019xspan) span=7.83 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] ragged_B2 repeat (+1)              | exact=512/512 set=512/512 | max_d=0.0000 (0.000xspan) rms_d=0.0000 (0.000xspan) span=7.83 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-LOGITS] anchor pf vs t1        | tok=760 vs 760 (MATCH) | gap_A=0.5813 (top2=5170) alt_dA=0.0000 (rank=1) | gap_B=1.6035 (top2=77264) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 760 (MATCH) | gap_A=0.9866 (top2=9764) alt_dA=0.0000 (rank=1) | gap_B=1.6035 (top2=77264) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-LOGITS] step0  pf vs t1        | tok=1156 vs 1156 (MATCH) | gap_A=4.0940 (top2=1970) alt_dA=0.0000 (rank=1) | gap_B=3.9661 (top2=1970) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-ROLLOUT] anchor: pf=760 c8=760 t1=760 rag0=760 rag1=760 | greedy_8tok_prefix: pf_vs_t1=2/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
-
-[PASS] REAL-ENGINE SPARSE PARITY SUITE PASSED (2gpu / UD-IQ4_XS, 3 prompts)!
-
-[silex-1gpu] Loaded UD-IQ4_XS EP=1/TP=1 on GPU1 in 15.49 s | weights=19.79 GiB, free=3.28 GiB | q6k_lm=1 q6k_hc=0
-[silex-1gpu] Captured CUDA Graphs on GPU1 (T=1 + T=2..8 greedy/stoch + T=16 verify + commit[1..8], 40L, ZERO AllReduce!)
-========================================================================
-[SPARSE-PARITY-HEADER] engine=1gpu quant=UD-IQ4_XS git_commit=1117b1a git_dirty=0 utc=2026-12-10T23:42:01Z
-[SPARSE-PARITY-HEADER] gpu=1 (NVIDIA GeForce RTX 3090 sm_86) chunk_size=64 moe_hw16=1 f32_router=0 strict_det_repeat=0 prompts=3
-========================================================================
-
---- Prompt: real_cpp_2560 (len=2560, n_blocks_last=639, n_blocks_next=640) ---
-[SPARSE-KPOOL ] blocks=640 (boundary=80, chunk=64) | cos_mean=0.996711 cos_min=0.929607 (blk=48) | boundary_cos_min=0.929607 interior_cos_min=0.939314 | max_abs=1.2465
-[ABLATE-C8-KPL] blocks=640 (boundary=640, chunk=8) | cos_mean=0.996667 cos_min=0.876034 (blk=48) | boundary_cos_min=0.876034 interior_cos_min=1.000000 | max_abs=1.6958
-[SPARSE-PARITY] chunk64_prefill vs 1tok (last)     | exact=113/512 set=488/512 | max_d=1.0243 (0.141xspan) rms_d=0.3089 (0.042xspan) span=7.28 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact=127/512 set=493/512 | max_d=0.9875 (0.138xspan) rms_d=0.2792 (0.039xspan) span=7.16 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] post_prefill vs 1tok (+1)          | exact=125/512 set=495/512 | max_d=0.8956 (0.118xspan) rms_d=0.2460 (0.032xspan) span=7.59 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] ragged_B2 vs single (+1)           | exact=214/512 set=507/512 | max_d=0.2778 (0.036xspan) rms_d=0.1189 (0.016xspan) span=7.62 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] ragged_B2 repeat (+1)              | exact=512/512 set=512/512 | max_d=0.0000 (0.000xspan) rms_d=0.0000 (0.000xspan) span=7.62 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-LOGITS] anchor pf vs t1        | tok=760 vs 760 (MATCH) | gap_A=1.6416 (top2=9764) alt_dA=0.0000 (rank=1) | gap_B=2.2337 (top2=1919) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 760 (MATCH) | gap_A=2.0364 (top2=1596) alt_dA=0.0000 (rank=1) | gap_B=2.2337 (top2=1919) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-LOGITS] step0  pf vs t1        | tok=1156 vs 1156 (MATCH) | gap_A=3.6928 (top2=1970) alt_dA=0.0000 (rank=1) | gap_B=4.7833 (top2=1785) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-ROLLOUT] anchor: pf=760 c8=760 t1=760 rag0=760 rag1=760 | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
-
---- Prompt: real_prose_2563 (len=2563, n_blocks_last=640, n_blocks_next=640) ---
-[SPARSE-KPOOL ] blocks=640 (boundary=80, chunk=64) | cos_mean=0.995661 cos_min=0.869506 (blk=100) | boundary_cos_min=0.960759 interior_cos_min=0.869506 | max_abs=1.6900
-[ABLATE-C8-KPL] blocks=640 (boundary=640, chunk=8) | cos_mean=0.995908 cos_min=0.922266 (blk=114) | boundary_cos_min=0.922266 interior_cos_min=1.000000 | max_abs=1.7395
-[SPARSE-PARITY] chunk64_prefill vs 1tok (last)     | exact=143/512 set=498/512 | max_d=0.8562 (0.112xspan) rms_d=0.1684 (0.022xspan) span=7.66 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact=214/512 set=493/512 | max_d=0.6984 (0.096xspan) rms_d=0.1745 (0.024xspan) span=7.24 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] post_prefill vs 1tok (+1)          | exact=196/512 set=500/512 | max_d=1.1003 (0.135xspan) rms_d=0.1799 (0.022xspan) span=8.17 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] ragged_B2 vs single (+1)           | exact=127/512 set=504/512 | max_d=0.2874 (0.034xspan) rms_d=0.0963 (0.011xspan) span=8.52 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] ragged_B2 repeat (+1)              | exact=176/512 set=506/512 | max_d=0.2764 (0.032xspan) rms_d=0.1039 (0.012xspan) span=8.52 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-LOGITS] anchor pf vs t1        | tok=760 vs 760 (MATCH) | gap_A=1.7334 (top2=9764) alt_dA=0.0000 (rank=1) | gap_B=0.9108 (top2=7) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 760 (MATCH) | gap_A=1.8821 (top2=7) alt_dA=0.0000 (rank=1) | gap_B=0.9108 (top2=7) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-LOGITS] step0  pf vs t1        | tok=1156 vs 1156 (MATCH) | gap_A=7.6146 (top2=2128) alt_dA=0.0000 (rank=1) | gap_B=8.3915 (top2=2128) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-ROLLOUT] anchor: pf=760 c8=760 t1=760 rag0=760 rag1=760 | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
-
---- Prompt: real_python_2601 (len=2601, n_blocks_last=650, n_blocks_next=650) ---
-[SPARSE-KPOOL ] blocks=650 (boundary=82, chunk=64) | cos_mean=0.997358 cos_min=0.910006 (blk=536) | boundary_cos_min=0.925542 interior_cos_min=0.910006 | max_abs=1.3010
-[ABLATE-C8-KPL] blocks=650 (boundary=650, chunk=8) | cos_mean=0.997293 cos_min=0.863543 (blk=447) | boundary_cos_min=0.863543 interior_cos_min=1.000000 | max_abs=1.4039
-[SPARSE-PARITY] chunk64_prefill vs 1tok (last)     | exact=113/512 set=492/512 | max_d=0.7171 (0.109xspan) rms_d=0.2389 (0.036xspan) span=6.56 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact=157/512 set=487/512 | max_d=1.0033 (0.159xspan) rms_d=0.2767 (0.044xspan) span=6.32 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] post_prefill vs 1tok (+1)          | exact=108/512 set=493/512 | max_d=0.8596 (0.112xspan) rms_d=0.1886 (0.025xspan) span=7.66 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] ragged_B2 vs single (+1)           | exact=336/512 set=506/512 | max_d=0.2092 (0.027xspan) rms_d=0.0717 (0.009xspan) span=7.75 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] ragged_B2 repeat (+1)              | exact=512/512 set=512/512 | max_d=0.0000 (0.000xspan) rms_d=0.0000 (0.000xspan) span=7.75 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-LOGITS] anchor pf vs t1        | tok=760 vs 7 (NEAR-TIE) | gap_A=1.6011 (top2=9764) alt_dA=4.5997 (rank=19) | gap_B=0.7707 (top2=760) alt_dB=0.7707 (rank=2) -> FAIL
-[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 7 (NEAR-TIE) | gap_A=0.6817 (top2=7) alt_dA=0.6817 (rank=2) | gap_B=0.7707 (top2=760) alt_dB=0.7707 (rank=2) -> FAIL
-[SPARSE-LOGITS] step0  pf vs t1        | tok=1156 vs 1156 (MATCH) | gap_A=2.7592 (top2=1970) alt_dA=0.0000 (rank=1) | gap_B=2.0593 (top2=1970) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-ROLLOUT] anchor: pf=760 c8=760 t1=7 rag0=760 rag1=760 | greedy_8tok_prefix: pf_vs_t1=2/8 rag_vs_pf=2/8 rag_rep=8/8 (rag_ok=1)
-
-=== ABLATION B: SILEX_F32_ROUTER=1 (uniform F32 router on T=1, T<=8, T>8, ragged) ===
-[silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
-[silex] Loaded Q8_0 SOA TP=2/EP=2 (116/140 experts, 0 shared [116..116)) in 58.14 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
-[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
-========================================================================
-[SPARSE-PARITY-HEADER] engine=2gpu quant=Q8_0 git_commit=1117b1a git_dirty=0 utc=2026-12-10T23:44:20Z
+[SPARSE-PARITY-HEADER] engine=2gpu quant=Q8_0 git_commit=a575557 git_dirty=0 utc=2026-12-11T01:30:34Z
 [SPARSE-PARITY-HEADER] gpu=0 (NVIDIA GeForce RTX 3090 sm_86) chunk_size=256 moe_hw16=1 f32_router=1 strict_det_repeat=1 prompts=3
 ========================================================================
 
@@ -195,51 +112,229 @@ real_python_2601: len=2601 sha256=18a401ab1f756228 path=/tmp/silex_sp_prompts/re
 [SPARSE-ROLLOUT] anchor: pf=9764 c8=7 t1=7 rag0=9764 rag1=9764 | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
 
 [PASS] REAL-ENGINE SPARSE PARITY SUITE PASSED (2gpu / Q8_0, 3 prompts)!
+[EXIT=0] 2gpu_Q8_0_f32_router=1
 
-[silex-1gpu] Loaded UD-IQ4_XS EP=1/TP=1 on GPU1 in 17.45 s | weights=19.79 GiB, free=3.28 GiB | q6k_lm=1 q6k_hc=0
+########################################################################
+# CASE: 2gpu_UD-IQ4_XS_f32_router=0
+# CMD:  env SILEX_F32_ROUTER=0 ./build/test_m3_longctx --sparse-parity /data/Strata-data/models/Qwen4-35B-A3B/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf /data/Strata-data/models/Qwen4-35B-A3B/Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf --prompt-file real_cpp_2560:tests/fixtures/real_cpp_2560.bin --prompt-file real_prose_2563:tests/fixtures/real_prose_2563.bin --prompt-file real_python_2601:tests/fixtures/real_python_2601.bin
+########################################################################
+[silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
+[silex] Loaded UD-IQ4_XS SOA TP=2/EP=2 (172/224 experts, 140 shared [32..172)) in 37.53 s | GPU0=13.20/19.25 GiB clean, GPU1=16.76/22.56 GiB clean
+[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
+========================================================================
+[SPARSE-PARITY-HEADER] engine=2gpu quant=UD-IQ4_XS git_commit=a575557 git_dirty=0 utc=2026-12-11T01:32:24Z
+[SPARSE-PARITY-HEADER] gpu=0 (NVIDIA GeForce RTX 3090 sm_86) chunk_size=256 moe_hw16=1 f32_router=0 strict_det_repeat=0 prompts=3
+========================================================================
+
+--- Prompt: real_cpp_2560 (len=2560, n_blocks_last=639, n_blocks_next=640) ---
+[SPARSE-KPOOL ] blocks=640 (boundary=20, chunk=256) | cos_mean=0.996749 cos_min=0.919735 (blk=465) | boundary_cos_min=0.952845 interior_cos_min=0.919735 | max_abs=1.4910
+[ABLATE-C8-KPL] blocks=640 (boundary=640, chunk=8) | cos_mean=0.996456 cos_min=0.888804 (blk=172) | boundary_cos_min=0.888804 interior_cos_min=1.000000 | max_abs=1.3906
+[SPARSE-PARITY] TC_prefill(256) vs 1tok (last)     | exact=140/512 set=490/512 | max_d=0.6368 (0.088xspan) rms_d=0.2191 (0.030xspan) span=7.25 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact=159/512 set=485/512 | max_d=1.1964 (0.158xspan) rms_d=0.4953 (0.065xspan) span=7.56 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] post_prefill vs 1tok (+1)          | exact=155/512 set=500/512 | max_d=0.7526 (0.099xspan) rms_d=0.1761 (0.023xspan) span=7.59 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 vs single (+1)           | exact=112/512 set=504/512 | max_d=0.3424 (0.046xspan) rms_d=0.1560 (0.021xspan) span=7.43 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 repeat (+1)              | exact=512/512 set=512/512 | max_d=0.0000 (0.000xspan) rms_d=0.0000 (0.000xspan) span=7.43 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-LOGITS] anchor pf vs t1        | tok=760 vs 760 (MATCH) | gap_A=2.9865 (top2=13784) alt_dA=0.0000 (rank=1) | gap_B=2.1505 (top2=1919) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 760 (MATCH) | gap_A=2.8372 (top2=9764) alt_dA=0.0000 (rank=1) | gap_B=2.1505 (top2=1919) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] step0  pf vs t1        | tok=1156 vs 1156 (MATCH) | gap_A=3.8813 (top2=1785) alt_dA=0.0000 (rank=1) | gap_B=5.2777 (top2=1785) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-ROLLOUT] anchor: pf=760 c8=760 t1=760 rag0=760 rag1=760 | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
+
+--- Prompt: real_prose_2563 (len=2563, n_blocks_last=640, n_blocks_next=640) ---
+[SPARSE-KPOOL ] blocks=640 (boundary=20, chunk=256) | cos_mean=0.995648 cos_min=0.826479 (blk=496) | boundary_cos_min=0.991811 interior_cos_min=0.826479 | max_abs=1.9277
+[ABLATE-C8-KPL] blocks=640 (boundary=640, chunk=8) | cos_mean=0.995715 cos_min=0.910247 (blk=338) | boundary_cos_min=0.910247 interior_cos_min=1.000000 | max_abs=1.6937
+[SPARSE-PARITY] TC_prefill(256) vs 1tok (last)     | exact=110/512 set=492/512 | max_d=1.1905 (0.160xspan) rms_d=0.2436 (0.033xspan) span=7.46 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact=130/512 set=489/512 | max_d=1.1169 (0.157xspan) rms_d=0.3023 (0.042xspan) span=7.13 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] post_prefill vs 1tok (+1)          | exact=329/512 set=502/512 | max_d=1.1823 (0.146xspan) rms_d=0.1880 (0.023xspan) span=8.09 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 vs single (+1)           | exact=108/512 set=505/512 | max_d=0.2863 (0.034xspan) rms_d=0.0774 (0.009xspan) span=8.33 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 repeat (+1)              | exact=103/512 set=504/512 | max_d=0.3213 (0.039xspan) rms_d=0.1109 (0.013xspan) span=8.33 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-LOGITS] anchor pf vs t1        | tok=760 vs 760 (MATCH) | gap_A=0.1542 (top2=1596) alt_dA=0.0000 (rank=1) | gap_B=1.8840 (top2=9764) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 760 (MATCH) | gap_A=1.7706 (top2=7) alt_dA=0.0000 (rank=1) | gap_B=1.8840 (top2=9764) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] step0  pf vs t1        | tok=1156 vs 1156 (MATCH) | gap_A=7.2871 (top2=2128) alt_dA=0.0000 (rank=1) | gap_B=7.9908 (top2=2128) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-ROLLOUT] anchor: pf=760 c8=760 t1=760 rag0=760 rag1=760 | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
+
+--- Prompt: real_python_2601 (len=2601, n_blocks_last=650, n_blocks_next=650) ---
+[SPARSE-KPOOL ] blocks=650 (boundary=22, chunk=256) | cos_mean=0.997032 cos_min=0.933261 (blk=447) | boundary_cos_min=0.933261 interior_cos_min=0.952303 | max_abs=1.0741
+[ABLATE-C8-KPL] blocks=650 (boundary=650, chunk=8) | cos_mean=0.996667 cos_min=0.899690 (blk=447) | boundary_cos_min=0.899690 interior_cos_min=1.000000 | max_abs=1.6661
+[SPARSE-PARITY] TC_prefill(256) vs 1tok (last)     | exact=121/512 set=479/512 | max_d=1.1884 (0.178xspan) rms_d=0.3015 (0.045xspan) span=6.68 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact=129/512 set=482/512 | max_d=1.2250 (0.196xspan) rms_d=0.2619 (0.042xspan) span=6.24 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] post_prefill vs 1tok (+1)          | exact=147/512 set=497/512 | max_d=0.8214 (0.108xspan) rms_d=0.2400 (0.032xspan) span=7.61 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 vs single (+1)           | exact=224/512 set=502/512 | max_d=0.4605 (0.059xspan) rms_d=0.1501 (0.019xspan) span=7.83 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 repeat (+1)              | exact=512/512 set=512/512 | max_d=0.0000 (0.000xspan) rms_d=0.0000 (0.000xspan) span=7.83 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-LOGITS] anchor pf vs t1        | tok=760 vs 760 (MATCH) | gap_A=0.5813 (top2=5170) alt_dA=0.0000 (rank=1) | gap_B=1.6035 (top2=77264) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 760 (MATCH) | gap_A=0.9372 (top2=90700) alt_dA=0.0000 (rank=1) | gap_B=1.6035 (top2=77264) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] step0  pf vs t1        | tok=1156 vs 1156 (MATCH) | gap_A=4.0940 (top2=1970) alt_dA=0.0000 (rank=1) | gap_B=3.9661 (top2=1970) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-ROLLOUT] anchor: pf=760 c8=760 t1=760 rag0=760 rag1=760 | greedy_8tok_prefix: pf_vs_t1=2/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
+
+[PASS] REAL-ENGINE SPARSE PARITY SUITE PASSED (2gpu / UD-IQ4_XS, 3 prompts)!
+[EXIT=0] 2gpu_UD-IQ4_XS_f32_router=0
+
+########################################################################
+# CASE: 2gpu_UD-IQ4_XS_f32_router=1
+# CMD:  env SILEX_F32_ROUTER=1 ./build/test_m3_longctx --sparse-parity /data/Strata-data/models/Qwen4-35B-A3B/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf /data/Strata-data/models/Qwen4-35B-A3B/Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf --prompt-file real_cpp_2560:tests/fixtures/real_cpp_2560.bin --prompt-file real_prose_2563:tests/fixtures/real_prose_2563.bin --prompt-file real_python_2601:tests/fixtures/real_python_2601.bin
+########################################################################
+[silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
+[silex] Loaded UD-IQ4_XS SOA TP=2/EP=2 (172/224 experts, 140 shared [32..172)) in 40.31 s | GPU0=13.20/19.25 GiB clean, GPU1=16.76/22.56 GiB clean
+[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
+========================================================================
+[SPARSE-PARITY-HEADER] engine=2gpu quant=UD-IQ4_XS git_commit=a575557 git_dirty=0 utc=2026-12-11T01:34:11Z
+[SPARSE-PARITY-HEADER] gpu=0 (NVIDIA GeForce RTX 3090 sm_86) chunk_size=256 moe_hw16=1 f32_router=1 strict_det_repeat=0 prompts=3
+========================================================================
+
+--- Prompt: real_cpp_2560 (len=2560, n_blocks_last=639, n_blocks_next=640) ---
+[SPARSE-KPOOL ] blocks=640 (boundary=20, chunk=256) | cos_mean=0.996518 cos_min=0.924859 (blk=51) | boundary_cos_min=0.968882 interior_cos_min=0.924859 | max_abs=1.3430
+[ABLATE-C8-KPL] blocks=640 (boundary=640, chunk=8) | cos_mean=0.996715 cos_min=0.921649 (blk=528) | boundary_cos_min=0.921649 interior_cos_min=1.000000 | max_abs=1.1581
+[SPARSE-PARITY] TC_prefill(256) vs 1tok (last)     | exact=220/512 set=496/512 | max_d=1.2111 (0.162xspan) rms_d=0.2110 (0.028xspan) span=7.49 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact=115/512 set=493/512 | max_d=0.8991 (0.120xspan) rms_d=0.2503 (0.033xspan) span=7.51 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] post_prefill vs 1tok (+1)          | exact=198/512 set=495/512 | max_d=1.2161 (0.153xspan) rms_d=0.2790 (0.035xspan) span=7.93 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 vs single (+1)           | exact=256/512 set=504/512 | max_d=0.3670 (0.046xspan) rms_d=0.1287 (0.016xspan) span=8.00 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 repeat (+1)              | exact=512/512 set=512/512 | max_d=0.0000 (0.000xspan) rms_d=0.0000 (0.000xspan) span=8.00 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-LOGITS] anchor pf vs t1        | tok=760 vs 760 (MATCH) | gap_A=2.4306 (top2=9764) alt_dA=0.0000 (rank=1) | gap_B=1.4085 (top2=1919) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 760 (MATCH) | gap_A=2.2328 (top2=1596) alt_dA=0.0000 (rank=1) | gap_B=1.4085 (top2=1919) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] step0  pf vs t1        | tok=1156 vs 1156 (MATCH) | gap_A=3.1577 (top2=1970) alt_dA=0.0000 (rank=1) | gap_B=3.1881 (top2=1970) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-ROLLOUT] anchor: pf=760 c8=760 t1=760 rag0=760 rag1=760 | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
+
+--- Prompt: real_prose_2563 (len=2563, n_blocks_last=640, n_blocks_next=640) ---
+[SPARSE-KPOOL ] blocks=640 (boundary=20, chunk=256) | cos_mean=0.994767 cos_min=0.753505 (blk=496) | boundary_cos_min=0.955797 interior_cos_min=0.753505 | max_abs=1.6823
+[ABLATE-C8-KPL] blocks=640 (boundary=640, chunk=8) | cos_mean=0.995382 cos_min=0.846812 (blk=496) | boundary_cos_min=0.846812 interior_cos_min=1.000000 | max_abs=1.4240
+[SPARSE-PARITY] TC_prefill(256) vs 1tok (last)     | exact=138/512 set=489/512 | max_d=1.7683 (0.246xspan) rms_d=0.2676 (0.037xspan) span=7.19 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact=164/512 set=495/512 | max_d=1.8096 (0.227xspan) rms_d=0.2319 (0.029xspan) span=7.98 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] post_prefill vs 1tok (+1)          | exact=208/512 set=503/512 | max_d=1.7073 (0.207xspan) rms_d=0.2052 (0.025xspan) span=8.25 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 vs single (+1)           | exact=294/512 set=510/512 | max_d=0.1196 (0.014xspan) rms_d=0.0389 (0.005xspan) span=8.31 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 repeat (+1)              | exact=298/512 set=506/512 | max_d=0.2916 (0.035xspan) rms_d=0.0903 (0.011xspan) span=8.31 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-LOGITS] anchor pf vs t1        | tok=760 vs 760 (MATCH) | gap_A=0.6804 (top2=1596) alt_dA=0.0000 (rank=1) | gap_B=0.1090 (top2=7) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 760 (MATCH) | gap_A=1.8919 (top2=9764) alt_dA=0.0000 (rank=1) | gap_B=0.1090 (top2=7) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] step0  pf vs t1        | tok=1156 vs 1156 (MATCH) | gap_A=8.2847 (top2=3766) alt_dA=0.0000 (rank=1) | gap_B=6.8323 (top2=2128) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-ROLLOUT] anchor: pf=760 c8=760 t1=760 rag0=760 rag1=760 | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
+
+--- Prompt: real_python_2601 (len=2601, n_blocks_last=650, n_blocks_next=650) ---
+[SPARSE-KPOOL ] blocks=650 (boundary=22, chunk=256) | cos_mean=0.996752 cos_min=0.911086 (blk=513) | boundary_cos_min=0.917996 interior_cos_min=0.911086 | max_abs=1.5540
+[ABLATE-C8-KPL] blocks=650 (boundary=650, chunk=8) | cos_mean=0.997012 cos_min=0.908430 (blk=513) | boundary_cos_min=0.908430 interior_cos_min=1.000000 | max_abs=1.5280
+[SPARSE-PARITY] TC_prefill(256) vs 1tok (last)     | exact=144/512 set=488/512 | max_d=0.8297 (0.120xspan) rms_d=0.2319 (0.034xspan) span=6.91 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact=115/512 set=493/512 | max_d=0.7655 (0.124xspan) rms_d=0.1905 (0.031xspan) span=6.17 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] post_prefill vs 1tok (+1)          | exact=180/512 set=494/512 | max_d=0.8201 (0.100xspan) rms_d=0.2375 (0.029xspan) span=8.16 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 vs single (+1)           | exact=143/512 set=499/512 | max_d=0.3393 (0.042xspan) rms_d=0.1047 (0.013xspan) span=8.09 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 repeat (+1)              | exact=512/512 set=512/512 | max_d=0.0000 (0.000xspan) rms_d=0.0000 (0.000xspan) span=8.09 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-LOGITS] anchor pf vs t1        | tok=760 vs 760 (MATCH) | gap_A=0.4219 (top2=7) alt_dA=0.0000 (rank=1) | gap_B=0.9322 (top2=40) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 760 (MATCH) | gap_A=1.4122 (top2=1919) alt_dA=0.0000 (rank=1) | gap_B=0.9322 (top2=40) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] step0  pf vs t1        | tok=1156 vs 1156 (MATCH) | gap_A=3.9151 (top2=1970) alt_dA=0.0000 (rank=1) | gap_B=2.2633 (top2=1970) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-ROLLOUT] anchor: pf=760 c8=760 t1=760 rag0=760 rag1=760 | greedy_8tok_prefix: pf_vs_t1=2/8 rag_vs_pf=2/8 rag_rep=8/8 (rag_ok=1)
+
+[FAIL] REAL-ENGINE SPARSE PARITY SUITE FAILED (2gpu / UD-IQ4_XS)
+[EXIT=5] 2gpu_UD-IQ4_XS_f32_router=1
+
+########################################################################
+# CASE: 1gpu_UD-IQ4_XS_f32_router=0
+# CMD:  env SILEX_F32_ROUTER=0 ./build/test_m5_1gpu --gpu-id 1 --trunk /data/Strata-data/models/Qwen4-35B-A3B/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf --ple /data/Strata-data/models/Qwen4-35B-A3B/Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf --sparse-parity --sp-prompt real_cpp_2560:tests/fixtures/real_cpp_2560.bin --sp-prompt real_prose_2563:tests/fixtures/real_prose_2563.bin --sp-prompt real_python_2601:tests/fixtures/real_python_2601.bin
+########################################################################
+[silex-1gpu] Loaded UD-IQ4_XS EP=1/TP=1 on GPU1 in 14.07 s | weights=19.79 GiB, free=3.28 GiB | q6k_lm=1 q6k_hc=0
 [silex-1gpu] Captured CUDA Graphs on GPU1 (T=1 + T=2..8 greedy/stoch + T=16 verify + commit[1..8], 40L, ZERO AllReduce!)
 ========================================================================
-[SPARSE-PARITY-HEADER] engine=1gpu quant=UD-IQ4_XS git_commit=1117b1a git_dirty=0 utc=2026-12-10T23:45:51Z
+[SPARSE-PARITY-HEADER] engine=1gpu quant=UD-IQ4_XS git_commit=a575557 git_dirty=0 utc=2026-12-11T01:35:32Z
+[SPARSE-PARITY-HEADER] gpu=1 (NVIDIA GeForce RTX 3090 sm_86) chunk_size=64 moe_hw16=1 f32_router=0 strict_det_repeat=0 prompts=3
+========================================================================
+
+--- Prompt: real_cpp_2560 (len=2560, n_blocks_last=639, n_blocks_next=640) ---
+[SPARSE-KPOOL ] blocks=640 (boundary=80, chunk=64) | cos_mean=0.996711 cos_min=0.929607 (blk=48) | boundary_cos_min=0.929607 interior_cos_min=0.939314 | max_abs=1.2465
+[ABLATE-C8-KPL] blocks=640 (boundary=640, chunk=8) | cos_mean=0.996327 cos_min=0.907301 (blk=57) | boundary_cos_min=0.907301 interior_cos_min=1.000000 | max_abs=1.2872
+[SPARSE-PARITY] chunk64_prefill vs 1tok (last)     | exact=113/512 set=488/512 | max_d=1.0243 (0.141xspan) rms_d=0.3089 (0.042xspan) span=7.28 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact=100/512 set=489/512 | max_d=0.8408 (0.120xspan) rms_d=0.2285 (0.033xspan) span=7.02 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] post_prefill vs 1tok (+1)          | exact=125/512 set=495/512 | max_d=0.8956 (0.118xspan) rms_d=0.2460 (0.032xspan) span=7.59 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 vs single (+1)           | exact=214/512 set=507/512 | max_d=0.2778 (0.036xspan) rms_d=0.1189 (0.016xspan) span=7.62 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 repeat (+1)              | exact=512/512 set=512/512 | max_d=0.0000 (0.000xspan) rms_d=0.0000 (0.000xspan) span=7.62 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-LOGITS] anchor pf vs t1        | tok=760 vs 760 (MATCH) | gap_A=1.6416 (top2=9764) alt_dA=0.0000 (rank=1) | gap_B=2.2337 (top2=1919) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 760 (MATCH) | gap_A=2.1920 (top2=13784) alt_dA=0.0000 (rank=1) | gap_B=2.2337 (top2=1919) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] step0  pf vs t1        | tok=1156 vs 1156 (MATCH) | gap_A=3.6928 (top2=1970) alt_dA=0.0000 (rank=1) | gap_B=4.7833 (top2=1785) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-ROLLOUT] anchor: pf=760 c8=760 t1=760 rag0=760 rag1=760 | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
+
+--- Prompt: real_prose_2563 (len=2563, n_blocks_last=640, n_blocks_next=640) ---
+[SPARSE-KPOOL ] blocks=640 (boundary=80, chunk=64) | cos_mean=0.995661 cos_min=0.869506 (blk=100) | boundary_cos_min=0.960759 interior_cos_min=0.869506 | max_abs=1.6900
+[ABLATE-C8-KPL] blocks=640 (boundary=640, chunk=8) | cos_mean=0.995882 cos_min=0.892181 (blk=100) | boundary_cos_min=0.892181 interior_cos_min=1.000000 | max_abs=1.4501
+[SPARSE-PARITY] chunk64_prefill vs 1tok (last)     | exact=129/512 set=492/512 | max_d=0.9340 (0.120xspan) rms_d=0.2644 (0.034xspan) span=7.77 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact= 94/512 set=489/512 | max_d=1.2081 (0.167xspan) rms_d=0.2596 (0.036xspan) span=7.22 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] post_prefill vs 1tok (+1)          | exact=134/512 set=500/512 | max_d=1.1323 (0.135xspan) rms_d=0.1739 (0.021xspan) span=8.36 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 vs single (+1)           | exact=155/512 set=504/512 | max_d=0.4416 (0.055xspan) rms_d=0.1322 (0.016xspan) span=8.02 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 repeat (+1)              | exact=134/512 set=500/512 | max_d=0.5639 (0.070xspan) rms_d=0.1971 (0.025xspan) span=8.02 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-LOGITS] anchor pf vs t1        | tok=760 vs 760 (MATCH) | gap_A=0.1643 (top2=9764) alt_dA=0.0000 (rank=1) | gap_B=0.9108 (top2=7) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 760 (MATCH) | gap_A=0.0888 (top2=7) alt_dA=0.0000 (rank=1) | gap_B=0.9108 (top2=7) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] step0  pf vs t1        | tok=1156 vs 1156 (MATCH) | gap_A=7.0337 (top2=9417) alt_dA=0.0000 (rank=1) | gap_B=8.3915 (top2=2128) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-ROLLOUT] anchor: pf=760 c8=760 t1=760 rag0=760 rag1=760 | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
+
+--- Prompt: real_python_2601 (len=2601, n_blocks_last=650, n_blocks_next=650) ---
+[SPARSE-KPOOL ] blocks=650 (boundary=82, chunk=64) | cos_mean=0.997358 cos_min=0.910006 (blk=536) | boundary_cos_min=0.925542 interior_cos_min=0.910006 | max_abs=1.3010
+[ABLATE-C8-KPL] blocks=650 (boundary=650, chunk=8) | cos_mean=0.996764 cos_min=0.837466 (blk=383) | boundary_cos_min=0.837466 interior_cos_min=1.000000 | max_abs=1.7002
+[SPARSE-PARITY] chunk64_prefill vs 1tok (last)     | exact=113/512 set=492/512 | max_d=0.7171 (0.109xspan) rms_d=0.2389 (0.036xspan) span=6.56 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact=107/512 set=490/512 | max_d=0.8118 (0.133xspan) rms_d=0.2216 (0.036xspan) span=6.08 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] post_prefill vs 1tok (+1)          | exact=108/512 set=493/512 | max_d=0.8596 (0.112xspan) rms_d=0.1886 (0.025xspan) span=7.66 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 vs single (+1)           | exact=336/512 set=506/512 | max_d=0.2092 (0.027xspan) rms_d=0.0717 (0.009xspan) span=7.75 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 repeat (+1)              | exact=512/512 set=512/512 | max_d=0.0000 (0.000xspan) rms_d=0.0000 (0.000xspan) span=7.75 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-LOGITS] anchor pf vs t1        | tok=760 vs 7 (DIFF) | gap_A=1.6011 (top2=9764) alt_dA=4.5997 (rank=19) | gap_B=0.7707 (top2=760) alt_dB=0.7707 (rank=2) -> FAIL
+[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 7 (NEAR-TIE) | gap_A=0.4020 (top2=7) alt_dA=0.4020 (rank=2) | gap_B=0.7707 (top2=760) alt_dB=0.7707 (rank=2) -> OK
+[SPARSE-LOGITS] step0  pf vs t1        | tok=1156 vs 1156 (MATCH) | gap_A=2.7592 (top2=1970) alt_dA=0.0000 (rank=1) | gap_B=2.0593 (top2=1970) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-ROLLOUT] anchor: pf=760 c8=760 t1=7 rag0=760 rag1=760 | greedy_8tok_prefix: pf_vs_t1=2/8 rag_vs_pf=2/8 rag_rep=8/8 (rag_ok=1)
+
+[FAIL] REAL-ENGINE SPARSE PARITY SUITE FAILED (1gpu / UD-IQ4_XS)
+[EXIT=5] 1gpu_UD-IQ4_XS_f32_router=0
+
+########################################################################
+# CASE: 1gpu_UD-IQ4_XS_f32_router=1
+# CMD:  env SILEX_F32_ROUTER=1 ./build/test_m5_1gpu --gpu-id 1 --trunk /data/Strata-data/models/Qwen4-35B-A3B/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf --ple /data/Strata-data/models/Qwen4-35B-A3B/Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf --sparse-parity --sp-prompt real_cpp_2560:tests/fixtures/real_cpp_2560.bin --sp-prompt real_prose_2563:tests/fixtures/real_prose_2563.bin --sp-prompt real_python_2601:tests/fixtures/real_python_2601.bin
+########################################################################
+[silex-1gpu] Loaded UD-IQ4_XS EP=1/TP=1 on GPU1 in 13.99 s | weights=19.79 GiB, free=3.28 GiB | q6k_lm=1 q6k_hc=0
+[silex-1gpu] Captured CUDA Graphs on GPU1 (T=1 + T=2..8 greedy/stoch + T=16 verify + commit[1..8], 40L, ZERO AllReduce!)
+========================================================================
+[SPARSE-PARITY-HEADER] engine=1gpu quant=UD-IQ4_XS git_commit=a575557 git_dirty=0 utc=2026-12-11T01:37:08Z
 [SPARSE-PARITY-HEADER] gpu=1 (NVIDIA GeForce RTX 3090 sm_86) chunk_size=64 moe_hw16=1 f32_router=1 strict_det_repeat=0 prompts=3
 ========================================================================
 
 --- Prompt: real_cpp_2560 (len=2560, n_blocks_last=639, n_blocks_next=640) ---
 [SPARSE-KPOOL ] blocks=640 (boundary=80, chunk=64) | cos_mean=0.996402 cos_min=0.917319 (blk=175) | boundary_cos_min=0.917319 interior_cos_min=0.944808 | max_abs=1.2888
-[ABLATE-C8-KPL] blocks=640 (boundary=640, chunk=8) | cos_mean=0.996396 cos_min=0.899841 (blk=175) | boundary_cos_min=0.899841 interior_cos_min=1.000000 | max_abs=1.4560
+[ABLATE-C8-KPL] blocks=640 (boundary=640, chunk=8) | cos_mean=0.996181 cos_min=0.905746 (blk=528) | boundary_cos_min=0.905746 interior_cos_min=1.000000 | max_abs=1.3414
 [SPARSE-PARITY] chunk64_prefill vs 1tok (last)     | exact=173/512 set=499/512 | max_d=0.6875 (0.093xspan) rms_d=0.2362 (0.032xspan) span=7.38 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact=169/512 set=489/512 | max_d=1.1622 (0.159xspan) rms_d=0.3826 (0.052xspan) span=7.29 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact=229/512 set=489/512 | max_d=0.8838 (0.124xspan) rms_d=0.3352 (0.047xspan) span=7.15 | cpu_sel=512/512 fixed=1 -> OK
 [SPARSE-PARITY] post_prefill vs 1tok (+1)          | exact=161/512 set=491/512 | max_d=0.8169 (0.107xspan) rms_d=0.3335 (0.044xspan) span=7.65 | cpu_sel=512/512 fixed=1 -> OK
 [SPARSE-PARITY] ragged_B2 vs single (+1)           | exact=142/512 set=506/512 | max_d=0.2075 (0.027xspan) rms_d=0.0571 (0.008xspan) span=7.59 | cpu_sel=512/512 fixed=1 -> OK
 [SPARSE-PARITY] ragged_B2 repeat (+1)              | exact=512/512 set=512/512 | max_d=0.0000 (0.000xspan) rms_d=0.0000 (0.000xspan) span=7.59 | cpu_sel=512/512 fixed=1 -> OK
 [SPARSE-LOGITS] anchor pf vs t1        | tok=760 vs 760 (MATCH) | gap_A=1.1840 (top2=77264) alt_dA=0.0000 (rank=1) | gap_B=2.3868 (top2=1596) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 760 (MATCH) | gap_A=2.9843 (top2=1919) alt_dA=0.0000 (rank=1) | gap_B=2.3868 (top2=1596) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 760 (MATCH) | gap_A=1.4453 (top2=1919) alt_dA=0.0000 (rank=1) | gap_B=2.3868 (top2=1596) alt_dB=0.0000 (rank=1) -> OK
 [SPARSE-LOGITS] step0  pf vs t1        | tok=1156 vs 1156 (MATCH) | gap_A=3.0346 (top2=1970) alt_dA=0.0000 (rank=1) | gap_B=3.8054 (top2=1970) alt_dB=0.0000 (rank=1) -> OK
 [SPARSE-ROLLOUT] anchor: pf=760 c8=760 t1=760 rag0=760 rag1=760 | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
 
 --- Prompt: real_prose_2563 (len=2563, n_blocks_last=640, n_blocks_next=640) ---
 [SPARSE-KPOOL ] blocks=640 (boundary=80, chunk=64) | cos_mean=0.995474 cos_min=0.833186 (blk=106) | boundary_cos_min=0.929951 interior_cos_min=0.833186 | max_abs=1.4038
-[ABLATE-C8-KPL] blocks=640 (boundary=640, chunk=8) | cos_mean=0.995258 cos_min=0.889103 (blk=100) | boundary_cos_min=0.889103 interior_cos_min=1.000000 | max_abs=1.4809
-[SPARSE-PARITY] chunk64_prefill vs 1tok (last)     | exact=117/512 set=490/512 | max_d=1.3795 (0.183xspan) rms_d=0.2925 (0.039xspan) span=7.54 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact=162/512 set=492/512 | max_d=0.9490 (0.133xspan) rms_d=0.1992 (0.028xspan) span=7.14 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] post_prefill vs 1tok (+1)          | exact=224/512 set=498/512 | max_d=1.4134 (0.177xspan) rms_d=0.3505 (0.044xspan) span=7.97 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] ragged_B2 vs single (+1)           | exact=171/512 set=504/512 | max_d=0.3316 (0.041xspan) rms_d=0.1146 (0.014xspan) span=7.99 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] ragged_B2 repeat (+1)              | exact=248/512 set=508/512 | max_d=0.2354 (0.029xspan) rms_d=0.0837 (0.010xspan) span=7.99 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-LOGITS] anchor pf vs t1        | tok=760 vs 760 (MATCH) | gap_A=1.1540 (top2=7) alt_dA=0.0000 (rank=1) | gap_B=1.3037 (top2=7) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 760 (MATCH) | gap_A=0.9412 (top2=1596) alt_dA=0.0000 (rank=1) | gap_B=1.3037 (top2=7) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-LOGITS] step0  pf vs t1        | tok=1156 vs 1156 (MATCH) | gap_A=7.2309 (top2=2128) alt_dA=0.0000 (rank=1) | gap_B=8.4198 (top2=328) alt_dB=0.0000 (rank=1) -> OK
+[ABLATE-C8-KPL] blocks=640 (boundary=640, chunk=8) | cos_mean=0.995723 cos_min=0.856375 (blk=76) | boundary_cos_min=0.856375 interior_cos_min=1.000000 | max_abs=1.4859
+[SPARSE-PARITY] chunk64_prefill vs 1tok (last)     | exact=177/512 set=490/512 | max_d=1.1274 (0.153xspan) rms_d=0.2315 (0.031xspan) span=7.37 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact=133/512 set=497/512 | max_d=1.0776 (0.144xspan) rms_d=0.1737 (0.023xspan) span=7.48 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] post_prefill vs 1tok (+1)          | exact=262/512 set=500/512 | max_d=1.3927 (0.172xspan) rms_d=0.3557 (0.044xspan) span=8.12 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 vs single (+1)           | exact=190/512 set=508/512 | max_d=0.1566 (0.019xspan) rms_d=0.0521 (0.006xspan) span=8.04 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] ragged_B2 repeat (+1)              | exact=153/512 set=507/512 | max_d=0.3256 (0.041xspan) rms_d=0.1200 (0.015xspan) span=8.04 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-LOGITS] anchor pf vs t1        | tok=760 vs 760 (MATCH) | gap_A=1.1708 (top2=1596) alt_dA=0.0000 (rank=1) | gap_B=1.3037 (top2=7) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 760 (MATCH) | gap_A=0.4933 (top2=1596) alt_dA=0.0000 (rank=1) | gap_B=1.3037 (top2=7) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] step0  pf vs t1        | tok=1156 vs 1156 (MATCH) | gap_A=7.1985 (top2=2128) alt_dA=0.0000 (rank=1) | gap_B=8.4198 (top2=328) alt_dB=0.0000 (rank=1) -> OK
 [SPARSE-ROLLOUT] anchor: pf=760 c8=760 t1=760 rag0=760 rag1=760 | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
 
 --- Prompt: real_python_2601 (len=2601, n_blocks_last=650, n_blocks_next=650) ---
 [SPARSE-KPOOL ] blocks=650 (boundary=82, chunk=64) | cos_mean=0.997297 cos_min=0.917327 (blk=513) | boundary_cos_min=0.943895 interior_cos_min=0.917327 | max_abs=1.5414
-[ABLATE-C8-KPL] blocks=650 (boundary=650, chunk=8) | cos_mean=0.997584 cos_min=0.920486 (blk=513) | boundary_cos_min=0.920486 interior_cos_min=1.000000 | max_abs=1.4236
+[ABLATE-C8-KPL] blocks=650 (boundary=650, chunk=8) | cos_mean=0.997313 cos_min=0.925073 (blk=383) | boundary_cos_min=0.925073 interior_cos_min=1.000000 | max_abs=1.3596
 [SPARSE-PARITY] chunk64_prefill vs 1tok (last)     | exact= 84/512 set=485/512 | max_d=1.0237 (0.164xspan) rms_d=0.2759 (0.044xspan) span=6.24 | cpu_sel=512/512 fixed=1 -> OK
-[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact= 96/512 set=492/512 | max_d=0.6507 (0.112xspan) rms_d=0.2072 (0.036xspan) span=5.80 | cpu_sel=512/512 fixed=1 -> OK
+[SPARSE-PARITY] chunk8_prefill vs 1tok (last)      | exact= 94/512 set=487/512 | max_d=0.9095 (0.147xspan) rms_d=0.3668 (0.059xspan) span=6.17 | cpu_sel=512/512 fixed=1 -> OK
 [SPARSE-PARITY] post_prefill vs 1tok (+1)          | exact=123/512 set=492/512 | max_d=1.2833 (0.179xspan) rms_d=0.2814 (0.039xspan) span=7.15 | cpu_sel=512/512 fixed=1 -> OK
 [SPARSE-PARITY] ragged_B2 vs single (+1)           | exact=192/512 set=501/512 | max_d=0.3278 (0.046xspan) rms_d=0.1127 (0.016xspan) span=7.20 | cpu_sel=512/512 fixed=1 -> OK
 [SPARSE-PARITY] ragged_B2 repeat (+1)              | exact=512/512 set=512/512 | max_d=0.0000 (0.000xspan) rms_d=0.0000 (0.000xspan) span=7.20 | cpu_sel=512/512 fixed=1 -> OK
 [SPARSE-LOGITS] anchor pf vs t1        | tok=760 vs 760 (MATCH) | gap_A=0.4133 (top2=7) alt_dA=0.0000 (rank=1) | gap_B=0.3726 (top2=332) alt_dB=0.0000 (rank=1) -> OK
-[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 760 (MATCH) | gap_A=1.9940 (top2=9764) alt_dA=0.0000 (rank=1) | gap_B=0.3726 (top2=332) alt_dB=0.0000 (rank=1) -> OK
+[SPARSE-LOGITS] anchor c8 vs t1        | tok=760 vs 760 (MATCH) | gap_A=0.1970 (top2=7) alt_dA=0.0000 (rank=1) | gap_B=0.3726 (top2=332) alt_dB=0.0000 (rank=1) -> OK
 [SPARSE-LOGITS] step0  pf vs t1        | tok=1156 vs 1156 (MATCH) | gap_A=2.2145 (top2=1970) alt_dA=0.0000 (rank=1) | gap_B=2.4472 (top2=1970) alt_dB=0.0000 (rank=1) -> OK
 [SPARSE-ROLLOUT] anchor: pf=760 c8=760 t1=760 rag0=760 rag1=760 | greedy_8tok_prefix: pf_vs_t1=8/8 rag_vs_pf=8/8 rag_rep=8/8 (rag_ok=1)
 
 [PASS] REAL-ENGINE SPARSE PARITY SUITE PASSED (1gpu / UD-IQ4_XS, 3 prompts)!
+[EXIT=0] 1gpu_UD-IQ4_XS_f32_router=1
+
+========================================================================
+SPARSE PARITY SUMMARY
+========================================================================
+  2gpu_Q8_0_f32_router=0         : FAIL (exit=5)
+  2gpu_Q8_0_f32_router=1         : PASS (exit=0)
+  2gpu_UD-IQ4_XS_f32_router=0    : PASS (exit=0)
+  2gpu_UD-IQ4_XS_f32_router=1    : FAIL (exit=5)
+  1gpu_UD-IQ4_XS_f32_router=0    : FAIL (exit=5)
+  1gpu_UD-IQ4_XS_f32_router=1    : PASS (exit=0)
+========================================================================

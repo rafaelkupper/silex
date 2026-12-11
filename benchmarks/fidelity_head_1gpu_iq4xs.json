@@ -1,28 +1,32 @@
 {
   "_meta": {
-    "git_commit": "1117b1a",
+    "git_commit": "a575557",
     "engine": "1gpu",
+    "ingest": "step_token",
     "gpu_id": 1,
-    "timestamp_utc": "2026-12-10T23:37:05Z",
+    "timestamp_utc": "2026-12-11T01:43:14Z",
     "silex_env": {
+      "SILEX_F32_ROUTER": "0",
       "SILEX_PLE": "/data/Strata-data/models/Qwen4-35B-A3B/Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
       "SILEX_TOKENIZER": "/data/Strata-data/models/Qwen4-35B-A3B/pack-Q8_0-trunk40/tokenizer",
-      "SILEX_TRUNK": "/data/Strata-data/models/Qwen4-35B-A3B/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf"
+      "SILEX_TRUNK": "/data/Strata-data/models/Qwen4-35B-A3B/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf",
+      "SILEX_TRUNK_IQ4": "/data/Strata-data/models/Qwen4-35B-A3B/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf",
+      "SILEX_TRUNK_Q8": "/data/Strata-data/models/Qwen4-35B-A3B/qwen4-35b-a3b-Q8_0-trunk40.gguf"
     }
   },
   "trunk": "qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf",
-  "mean_raw_t1_tok_s": 183.91,
+  "mean_raw_t1_tok_s": 181.89,
   "raw_t1_per_prompt": [
-    185.33,
-    186.09,
-    184.85,
-    185.41,
-    186.74,
-    175.67,
-    184.18,
-    184.45,
-    183.71,
-    182.7
+    182.58,
+    184.73,
+    182.22,
+    183.33,
+    184.7,
+    172.91,
+    181.4,
+    183.54,
+    183.35,
+    180.1
   ],
   "comparisons": {
     "sim-llamacpp-iq4xs-nospec": {

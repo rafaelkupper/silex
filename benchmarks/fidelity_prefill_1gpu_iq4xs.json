@@ -1,0 +1,139 @@
+{
+  "_meta": {
+    "git_commit": "a575557",
+    "engine": "1gpu",
+    "ingest": "prefill",
+    "gpu_id": 1,
+    "timestamp_utc": "2026-12-11T01:45:13Z",
+    "silex_env": {
+      "SILEX_F32_ROUTER": "0",
+      "SILEX_PLE": "/data/Strata-data/models/Qwen4-35B-A3B/Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+      "SILEX_TOKENIZER": "/data/Strata-data/models/Qwen4-35B-A3B/pack-Q8_0-trunk40/tokenizer",
+      "SILEX_TRUNK": "/data/Strata-data/models/Qwen4-35B-A3B/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf",
+      "SILEX_TRUNK_IQ4": "/data/Strata-data/models/Qwen4-35B-A3B/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf",
+      "SILEX_TRUNK_Q8": "/data/Strata-data/models/Qwen4-35B-A3B/qwen4-35b-a3b-Q8_0-trunk40.gguf"
+    }
+  },
+  "trunk": "qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf",
+  "mean_raw_t1_tok_s": 180.75,
+  "raw_t1_per_prompt": [
+    182.77,
+    185.27,
+    181.97,
+    183.9,
+    185.04,
+    166.16,
+    180.2,
+    183.54,
+    181.92,
+    176.68
+  ],
+  "comparisons": {
+    "sim-llamacpp-iq4xs-nospec": {
+      "top1_hits": 43,
+      "top1_total": 48,
+      "top1_pct": 89.58,
+      "mean_kl": 0.074522,
+      "median_kl": 0.024267,
+      "max_kl": 0.568374,
+      "greedy_exact": 7,
+      "greedy_total": 10,
+      "mean_char_sim": 0.8766,
+      "per_prompt": {
+        "code_bsearch": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "code_lru": {
+          "exact": false,
+          "char_sim": 0.9101
+        },
+        "code_sql": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "math_vram": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "math_throughput": {
+          "exact": false,
+          "char_sim": 0.518
+        },
+        "logic_engines": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "json_schema": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "prose_hybrid": {
+          "exact": false,
+          "char_sim": 0.3381
+        },
+        "prose_spec": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "factual_cuda": {
+          "exact": true,
+          "char_sim": 1.0
+        }
+      }
+    },
+    "sim-llamacpp-q8-nospec": {
+      "top1_hits": 44,
+      "top1_total": 48,
+      "top1_pct": 91.67,
+      "mean_kl": 0.1003,
+      "median_kl": 0.048098,
+      "max_kl": 0.855486,
+      "greedy_exact": 4,
+      "greedy_total": 10,
+      "mean_char_sim": 0.7647,
+      "per_prompt": {
+        "code_bsearch": {
+          "exact": false,
+          "char_sim": 0.9813
+        },
+        "code_lru": {
+          "exact": false,
+          "char_sim": 0.9092
+        },
+        "code_sql": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "math_vram": {
+          "exact": false,
+          "char_sim": 0.3142
+        },
+        "math_throughput": {
+          "exact": false,
+          "char_sim": 0.5442
+        },
+        "logic_engines": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "json_schema": {
+          "exact": true,
+          "char_sim": 1.0
+        },
+        "prose_hybrid": {
+          "exact": false,
+          "char_sim": 0.4714
+        },
+        "prose_spec": {
+          "exact": false,
+          "char_sim": 0.4262
+        },
+        "factual_cuda": {
+          "exact": true,
+          "char_sim": 1.0
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,905 @@
+# Silex Layer-by-Layer First-Divergence Bisect
+# UTC: 2026-12-11T01:38:31Z
+# Prompt: real_python_2601:tests/fixtures/real_python_2601.bin
+
+########################################################################
+# BISECT: 2gpu_Q8_0_f32_router=0
+########################################################################
+[silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
+[silex] Loaded Q8_0 SOA TP=2/EP=2 (116/140 experts, 0 shared [116..116)) in 22.38 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
+[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
+========================================================================
+[LAYER-BISECT] engine=2gpu quant=Q8_0 git_commit=a575557 git_dirty=0 f32_router=0 moe_hw16=1
+========================================================================
+
+=== LAYER BISECT: pos=0: T=1 vs T=8 (row 0) ===
+  L00 (GDN) | attn: max_d= 0.00014 cos=1.000000 | router: max_d= 0.00800 exp_diff=0/8 | moe: max_d= 0.00341 cos=0.999999
+  L01 (PLE) | attn: max_d= 0.00343 cos=0.999999 | router: max_d= 0.01567 exp_diff=0/8 | moe: max_d= 0.00344 cos=0.999999
+  L02 (GDN) | attn: max_d= 0.00344 cos=0.999999 | router: max_d= 0.01536 exp_diff=0/8 | moe: max_d= 0.00957 cos=0.999995
+  L03 (QSA) | attn: max_d= 0.00956 cos=0.999995 | router: max_d= 0.01557 exp_diff=0/8 | moe: max_d= 0.00952 cos=0.999995
+  L04 (GDN) | attn: max_d= 0.00939 cos=0.999991 | router: max_d= 0.01307 exp_diff=0/8 | moe: max_d= 0.00969 cos=0.999991
+  L05 (GDN) | attn: max_d= 0.00972 cos=0.999992 | router: max_d= 0.01727 exp_diff=0/8 | moe: max_d= 0.00972 cos=0.999992
+  L06 (GDN) | attn: max_d= 0.00972 cos=0.999993 | router: max_d= 0.02372 exp_diff=0/8 | moe: max_d= 0.00971 cos=0.999993
+  L07 (QSA) | attn: max_d= 0.00967 cos=0.999993 | router: max_d= 0.01476 exp_diff=0/8 | moe: max_d= 0.02408 cos=0.999991
+  L08 (GDN) | attn: max_d= 0.02420 cos=0.999991 | router: max_d= 0.01208 exp_diff=0/8 | moe: max_d= 0.02450 cos=0.999991
+  L09 (GDN) | attn: max_d= 0.02450 cos=0.999991 | router: max_d= 0.01132 exp_diff=0/8 | moe: max_d= 0.02374 cos=0.999990
+  L10 (GDN) | attn: max_d= 0.03179 cos=0.999991 | router: max_d= 0.01512 exp_diff=0/8 | moe: max_d= 0.03296 cos=0.999991
+  L11 (QSA) | attn: max_d= 0.03290 cos=0.999988 | router: max_d= 0.00787 exp_diff=0/8 | moe: max_d= 0.03320 cos=0.999995
+  L12 (GDN) | attn: max_d= 0.03321 cos=0.999995 | router: max_d= 0.01083 exp_diff=0/8 | moe: max_d= 0.03526 cos=0.999995
+  L13 (GDN) | attn: max_d= 0.03526 cos=0.999995 | router: max_d= 0.01000 exp_diff=0/8 | moe: max_d= 0.03530 cos=0.999995
+  L14 (GDN) | attn: max_d= 0.03530 cos=0.999995 | router: max_d= 0.02289 exp_diff=0/8 | moe: max_d= 0.03519 cos=0.999994
+  L15 (QSA) | attn: max_d= 0.03638 cos=0.999994 | router: max_d= 0.01404 exp_diff=0/8 | moe: max_d= 0.03716 cos=0.999995
+  L16 (GDN) | attn: max_d= 0.03706 cos=0.999995 | router: max_d= 0.01172 exp_diff=0/8 | moe: max_d= 0.03653 cos=0.999995
+  L17 (GDN) | attn: max_d= 0.03653 cos=0.999995 | router: max_d= 0.01703 exp_diff=0/8 | moe: max_d= 0.03780 cos=0.999994
+  L18 (GDN) | attn: max_d= 0.03793 cos=0.999994 | router: max_d= 0.02216 exp_diff=0/8 | moe: max_d= 0.03781 cos=0.999994
+  L19 (QSA) | attn: max_d= 0.03619 cos=0.999993 | router: max_d= 0.01354 exp_diff=0/8 | moe: max_d= 0.04833 cos=0.999992
+  L20 (GDN) | attn: max_d= 0.04835 cos=0.999992 | router: max_d= 0.01401 exp_diff=0/8 | moe: max_d= 0.04729 cos=0.999992
+  L21 (GDN) | attn: max_d= 0.04777 cos=0.999992 | router: max_d= 0.03263 exp_diff=0/8 | moe: max_d= 0.04813 cos=0.999991
+  L22 (GDN) | attn: max_d= 0.04807 cos=0.999991 | router: max_d= 0.04426 exp_diff=0/8 | moe: max_d= 0.04802 cos=0.999990
+  L23 (QSA) | attn: max_d= 0.04818 cos=0.999990 | router: max_d= 0.01905 exp_diff=0/8 | moe: max_d= 0.04876 cos=0.999989
+  L24 (GDN) | attn: max_d= 0.04859 cos=0.999989 | router: max_d= 0.01120 exp_diff=1/8 | moe: max_d= 0.12795 cos=0.999939
+  L25 (GDN) | attn: max_d= 0.12815 cos=0.999944 | router: max_d= 0.02504 exp_diff=0/8 | moe: max_d= 0.12480 cos=0.999944
+  L26 (GDN) | attn: max_d= 0.12506 cos=0.999944 | router: max_d= 0.02664 exp_diff=1/8 | moe: max_d= 0.24506 cos=0.999792
+  L27 (QSA) | attn: max_d= 0.24582 cos=0.999793 | router: max_d= 0.03325 exp_diff=1/8 | moe: max_d= 0.24585 cos=0.999620
+  L28 (GDN) | attn: max_d= 0.24606 cos=0.999621 | router: max_d= 0.07767 exp_diff=0/8 | moe: max_d= 0.24585 cos=0.999611
+  L29 (GDN) | attn: max_d= 0.24770 cos=0.999595 | router: max_d= 0.08603 exp_diff=0/8 | moe: max_d= 0.24768 cos=0.999594
+  L30 (GDN) | attn: max_d= 0.24388 cos=0.999596 | router: max_d= 0.07334 exp_diff=1/8 | moe: max_d= 0.23934 cos=0.999538
+  L31 (QSA) | attn: max_d= 0.23925 cos=0.999538 | router: max_d= 0.08039 exp_diff=1/8 | moe: max_d= 0.29605 cos=0.999468
+  L32 (GDN) | attn: max_d= 0.30103 cos=0.999466 | router: max_d= 0.08993 exp_diff=0/8 | moe: max_d= 0.29907 cos=0.999467
+  L33 (GDN) | attn: max_d= 0.31861 cos=0.999535 | router: max_d= 0.13367 exp_diff=0/8 | moe: max_d= 0.31861 cos=0.999542
+  L34 (GDN) | attn: max_d= 0.32201 cos=0.999543 | router: max_d= 0.07110 exp_diff=0/8 | moe: max_d= 0.32295 cos=0.999549
+  L35 (QSA) | attn: max_d= 0.32295 cos=0.999551 | router: max_d= 0.05868 exp_diff=0/8 | moe: max_d= 0.32300 cos=0.999557
+  L36 (GDN) | attn: max_d= 0.47120 cos=0.999575 | router: max_d= 0.10299 exp_diff=0/8 | moe: max_d= 0.46983 cos=0.999588
+  L37 (GDN) | attn: max_d= 0.47329 cos=0.999589 | router: max_d= 0.04432 exp_diff=0/8 | moe: max_d= 0.49537 cos=0.999583
+  L38 (GDN) | attn: max_d= 0.49443 cos=0.999584 | router: max_d= 0.03765 exp_diff=0/8 | moe: max_d= 0.50060 cos=0.999777
+  L39 (QSA) | attn: max_d= 0.49464 cos=0.999771 | router: max_d= 0.07872 exp_diff=0/8 | moe: max_d= 0.82550 cos=0.999945
+  SUMMARY: first_nonzero_diff_layer=0 | first_expert_flip_layer=24
+
+=== LAYER BISECT: pos=0: T=1 vs T=64 (row 0) ===
+  L00 (GDN) | attn: max_d= 0.00014 cos=1.000000 | router: max_d= 0.00800 exp_diff=0/8 | moe: max_d= 0.00341 cos=0.999999
+  L01 (PLE) | attn: max_d= 0.00343 cos=0.999999 | router: max_d= 0.01568 exp_diff=0/8 | moe: max_d= 0.00344 cos=0.999999
+  L02 (GDN) | attn: max_d= 0.00344 cos=0.999999 | router: max_d= 0.01536 exp_diff=0/8 | moe: max_d= 0.00957 cos=0.999995
+  L03 (QSA) | attn: max_d= 0.00956 cos=0.999995 | router: max_d= 0.01557 exp_diff=0/8 | moe: max_d= 0.00952 cos=0.999995
+  L04 (GDN) | attn: max_d= 0.00939 cos=0.999991 | router: max_d= 0.01308 exp_diff=0/8 | moe: max_d= 0.00969 cos=0.999991
+  L05 (GDN) | attn: max_d= 0.00972 cos=0.999992 | router: max_d= 0.01726 exp_diff=0/8 | moe: max_d= 0.00972 cos=0.999992
+  L06 (GDN) | attn: max_d= 0.00972 cos=0.999993 | router: max_d= 0.02372 exp_diff=0/8 | moe: max_d= 0.00971 cos=0.999993
+  L07 (QSA) | attn: max_d= 0.00967 cos=0.999993 | router: max_d= 0.01476 exp_diff=0/8 | moe: max_d= 0.02408 cos=0.999991
+  L08 (GDN) | attn: max_d= 0.02420 cos=0.999991 | router: max_d= 0.01208 exp_diff=0/8 | moe: max_d= 0.02450 cos=0.999991
+  L09 (GDN) | attn: max_d= 0.02450 cos=0.999991 | router: max_d= 0.01132 exp_diff=0/8 | moe: max_d= 0.02374 cos=0.999990
+  L10 (GDN) | attn: max_d= 0.03180 cos=0.999991 | router: max_d= 0.01512 exp_diff=0/8 | moe: max_d= 0.03296 cos=0.999991
+  L11 (QSA) | attn: max_d= 0.03290 cos=0.999988 | router: max_d= 0.00793 exp_diff=0/8 | moe: max_d= 0.03320 cos=0.999995
+  L12 (GDN) | attn: max_d= 0.03321 cos=0.999995 | router: max_d= 0.01173 exp_diff=0/8 | moe: max_d= 0.03541 cos=0.999995
+  L13 (GDN) | attn: max_d= 0.03541 cos=0.999995 | router: max_d= 0.00937 exp_diff=0/8 | moe: max_d= 0.03547 cos=0.999995
+  L14 (GDN) | attn: max_d= 0.03547 cos=0.999995 | router: max_d= 0.02085 exp_diff=0/8 | moe: max_d= 0.03517 cos=0.999994
+  L15 (QSA) | attn: max_d= 0.03645 cos=0.999994 | router: max_d= 0.01511 exp_diff=0/8 | moe: max_d= 0.03633 cos=0.999994
+  L16 (GDN) | attn: max_d= 0.03626 cos=0.999994 | router: max_d= 0.01286 exp_diff=0/8 | moe: max_d= 0.03603 cos=0.999994
+  L17 (GDN) | attn: max_d= 0.03604 cos=0.999994 | router: max_d= 0.01525 exp_diff=0/8 | moe: max_d= 0.03666 cos=0.999994
+  L18 (GDN) | attn: max_d= 0.03675 cos=0.999994 | router: max_d= 0.05349 exp_diff=0/8 | moe: max_d= 0.03648 cos=0.999993
+  L19 (QSA) | attn: max_d= 0.03462 cos=0.999993 | router: max_d= 0.01175 exp_diff=0/8 | moe: max_d= 0.04362 cos=0.999994
+  L20 (GDN) | attn: max_d= 0.04369 cos=0.999994 | router: max_d= 0.00947 exp_diff=0/8 | moe: max_d= 0.04342 cos=0.999994
+  L21 (GDN) | attn: max_d= 0.04353 cos=0.999994 | router: max_d= 0.02547 exp_diff=0/8 | moe: max_d= 0.04375 cos=0.999993
+  L22 (GDN) | attn: max_d= 0.04366 cos=0.999993 | router: max_d= 0.03374 exp_diff=0/8 | moe: max_d= 0.04357 cos=0.999993
+  L23 (QSA) | attn: max_d= 0.04347 cos=0.999993 | router: max_d= 0.02342 exp_diff=0/8 | moe: max_d= 0.04446 cos=0.999992
+  L24 (GDN) | attn: max_d= 0.04447 cos=0.999992 | router: max_d= 0.02199 exp_diff=0/8 | moe: max_d= 0.05972 cos=0.999991
+  L25 (GDN) | attn: max_d= 0.05992 cos=0.999991 | router: max_d= 0.02614 exp_diff=0/8 | moe: max_d= 0.05917 cos=0.999991
+  L26 (GDN) | attn: max_d= 0.05897 cos=0.999990 | router: max_d= 0.02769 exp_diff=0/8 | moe: max_d= 0.06336 cos=0.999985
+  L27 (QSA) | attn: max_d= 0.06392 cos=0.999985 | router: max_d= 0.02357 exp_diff=0/8 | moe: max_d= 0.06391 cos=0.999985
+  L28 (GDN) | attn: max_d= 0.06329 cos=0.999985 | router: max_d= 0.01290 exp_diff=0/8 | moe: max_d= 0.06329 cos=0.999984
+  L29 (GDN) | attn: max_d= 0.06797 cos=0.999982 | router: max_d= 0.02991 exp_diff=0/8 | moe: max_d= 0.06796 cos=0.999982
+  L30 (GDN) | attn: max_d= 0.06844 cos=0.999982 | router: max_d= 0.03068 exp_diff=0/8 | moe: max_d= 0.06803 cos=0.999981
+  L31 (QSA) | attn: max_d= 0.06768 cos=0.999981 | router: max_d= 0.01310 exp_diff=0/8 | moe: max_d= 0.09340 cos=0.999973
+  L32 (GDN) | attn: max_d= 0.09535 cos=0.999972 | router: max_d= 0.04363 exp_diff=0/8 | moe: max_d= 0.09770 cos=0.999971
+  L33 (GDN) | attn: max_d= 0.14679 cos=0.999967 | router: max_d= 0.03434 exp_diff=0/8 | moe: max_d= 0.16710 cos=0.999965
+  L34 (GDN) | attn: max_d= 0.16793 cos=0.999965 | router: max_d= 0.02569 exp_diff=0/8 | moe: max_d= 0.16918 cos=0.999965
+  L35 (QSA) | attn: max_d= 0.16870 cos=0.999965 | router: max_d= 0.04596 exp_diff=0/8 | moe: max_d= 0.18253 cos=0.999964
+  L36 (GDN) | attn: max_d= 0.20590 cos=0.999964 | router: max_d= 0.01970 exp_diff=0/8 | moe: max_d= 0.20264 cos=0.999963
+  L37 (GDN) | attn: max_d= 0.19909 cos=0.999963 | router: max_d= 0.02217 exp_diff=0/8 | moe: max_d= 0.29849 cos=0.999956
+  L38 (GDN) | attn: max_d= 0.29793 cos=0.999956 | router: max_d= 0.02237 exp_diff=0/8 | moe: max_d= 0.29819 cos=0.999955
+  L39 (QSA) | attn: max_d= 0.29807 cos=0.999949 | router: max_d= 0.02534 exp_diff=0/8 | moe: max_d= 0.78851 cos=0.999965
+  SUMMARY: first_nonzero_diff_layer=0 | first_expert_flip_layer=-1
+
+=== LAYER BISECT: pos=0: T=1 vs Ragged B=2 (slot 0) ===
+  L00 (GDN) | attn: max_d= 0.00014 cos=1.000000 | router: max_d= 0.00800 exp_diff=0/8 | moe: max_d= 0.00341 cos=0.999999
+  L01 (PLE) | attn: max_d= 0.00343 cos=0.999999 | router: max_d= 0.01568 exp_diff=0/8 | moe: max_d= 0.00344 cos=0.999999
+  L02 (GDN) | attn: max_d= 0.00344 cos=0.999999 | router: max_d= 0.01536 exp_diff=0/8 | moe: max_d= 0.00957 cos=0.999995
+  L03 (QSA) | attn: max_d= 0.00956 cos=0.999995 | router: max_d= 0.01557 exp_diff=0/8 | moe: max_d= 0.00952 cos=0.999995
+  L04 (GDN) | attn: max_d= 0.00939 cos=0.999991 | router: max_d= 0.01307 exp_diff=0/8 | moe: max_d= 0.00969 cos=0.999991
+  L05 (GDN) | attn: max_d= 0.00972 cos=0.999992 | router: max_d= 0.01727 exp_diff=0/8 | moe: max_d= 0.00972 cos=0.999992
+  L06 (GDN) | attn: max_d= 0.00972 cos=0.999993 | router: max_d= 0.02372 exp_diff=0/8 | moe: max_d= 0.00971 cos=0.999993
+  L07 (QSA) | attn: max_d= 0.00967 cos=0.999993 | router: max_d= 0.01476 exp_diff=0/8 | moe: max_d= 0.02408 cos=0.999991
+  L08 (GDN) | attn: max_d= 0.02420 cos=0.999991 | router: max_d= 0.01209 exp_diff=0/8 | moe: max_d= 0.02450 cos=0.999991
+  L09 (GDN) | attn: max_d= 0.02450 cos=0.999991 | router: max_d= 0.01132 exp_diff=0/8 | moe: max_d= 0.02374 cos=0.999990
+  L10 (GDN) | attn: max_d= 0.03180 cos=0.999991 | router: max_d= 0.01498 exp_diff=0/8 | moe: max_d= 0.03294 cos=0.999991
+  L11 (QSA) | attn: max_d= 0.03300 cos=0.999988 | router: max_d= 0.01011 exp_diff=0/8 | moe: max_d= 0.03432 cos=0.999995
+  L12 (GDN) | attn: max_d= 0.03433 cos=0.999995 | router: max_d= 0.00894 exp_diff=0/8 | moe: max_d= 0.03699 cos=0.999995
+  L13 (GDN) | attn: max_d= 0.03699 cos=0.999995 | router: max_d= 0.01318 exp_diff=0/8 | moe: max_d= 0.03703 cos=0.999995
+  L14 (GDN) | attn: max_d= 0.03703 cos=0.999995 | router: max_d= 0.01279 exp_diff=0/8 | moe: max_d= 0.03718 cos=0.999995
+  L15 (QSA) | attn: max_d= 0.03710 cos=0.999994 | router: max_d= 0.01266 exp_diff=0/8 | moe: max_d= 0.03655 cos=0.999995
+  L16 (GDN) | attn: max_d= 0.03638 cos=0.999995 | router: max_d= 0.01137 exp_diff=0/8 | moe: max_d= 0.03617 cos=0.999994
+  L17 (GDN) | attn: max_d= 0.03617 cos=0.999994 | router: max_d= 0.01322 exp_diff=1/8 | moe: max_d= 0.03550 cos=0.999986
+  L18 (GDN) | attn: max_d= 0.03571 cos=0.999986 | router: max_d= 0.03536 exp_diff=0/8 | moe: max_d= 0.03588 cos=0.999986
+  L19 (QSA) | attn: max_d= 0.03391 cos=0.999985 | router: max_d= 0.01580 exp_diff=0/8 | moe: max_d= 0.04446 cos=0.999985
+  L20 (GDN) | attn: max_d= 0.04464 cos=0.999985 | router: max_d= 0.01597 exp_diff=0/8 | moe: max_d= 0.04300 cos=0.999985
+  L21 (GDN) | attn: max_d= 0.04346 cos=0.999985 | router: max_d= 0.01859 exp_diff=0/8 | moe: max_d= 0.04343 cos=0.999985
+  L22 (GDN) | attn: max_d= 0.04330 cos=0.999985 | router: max_d= 0.04773 exp_diff=0/8 | moe: max_d= 0.10193 cos=0.999984
+  L23 (QSA) | attn: max_d= 0.10047 cos=0.999983 | router: max_d= 0.01426 exp_diff=0/8 | moe: max_d= 0.09519 cos=0.999984
+  L24 (GDN) | attn: max_d= 0.09518 cos=0.999984 | router: max_d= 0.01291 exp_diff=1/8 | moe: max_d= 0.13524 cos=0.999934
+  L25 (GDN) | attn: max_d= 0.13540 cos=0.999941 | router: max_d= 0.02476 exp_diff=0/8 | moe: max_d= 0.13161 cos=0.999941
+  L26 (GDN) | attn: max_d= 0.13163 cos=0.999941 | router: max_d= 0.02409 exp_diff=1/8 | moe: max_d= 0.27009 cos=0.999789
+  L27 (QSA) | attn: max_d= 0.27093 cos=0.999789 | router: max_d= 0.03228 exp_diff=0/8 | moe: max_d= 0.27093 cos=0.999789
+  L28 (GDN) | attn: max_d= 0.26897 cos=0.999789 | router: max_d= 0.03863 exp_diff=0/8 | moe: max_d= 0.26881 cos=0.999789
+  L29 (GDN) | attn: max_d= 0.27954 cos=0.999778 | router: max_d= 0.06206 exp_diff=0/8 | moe: max_d= 0.27951 cos=0.999778
+  L30 (GDN) | attn: max_d= 0.27762 cos=0.999778 | router: max_d= 0.07221 exp_diff=0/8 | moe: max_d= 0.27738 cos=0.999778
+  L31 (QSA) | attn: max_d= 0.27726 cos=0.999778 | router: max_d= 0.03219 exp_diff=0/8 | moe: max_d= 0.27722 cos=0.999783
+  L32 (GDN) | attn: max_d= 0.27474 cos=0.999782 | router: max_d= 0.05822 exp_diff=0/8 | moe: max_d= 0.27473 cos=0.999784
+  L33 (GDN) | attn: max_d= 0.29109 cos=0.999808 | router: max_d= 0.03842 exp_diff=0/8 | moe: max_d= 0.29109 cos=0.999811
+  L34 (GDN) | attn: max_d= 0.29262 cos=0.999811 | router: max_d= 0.03620 exp_diff=0/8 | moe: max_d= 0.29284 cos=0.999819
+  L35 (QSA) | attn: max_d= 0.29285 cos=0.999819 | router: max_d= 0.03589 exp_diff=0/8 | moe: max_d= 0.29288 cos=0.999821
+  L36 (GDN) | attn: max_d= 0.52493 cos=0.999821 | router: max_d= 0.02650 exp_diff=0/8 | moe: max_d= 0.52492 cos=0.999826
+  L37 (GDN) | attn: max_d= 0.52998 cos=0.999825 | router: max_d= 0.03829 exp_diff=0/8 | moe: max_d= 0.51767 cos=0.999830
+  L38 (GDN) | attn: max_d= 0.51579 cos=0.999831 | router: max_d= 0.02522 exp_diff=0/8 | moe: max_d= 0.51825 cos=0.999900
+  L39 (QSA) | attn: max_d= 0.52700 cos=0.999894 | router: max_d= 0.03561 exp_diff=0/8 | moe: max_d= 0.53694 cos=0.999967
+  SUMMARY: first_nonzero_diff_layer=0 | first_expert_flip_layer=17
+
+=== LAYER BISECT: pos=7: T=1 vs T=8 (row 7) ===
+  L00 (GDN) | attn: max_d= 0.00002 cos=1.000000 | router: max_d= 0.00688 exp_diff=0/8 | moe: max_d= 0.00125 cos=0.999997
+  L01 (PLE) | attn: max_d= 0.00125 cos=0.999997 | router: max_d= 0.02038 exp_diff=0/8 | moe: max_d= 0.00120 cos=0.999995
+  L02 (GDN) | attn: max_d= 0.00119 cos=0.999989 | router: max_d= 0.01479 exp_diff=0/8 | moe: max_d= 0.00144 cos=0.999983
+  L03 (QSA) | attn: max_d= 0.00170 cos=0.999977 | router: max_d= 0.02452 exp_diff=0/8 | moe: max_d= 0.00173 cos=0.999975
+  L04 (GDN) | attn: max_d= 0.02424 cos=0.999962 | router: max_d= 0.02112 exp_diff=0/8 | moe: max_d= 0.02423 cos=0.999962
+  L05 (GDN) | attn: max_d= 0.02416 cos=0.999962 | router: max_d= 0.01610 exp_diff=0/8 | moe: max_d= 0.02459 cos=0.999961
+  L06 (GDN) | attn: max_d= 0.02459 cos=0.999961 | router: max_d= 0.01821 exp_diff=0/8 | moe: max_d= 0.02459 cos=0.999961
+  L07 (QSA) | attn: max_d= 0.02466 cos=0.999960 | router: max_d= 0.02086 exp_diff=0/8 | moe: max_d= 0.02464 cos=0.999960
+  L08 (GDN) | attn: max_d= 0.02465 cos=0.999960 | router: max_d= 0.02233 exp_diff=0/8 | moe: max_d= 0.02464 cos=0.999960
+  L09 (GDN) | attn: max_d= 0.02465 cos=0.999959 | router: max_d= 0.03148 exp_diff=0/8 | moe: max_d= 0.02464 cos=0.999958
+  L10 (GDN) | attn: max_d= 0.02464 cos=0.999956 | router: max_d= 0.02772 exp_diff=0/8 | moe: max_d= 0.02463 cos=0.999956
+  L11 (QSA) | attn: max_d= 0.02463 cos=0.999955 | router: max_d= 0.02451 exp_diff=1/8 | moe: max_d= 0.02459 cos=0.999824
+  L12 (GDN) | attn: max_d= 0.02459 cos=0.999824 | router: max_d= 0.07380 exp_diff=1/8 | moe: max_d= 0.03846 cos=0.999666
+  L13 (GDN) | attn: max_d= 0.04209 cos=0.999659 | router: max_d= 0.08625 exp_diff=1/8 | moe: max_d= 0.05615 cos=0.999345
+  L14 (GDN) | attn: max_d= 0.05559 cos=0.999393 | router: max_d= 0.05395 exp_diff=0/8 | moe: max_d= 0.05531 cos=0.999437
+  L15 (QSA) | attn: max_d= 0.05423 cos=0.999459 | router: max_d= 0.18047 exp_diff=0/8 | moe: max_d= 0.05438 cos=0.999456
+  L16 (GDN) | attn: max_d= 0.05299 cos=0.999465 | router: max_d= 0.08096 exp_diff=0/8 | moe: max_d= 0.05272 cos=0.999468
+  L17 (GDN) | attn: max_d= 0.04929 cos=0.999441 | router: max_d= 0.07965 exp_diff=1/8 | moe: max_d= 0.07681 cos=0.998624
+  L18 (GDN) | attn: max_d= 0.10614 cos=0.998823 | router: max_d= 0.04272 exp_diff=0/8 | moe: max_d= 0.10628 cos=0.998883
+  L19 (QSA) | attn: max_d= 0.10630 cos=0.998883 | router: max_d= 0.06217 exp_diff=0/8 | moe: max_d= 0.10630 cos=0.998885
+  L20 (GDN) | attn: max_d= 0.10635 cos=0.998889 | router: max_d= 0.05520 exp_diff=0/8 | moe: max_d= 0.10631 cos=0.998892
+  L21 (GDN) | attn: max_d= 0.10569 cos=0.998925 | router: max_d= 0.07570 exp_diff=0/8 | moe: max_d= 0.10212 cos=0.998937
+  L22 (GDN) | attn: max_d= 0.10280 cos=0.998995 | router: max_d= 0.08283 exp_diff=0/8 | moe: max_d= 0.09852 cos=0.999007
+  L23 (QSA) | attn: max_d= 0.09840 cos=0.998998 | router: max_d= 0.07561 exp_diff=1/8 | moe: max_d= 0.20865 cos=0.997102
+  L24 (GDN) | attn: max_d= 0.20835 cos=0.997193 | router: max_d= 0.05730 exp_diff=0/8 | moe: max_d= 0.20969 cos=0.997246
+  L25 (GDN) | attn: max_d= 0.26120 cos=0.998418 | router: max_d= 0.06992 exp_diff=1/8 | moe: max_d= 0.27611 cos=0.998278
+  L26 (GDN) | attn: max_d= 0.26230 cos=0.998512 | router: max_d= 0.05512 exp_diff=0/8 | moe: max_d= 0.25486 cos=0.998620
+  L27 (QSA) | attn: max_d= 0.25632 cos=0.998637 | router: max_d= 0.07759 exp_diff=0/8 | moe: max_d= 0.25715 cos=0.998584
+  L28 (GDN) | attn: max_d= 0.26086 cos=0.998608 | router: max_d= 0.06805 exp_diff=1/8 | moe: max_d= 0.27197 cos=0.998539
+  L29 (GDN) | attn: max_d= 0.26103 cos=0.998915 | router: max_d= 0.08839 exp_diff=0/8 | moe: max_d= 0.25286 cos=0.998919
+  L30 (GDN) | attn: max_d= 0.24887 cos=0.998934 | router: max_d= 0.07652 exp_diff=1/8 | moe: max_d= 0.25213 cos=0.998872
+  L31 (QSA) | attn: max_d= 0.25207 cos=0.998869 | router: max_d= 0.08087 exp_diff=1/8 | moe: max_d= 0.25243 cos=0.998744
+  L32 (GDN) | attn: max_d= 0.25250 cos=0.998811 | router: max_d= 0.08329 exp_diff=0/8 | moe: max_d= 0.25142 cos=0.998782
+  L33 (GDN) | attn: max_d= 0.31265 cos=0.999219 | router: max_d= 0.07852 exp_diff=0/8 | moe: max_d= 0.31316 cos=0.999223
+  L34 (GDN) | attn: max_d= 0.31563 cos=0.999253 | router: max_d= 0.07518 exp_diff=0/8 | moe: max_d= 0.31916 cos=0.999252
+  L35 (QSA) | attn: max_d= 0.31916 cos=0.999251 | router: max_d= 0.06630 exp_diff=0/8 | moe: max_d= 0.31372 cos=0.999246
+  L36 (GDN) | attn: max_d= 0.33038 cos=0.999121 | router: max_d= 0.04408 exp_diff=0/8 | moe: max_d= 0.34159 cos=0.999138
+  L37 (GDN) | attn: max_d= 0.34238 cos=0.999180 | router: max_d= 0.06135 exp_diff=0/8 | moe: max_d= 0.35672 cos=0.999147
+  L38 (GDN) | attn: max_d= 0.35985 cos=0.999159 | router: max_d= 0.06211 exp_diff=0/8 | moe: max_d= 0.35942 cos=0.999146
+  L39 (QSA) | attn: max_d= 0.35790 cos=0.999179 | router: max_d= 0.05758 exp_diff=0/8 | moe: max_d= 0.39978 cos=0.999136
+  SUMMARY: first_nonzero_diff_layer=0 | first_expert_flip_layer=11
+
+=== LAYER BISECT: pos=7: T=1 vs T=64 (row 7) ===
+  L00 (GDN) | attn: max_d= 0.00002 cos=1.000000 | router: max_d= 0.00688 exp_diff=0/8 | moe: max_d= 0.00125 cos=0.999997
+  L01 (PLE) | attn: max_d= 0.00125 cos=0.999997 | router: max_d= 0.02135 exp_diff=0/8 | moe: max_d= 0.00118 cos=0.999995
+  L02 (GDN) | attn: max_d= 0.00117 cos=0.999989 | router: max_d= 0.01049 exp_diff=0/8 | moe: max_d= 0.00146 cos=0.999982
+  L03 (QSA) | attn: max_d= 0.00164 cos=0.999976 | router: max_d= 0.02912 exp_diff=0/8 | moe: max_d= 0.00163 cos=0.999974
+  L04 (GDN) | attn: max_d= 0.01735 cos=0.999962 | router: max_d= 0.01788 exp_diff=0/8 | moe: max_d= 0.01734 cos=0.999961
+  L05 (GDN) | attn: max_d= 0.01749 cos=0.999961 | router: max_d= 0.02904 exp_diff=0/8 | moe: max_d= 0.01753 cos=0.999960
+  L06 (GDN) | attn: max_d= 0.01753 cos=0.999959 | router: max_d= 0.02025 exp_diff=0/8 | moe: max_d= 0.01752 cos=0.999959
+  L07 (QSA) | attn: max_d= 0.01758 cos=0.999959 | router: max_d= 0.02844 exp_diff=0/8 | moe: max_d= 0.01762 cos=0.999959
+  L08 (GDN) | attn: max_d= 0.01760 cos=0.999958 | router: max_d= 0.01805 exp_diff=0/8 | moe: max_d= 0.01761 cos=0.999958
+  L09 (GDN) | attn: max_d= 0.01761 cos=0.999957 | router: max_d= 0.02142 exp_diff=0/8 | moe: max_d= 0.01761 cos=0.999957
+  L10 (GDN) | attn: max_d= 0.01760 cos=0.999955 | router: max_d= 0.01872 exp_diff=0/8 | moe: max_d= 0.01760 cos=0.999954
+  L11 (QSA) | attn: max_d= 0.01759 cos=0.999953 | router: max_d= 0.02008 exp_diff=1/8 | moe: max_d= 0.02071 cos=0.999823
+  L12 (GDN) | attn: max_d= 0.02056 cos=0.999824 | router: max_d= 0.08185 exp_diff=1/8 | moe: max_d= 0.03482 cos=0.999668
+  L13 (GDN) | attn: max_d= 0.03839 cos=0.999662 | router: max_d= 0.06491 exp_diff=1/8 | moe: max_d= 0.05399 cos=0.999342
+  L14 (GDN) | attn: max_d= 0.05451 cos=0.999393 | router: max_d= 0.04934 exp_diff=0/8 | moe: max_d= 0.05411 cos=0.999438
+  L15 (QSA) | attn: max_d= 0.05452 cos=0.999458 | router: max_d= 0.15840 exp_diff=0/8 | moe: max_d= 0.05463 cos=0.999456
+  L16 (GDN) | attn: max_d= 0.05322 cos=0.999465 | router: max_d= 0.08189 exp_diff=0/8 | moe: max_d= 0.05317 cos=0.999467
+  L17 (GDN) | attn: max_d= 0.05067 cos=0.999440 | router: max_d= 0.08026 exp_diff=1/8 | moe: max_d= 0.08225 cos=0.998626
+  L18 (GDN) | attn: max_d= 0.11629 cos=0.998830 | router: max_d= 0.03963 exp_diff=0/8 | moe: max_d= 0.11741 cos=0.998887
+  L19 (QSA) | attn: max_d= 0.11741 cos=0.998887 | router: max_d= 0.05313 exp_diff=0/8 | moe: max_d= 0.11742 cos=0.998889
+  L20 (GDN) | attn: max_d= 0.11750 cos=0.998894 | router: max_d= 0.05684 exp_diff=0/8 | moe: max_d= 0.11748 cos=0.998897
+  L21 (GDN) | attn: max_d= 0.11940 cos=0.998923 | router: max_d= 0.05589 exp_diff=0/8 | moe: max_d= 0.11742 cos=0.998932
+  L22 (GDN) | attn: max_d= 0.11742 cos=0.998974 | router: max_d= 0.09253 exp_diff=0/8 | moe: max_d= 0.11677 cos=0.998993
+  L23 (QSA) | attn: max_d= 0.12561 cos=0.998960 | router: max_d= 0.06979 exp_diff=1/8 | moe: max_d= 0.14452 cos=0.997989
+  L24 (GDN) | attn: max_d= 0.14452 cos=0.998044 | router: max_d= 0.03788 exp_diff=0/8 | moe: max_d= 0.14423 cos=0.998087
+  L25 (GDN) | attn: max_d= 0.24941 cos=0.998798 | router: max_d= 0.04320 exp_diff=0/8 | moe: max_d= 0.23940 cos=0.998821
+  L26 (GDN) | attn: max_d= 0.22217 cos=0.998904 | router: max_d= 0.04943 exp_diff=0/8 | moe: max_d= 0.21671 cos=0.999011
+  L27 (QSA) | attn: max_d= 0.22028 cos=0.999022 | router: max_d= 0.05145 exp_diff=1/8 | moe: max_d= 0.22257 cos=0.998958
+  L28 (GDN) | attn: max_d= 0.22023 cos=0.998975 | router: max_d= 0.08227 exp_diff=1/8 | moe: max_d= 0.22374 cos=0.998906
+  L29 (GDN) | attn: max_d= 0.24453 cos=0.999147 | router: max_d= 0.06111 exp_diff=0/8 | moe: max_d= 0.24725 cos=0.999147
+  L30 (GDN) | attn: max_d= 0.24982 cos=0.999164 | router: max_d= 0.09460 exp_diff=1/8 | moe: max_d= 0.25585 cos=0.999100
+  L31 (QSA) | attn: max_d= 0.25640 cos=0.999099 | router: max_d= 0.08403 exp_diff=1/8 | moe: max_d= 0.25696 cos=0.998956
+  L32 (GDN) | attn: max_d= 0.24749 cos=0.999003 | router: max_d= 0.08332 exp_diff=0/8 | moe: max_d= 0.24825 cos=0.998980
+  L33 (GDN) | attn: max_d= 0.37343 cos=0.999318 | router: max_d= 0.05413 exp_diff=0/8 | moe: max_d= 0.36953 cos=0.999315
+  L34 (GDN) | attn: max_d= 0.38348 cos=0.999336 | router: max_d= 0.09645 exp_diff=1/8 | moe: max_d= 0.39610 cos=0.999125
+  L35 (QSA) | attn: max_d= 0.39597 cos=0.999121 | router: max_d= 0.07194 exp_diff=0/8 | moe: max_d= 0.41645 cos=0.999098
+  L36 (GDN) | attn: max_d= 0.41803 cos=0.998765 | router: max_d= 0.10904 exp_diff=0/8 | moe: max_d= 0.43120 cos=0.998769
+  L37 (GDN) | attn: max_d= 0.42662 cos=0.998828 | router: max_d= 0.09189 exp_diff=0/8 | moe: max_d= 0.44576 cos=0.998767
+  L38 (GDN) | attn: max_d= 0.48511 cos=0.998498 | router: max_d= 0.08877 exp_diff=0/8 | moe: max_d= 0.48352 cos=0.998472
+  L39 (QSA) | attn: max_d= 0.47451 cos=0.998520 | router: max_d= 0.06878 exp_diff=0/8 | moe: max_d= 0.52837 cos=0.998371
+  SUMMARY: first_nonzero_diff_layer=0 | first_expert_flip_layer=11
+[EXIT=0] 2gpu_Q8_0_f32_router=0
+
+########################################################################
+# BISECT: 2gpu_Q8_0_f32_router=1
+########################################################################
+[silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
+[silex] Loaded Q8_0 SOA TP=2/EP=2 (116/140 experts, 0 shared [116..116)) in 10.20 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
+[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
+========================================================================
+[LAYER-BISECT] engine=2gpu quant=Q8_0 git_commit=a575557 git_dirty=0 f32_router=1 moe_hw16=1
+========================================================================
+
+=== LAYER BISECT: pos=0: T=1 vs T=8 (row 0) ===
+  L00 (GDN) | attn: max_d= 0.00014 cos=1.000000 | router: max_d= 0.00089 exp_diff=0/8 | moe: max_d= 0.00353 cos=0.999999
+  L01 (PLE) | attn: max_d= 0.00356 cos=0.999999 | router: max_d= 0.02014 exp_diff=0/8 | moe: max_d= 0.00356 cos=0.999999
+  L02 (GDN) | attn: max_d= 0.00356 cos=0.999999 | router: max_d= 0.00418 exp_diff=0/8 | moe: max_d= 0.00443 cos=0.999996
+  L03 (QSA) | attn: max_d= 0.00443 cos=0.999996 | router: max_d= 0.00995 exp_diff=0/8 | moe: max_d= 0.00446 cos=0.999996
+  L04 (GDN) | attn: max_d= 0.00874 cos=0.999992 | router: max_d= 0.01011 exp_diff=0/8 | moe: max_d= 0.00873 cos=0.999992
+  L05 (GDN) | attn: max_d= 0.01626 cos=0.999992 | router: max_d= 0.00618 exp_diff=0/8 | moe: max_d= 0.01623 cos=0.999992
+  L06 (GDN) | attn: max_d= 0.02232 cos=0.999992 | router: max_d= 0.00668 exp_diff=0/8 | moe: max_d= 0.02237 cos=0.999992
+  L07 (QSA) | attn: max_d= 0.02269 cos=0.999992 | router: max_d= 0.01270 exp_diff=0/8 | moe: max_d= 0.02268 cos=0.999992
+  L08 (GDN) | attn: max_d= 0.02255 cos=0.999992 | router: max_d= 0.01055 exp_diff=0/8 | moe: max_d= 0.02239 cos=0.999992
+  L09 (GDN) | attn: max_d= 0.02224 cos=0.999992 | router: max_d= 0.01001 exp_diff=0/8 | moe: max_d= 0.02175 cos=0.999992
+  L10 (GDN) | attn: max_d= 0.04514 cos=0.999992 | router: max_d= 0.00431 exp_diff=0/8 | moe: max_d= 0.04068 cos=0.999992
+  L11 (QSA) | attn: max_d= 0.04063 cos=0.999992 | router: max_d= 0.00473 exp_diff=0/8 | moe: max_d= 0.03986 cos=0.999996
+  L12 (GDN) | attn: max_d= 0.03986 cos=0.999996 | router: max_d= 0.00435 exp_diff=0/8 | moe: max_d= 0.03927 cos=0.999996
+  L13 (GDN) | attn: max_d= 0.03927 cos=0.999996 | router: max_d= 0.01304 exp_diff=0/8 | moe: max_d= 0.03898 cos=0.999996
+  L14 (GDN) | attn: max_d= 0.03898 cos=0.999996 | router: max_d= 0.02257 exp_diff=0/8 | moe: max_d= 0.03845 cos=0.999996
+  L15 (QSA) | attn: max_d= 0.03818 cos=0.999996 | router: max_d= 0.01086 exp_diff=0/8 | moe: max_d= 0.03856 cos=0.999995
+  L16 (GDN) | attn: max_d= 0.03860 cos=0.999995 | router: max_d= 0.00850 exp_diff=0/8 | moe: max_d= 0.03892 cos=0.999995
+  L17 (GDN) | attn: max_d= 0.03892 cos=0.999995 | router: max_d= 0.01374 exp_diff=0/8 | moe: max_d= 0.03903 cos=0.999995
+  L18 (GDN) | attn: max_d= 0.03900 cos=0.999995 | router: max_d= 0.01012 exp_diff=0/8 | moe: max_d= 0.03864 cos=0.999995
+  L19 (QSA) | attn: max_d= 0.04310 cos=0.999994 | router: max_d= 0.01086 exp_diff=0/8 | moe: max_d= 0.04009 cos=0.999993
+  L20 (GDN) | attn: max_d= 0.04018 cos=0.999993 | router: max_d= 0.01161 exp_diff=0/8 | moe: max_d= 0.03989 cos=0.999993
+  L21 (GDN) | attn: max_d= 0.03956 cos=0.999992 | router: max_d= 0.00982 exp_diff=1/8 | moe: max_d= 0.10211 cos=0.999946
+  L22 (GDN) | attn: max_d= 0.10211 cos=0.999945 | router: max_d= 0.03456 exp_diff=0/8 | moe: max_d= 0.10176 cos=0.999955
+  L23 (QSA) | attn: max_d= 0.10178 cos=0.999955 | router: max_d= 0.03253 exp_diff=0/8 | moe: max_d= 0.10263 cos=0.999953
+  L24 (GDN) | attn: max_d= 0.10263 cos=0.999953 | router: max_d= 0.03808 exp_diff=0/8 | moe: max_d= 0.10263 cos=0.999953
+  L25 (GDN) | attn: max_d= 0.10265 cos=0.999956 | router: max_d= 0.02958 exp_diff=0/8 | moe: max_d= 0.09896 cos=0.999955
+  L26 (GDN) | attn: max_d= 0.09883 cos=0.999955 | router: max_d= 0.04735 exp_diff=0/8 | moe: max_d= 0.13144 cos=0.999937
+  L27 (QSA) | attn: max_d= 0.13164 cos=0.999937 | router: max_d= 0.02723 exp_diff=1/8 | moe: max_d= 0.22209 cos=0.999761
+  L28 (GDN) | attn: max_d= 0.22205 cos=0.999762 | router: max_d= 0.06735 exp_diff=0/8 | moe: max_d= 0.21349 cos=0.999750
+  L29 (GDN) | attn: max_d= 0.21349 cos=0.999733 | router: max_d= 0.07084 exp_diff=0/8 | moe: max_d= 0.21402 cos=0.999733
+  L30 (GDN) | attn: max_d= 0.20991 cos=0.999734 | router: max_d= 0.08899 exp_diff=1/8 | moe: max_d= 0.27942 cos=0.999651
+  L31 (QSA) | attn: max_d= 0.27968 cos=0.999650 | router: max_d= 0.06751 exp_diff=1/8 | moe: max_d= 0.32421 cos=0.999591
+  L32 (GDN) | attn: max_d= 0.33283 cos=0.999588 | router: max_d= 0.06867 exp_diff=0/8 | moe: max_d= 0.32402 cos=0.999576
+  L33 (GDN) | attn: max_d= 0.32368 cos=0.999627 | router: max_d= 0.06042 exp_diff=0/8 | moe: max_d= 0.30724 cos=0.999632
+  L34 (GDN) | attn: max_d= 0.30803 cos=0.999632 | router: max_d= 0.05448 exp_diff=0/8 | moe: max_d= 0.33521 cos=0.999622
+  L35 (QSA) | attn: max_d= 0.33505 cos=0.999622 | router: max_d= 0.07195 exp_diff=0/8 | moe: max_d= 0.34587 cos=0.999628
+  L36 (GDN) | attn: max_d= 0.34588 cos=0.999644 | router: max_d= 0.07339 exp_diff=0/8 | moe: max_d= 0.37023 cos=0.999651
+  L37 (GDN) | attn: max_d= 0.37011 cos=0.999653 | router: max_d= 0.04758 exp_diff=0/8 | moe: max_d= 0.36702 cos=0.999652
+  L38 (GDN) | attn: max_d= 0.36873 cos=0.999654 | router: max_d= 0.04751 exp_diff=0/8 | moe: max_d= 0.45699 cos=0.999795
+  L39 (QSA) | attn: max_d= 0.45195 cos=0.999791 | router: max_d= 0.03480 exp_diff=0/8 | moe: max_d= 0.65937 cos=0.999959
+  SUMMARY: first_nonzero_diff_layer=0 | first_expert_flip_layer=21
+
+=== LAYER BISECT: pos=0: T=1 vs T=64 (row 0) ===
+  L00 (GDN) | attn: max_d= 0.00014 cos=1.000000 | router: max_d= 0.00089 exp_diff=0/8 | moe: max_d= 0.00353 cos=0.999999
+  L01 (PLE) | attn: max_d= 0.00356 cos=0.999999 | router: max_d= 0.01783 exp_diff=0/8 | moe: max_d= 0.00354 cos=0.999999
+  L02 (GDN) | attn: max_d= 0.00354 cos=0.999998 | router: max_d= 0.00603 exp_diff=0/8 | moe: max_d= 0.00698 cos=0.999996
+  L03 (QSA) | attn: max_d= 0.00700 cos=0.999996 | router: max_d= 0.00628 exp_diff=0/8 | moe: max_d= 0.00723 cos=0.999996
+  L04 (GDN) | attn: max_d= 0.00793 cos=0.999992 | router: max_d= 0.01075 exp_diff=0/8 | moe: max_d= 0.00803 cos=0.999993
+  L05 (GDN) | attn: max_d= 0.00830 cos=0.999993 | router: max_d= 0.00973 exp_diff=0/8 | moe: max_d= 0.00764 cos=0.999993
+  L06 (GDN) | attn: max_d= 0.00764 cos=0.999994 | router: max_d= 0.00984 exp_diff=0/8 | moe: max_d= 0.00767 cos=0.999994
+  L07 (QSA) | attn: max_d= 0.00767 cos=0.999994 | router: max_d= 0.00819 exp_diff=0/8 | moe: max_d= 0.00795 cos=0.999994
+  L08 (GDN) | attn: max_d= 0.00794 cos=0.999994 | router: max_d= 0.00992 exp_diff=0/8 | moe: max_d= 0.00818 cos=0.999994
+  L09 (GDN) | attn: max_d= 0.00807 cos=0.999994 | router: max_d= 0.00607 exp_diff=0/8 | moe: max_d= 0.00804 cos=0.999994
+  L10 (GDN) | attn: max_d= 0.05813 cos=0.999993 | router: max_d= 0.00436 exp_diff=0/8 | moe: max_d= 0.05706 cos=0.999993
+  L11 (QSA) | attn: max_d= 0.05708 cos=0.999992 | router: max_d= 0.01209 exp_diff=0/8 | moe: max_d= 0.05685 cos=0.999996
+  L12 (GDN) | attn: max_d= 0.05685 cos=0.999996 | router: max_d= 0.00339 exp_diff=0/8 | moe: max_d= 0.05556 cos=0.999996
+  L13 (GDN) | attn: max_d= 0.05556 cos=0.999996 | router: max_d= 0.01443 exp_diff=0/8 | moe: max_d= 0.05517 cos=0.999996
+  L14 (GDN) | attn: max_d= 0.05517 cos=0.999996 | router: max_d= 0.02754 exp_diff=0/8 | moe: max_d= 0.05521 cos=0.999996
+  L15 (QSA) | attn: max_d= 0.05519 cos=0.999995 | router: max_d= 0.00985 exp_diff=1/8 | moe: max_d= 0.06163 cos=0.999981
+  L16 (GDN) | attn: max_d= 0.06172 cos=0.999981 | router: max_d= 0.01438 exp_diff=0/8 | moe: max_d= 0.06286 cos=0.999981
+  L17 (GDN) | attn: max_d= 0.06287 cos=0.999981 | router: max_d= 0.01229 exp_diff=0/8 | moe: max_d= 0.06317 cos=0.999981
+  L18 (GDN) | attn: max_d= 0.06309 cos=0.999981 | router: max_d= 0.02480 exp_diff=0/8 | moe: max_d= 0.06309 cos=0.999980
+  L19 (QSA) | attn: max_d= 0.06548 cos=0.999980 | router: max_d= 0.02227 exp_diff=0/8 | moe: max_d= 0.05967 cos=0.999980
+  L20 (GDN) | attn: max_d= 0.05976 cos=0.999980 | router: max_d= 0.01853 exp_diff=0/8 | moe: max_d= 0.06094 cos=0.999980
+  L21 (GDN) | attn: max_d= 0.06098 cos=0.999980 | router: max_d= 0.01175 exp_diff=0/8 | moe: max_d= 0.06039 cos=0.999980
+  L22 (GDN) | attn: max_d= 0.06028 cos=0.999980 | router: max_d= 0.01033 exp_diff=0/8 | moe: max_d= 0.06034 cos=0.999983
+  L23 (QSA) | attn: max_d= 0.05921 cos=0.999983 | router: max_d= 0.02714 exp_diff=0/8 | moe: max_d= 0.06064 cos=0.999982
+  L24 (GDN) | attn: max_d= 0.06179 cos=0.999982 | router: max_d= 0.01826 exp_diff=0/8 | moe: max_d= 0.05954 cos=0.999981
+  L25 (GDN) | attn: max_d= 0.06691 cos=0.999980 | router: max_d= 0.02148 exp_diff=0/8 | moe: max_d= 0.06702 cos=0.999980
+  L26 (GDN) | attn: max_d= 0.06886 cos=0.999980 | router: max_d= 0.02282 exp_diff=1/8 | moe: max_d= 0.28308 cos=0.999821
+  L27 (QSA) | attn: max_d= 0.28396 cos=0.999821 | router: max_d= 0.02257 exp_diff=1/8 | moe: max_d= 0.28394 cos=0.999648
+  L28 (GDN) | attn: max_d= 0.28234 cos=0.999650 | router: max_d= 0.06362 exp_diff=0/8 | moe: max_d= 0.28239 cos=0.999641
+  L29 (GDN) | attn: max_d= 0.30672 cos=0.999626 | router: max_d= 0.06790 exp_diff=1/8 | moe: max_d= 0.30668 cos=0.999553
+  L30 (GDN) | attn: max_d= 0.30642 cos=0.999554 | router: max_d= 0.08208 exp_diff=1/8 | moe: max_d= 0.32604 cos=0.999498
+  L31 (QSA) | attn: max_d= 0.32603 cos=0.999498 | router: max_d= 0.09606 exp_diff=1/8 | moe: max_d= 0.33726 cos=0.999457
+  L32 (GDN) | attn: max_d= 0.34183 cos=0.999453 | router: max_d= 0.06703 exp_diff=0/8 | moe: max_d= 0.35248 cos=0.999447
+  L33 (GDN) | attn: max_d= 0.35260 cos=0.999517 | router: max_d= 0.10502 exp_diff=0/8 | moe: max_d= 0.35824 cos=0.999522
+  L34 (GDN) | attn: max_d= 0.35784 cos=0.999522 | router: max_d= 0.06200 exp_diff=0/8 | moe: max_d= 0.37597 cos=0.999516
+  L35 (QSA) | attn: max_d= 0.37624 cos=0.999518 | router: max_d= 0.08598 exp_diff=0/8 | moe: max_d= 0.37071 cos=0.999527
+  L36 (GDN) | attn: max_d= 0.52842 cos=0.999542 | router: max_d= 0.05181 exp_diff=0/8 | moe: max_d= 0.52826 cos=0.999549
+  L37 (GDN) | attn: max_d= 0.52583 cos=0.999551 | router: max_d= 0.04388 exp_diff=0/8 | moe: max_d= 0.51813 cos=0.999550
+  L38 (GDN) | attn: max_d= 0.52073 cos=0.999552 | router: max_d= 0.04941 exp_diff=0/8 | moe: max_d= 0.52526 cos=0.999725
+  L39 (QSA) | attn: max_d= 0.51278 cos=0.999721 | router: max_d= 0.04690 exp_diff=0/8 | moe: max_d= 0.82997 cos=0.999932
+  SUMMARY: first_nonzero_diff_layer=0 | first_expert_flip_layer=15
+
+=== LAYER BISECT: pos=0: T=1 vs Ragged B=2 (slot 0) ===
+  L00 (GDN) | attn: max_d= 0.00014 cos=1.000000 | router: max_d= 0.00089 exp_diff=0/8 | moe: max_d= 0.00353 cos=0.999999
+  L01 (PLE) | attn: max_d= 0.00356 cos=0.999999 | router: max_d= 0.02014 exp_diff=0/8 | moe: max_d= 0.00356 cos=0.999999
+  L02 (GDN) | attn: max_d= 0.00356 cos=0.999999 | router: max_d= 0.00418 exp_diff=0/8 | moe: max_d= 0.00443 cos=0.999996
+  L03 (QSA) | attn: max_d= 0.00443 cos=0.999996 | router: max_d= 0.00994 exp_diff=0/8 | moe: max_d= 0.00446 cos=0.999996
+  L04 (GDN) | attn: max_d= 0.00874 cos=0.999992 | router: max_d= 0.01011 exp_diff=0/8 | moe: max_d= 0.00873 cos=0.999992
+  L05 (GDN) | attn: max_d= 0.01626 cos=0.999992 | router: max_d= 0.00618 exp_diff=0/8 | moe: max_d= 0.01623 cos=0.999992
+  L06 (GDN) | attn: max_d= 0.02231 cos=0.999992 | router: max_d= 0.00668 exp_diff=0/8 | moe: max_d= 0.02237 cos=0.999992
+  L07 (QSA) | attn: max_d= 0.02269 cos=0.999992 | router: max_d= 0.01270 exp_diff=0/8 | moe: max_d= 0.02268 cos=0.999992
+  L08 (GDN) | attn: max_d= 0.02255 cos=0.999992 | router: max_d= 0.01055 exp_diff=0/8 | moe: max_d= 0.02239 cos=0.999992
+  L09 (GDN) | attn: max_d= 0.02227 cos=0.999992 | router: max_d= 0.01330 exp_diff=0/8 | moe: max_d= 0.02270 cos=0.999992
+  L10 (GDN) | attn: max_d= 0.04734 cos=0.999992 | router: max_d= 0.00431 exp_diff=0/8 | moe: max_d= 0.04437 cos=0.999992
+  L11 (QSA) | attn: max_d= 0.04446 cos=0.999991 | router: max_d= 0.01561 exp_diff=0/8 | moe: max_d= 0.04287 cos=0.999995
+  L12 (GDN) | attn: max_d= 0.04287 cos=0.999995 | router: max_d= 0.01004 exp_diff=0/8 | moe: max_d= 0.04383 cos=0.999996
+  L13 (GDN) | attn: max_d= 0.04383 cos=0.999996 | router: max_d= 0.00836 exp_diff=0/8 | moe: max_d= 0.04358 cos=0.999996
+  L14 (GDN) | attn: max_d= 0.04358 cos=0.999996 | router: max_d= 0.01802 exp_diff=0/8 | moe: max_d= 0.04327 cos=0.999996
+  L15 (QSA) | attn: max_d= 0.04323 cos=0.999995 | router: max_d= 0.00734 exp_diff=0/8 | moe: max_d= 0.04345 cos=0.999995
+  L16 (GDN) | attn: max_d= 0.04347 cos=0.999995 | router: max_d= 0.00647 exp_diff=0/8 | moe: max_d= 0.04318 cos=0.999995
+  L17 (GDN) | attn: max_d= 0.04318 cos=0.999995 | router: max_d= 0.01230 exp_diff=0/8 | moe: max_d= 0.04252 cos=0.999994
+  L18 (GDN) | attn: max_d= 0.04255 cos=0.999994 | router: max_d= 0.00816 exp_diff=0/8 | moe: max_d= 0.04253 cos=0.999994
+  L19 (QSA) | attn: max_d= 0.04607 cos=0.999994 | router: max_d= 0.00636 exp_diff=0/8 | moe: max_d= 0.03795 cos=0.999992
+  L20 (GDN) | attn: max_d= 0.03808 cos=0.999992 | router: max_d= 0.01150 exp_diff=0/8 | moe: max_d= 0.03650 cos=0.999992
+  L21 (GDN) | attn: max_d= 0.03631 cos=0.999992 | router: max_d= 0.00749 exp_diff=1/8 | moe: max_d= 0.10630 cos=0.999945
+  L22 (GDN) | attn: max_d= 0.10630 cos=0.999945 | router: max_d= 0.03510 exp_diff=0/8 | moe: max_d= 0.10614 cos=0.999955
+  L23 (QSA) | attn: max_d= 0.10615 cos=0.999955 | router: max_d= 0.03918 exp_diff=0/8 | moe: max_d= 0.10607 cos=0.999953
+  L24 (GDN) | attn: max_d= 0.10607 cos=0.999953 | router: max_d= 0.03345 exp_diff=0/8 | moe: max_d= 0.10608 cos=0.999953
+  L25 (GDN) | attn: max_d= 0.11656 cos=0.999956 | router: max_d= 0.02322 exp_diff=0/8 | moe: max_d= 0.11662 cos=0.999956
+  L26 (GDN) | attn: max_d= 0.11403 cos=0.999955 | router: max_d= 0.05583 exp_diff=0/8 | moe: max_d= 0.15641 cos=0.999935
+  L27 (QSA) | attn: max_d= 0.15687 cos=0.999935 | router: max_d= 0.02496 exp_diff=1/8 | moe: max_d= 0.21921 cos=0.999760
+  L28 (GDN) | attn: max_d= 0.21927 cos=0.999761 | router: max_d= 0.07017 exp_diff=0/8 | moe: max_d= 0.22070 cos=0.999749
+  L29 (GDN) | attn: max_d= 0.22069 cos=0.999731 | router: max_d= 0.07125 exp_diff=0/8 | moe: max_d= 0.22047 cos=0.999730
+  L30 (GDN) | attn: max_d= 0.21817 cos=0.999732 | router: max_d= 0.09149 exp_diff=1/8 | moe: max_d= 0.27062 cos=0.999648
+  L31 (QSA) | attn: max_d= 0.27099 cos=0.999648 | router: max_d= 0.08101 exp_diff=1/8 | moe: max_d= 0.31898 cos=0.999584
+  L32 (GDN) | attn: max_d= 0.32648 cos=0.999580 | router: max_d= 0.07121 exp_diff=0/8 | moe: max_d= 0.31915 cos=0.999573
+  L33 (GDN) | attn: max_d= 0.31874 cos=0.999624 | router: max_d= 0.04924 exp_diff=0/8 | moe: max_d= 0.30054 cos=0.999630
+  L34 (GDN) | attn: max_d= 0.30058 cos=0.999630 | router: max_d= 0.05411 exp_diff=0/8 | moe: max_d= 0.33135 cos=0.999612
+  L35 (QSA) | attn: max_d= 0.33074 cos=0.999613 | router: max_d= 0.06782 exp_diff=0/8 | moe: max_d= 0.33628 cos=0.999618
+  L36 (GDN) | attn: max_d= 0.34193 cos=0.999635 | router: max_d= 0.06940 exp_diff=0/8 | moe: max_d= 0.35722 cos=0.999642
+  L37 (GDN) | attn: max_d= 0.35347 cos=0.999645 | router: max_d= 0.05173 exp_diff=0/8 | moe: max_d= 0.35758 cos=0.999645
+  L38 (GDN) | attn: max_d= 0.35960 cos=0.999647 | router: max_d= 0.04358 exp_diff=0/8 | moe: max_d= 0.43511 cos=0.999783
+  L39 (QSA) | attn: max_d= 0.43153 cos=0.999779 | router: max_d= 0.04197 exp_diff=0/8 | moe: max_d= 0.68198 cos=0.999950
+  SUMMARY: first_nonzero_diff_layer=0 | first_expert_flip_layer=21
+
+=== LAYER BISECT: pos=7: T=1 vs T=8 (row 7) ===
+  L00 (GDN) | attn: max_d= 0.00002 cos=1.000000 | router: max_d= 0.00169 exp_diff=0/8 | moe: max_d= 0.00126 cos=0.999997
+  L01 (PLE) | attn: max_d= 0.00126 cos=0.999997 | router: max_d= 0.00696 exp_diff=0/8 | moe: max_d= 0.00137 cos=0.999996
+  L02 (GDN) | attn: max_d= 0.00137 cos=0.999995 | router: max_d= 0.01128 exp_diff=0/8 | moe: max_d= 0.00147 cos=0.999990
+  L03 (QSA) | attn: max_d= 0.00151 cos=0.999987 | router: max_d= 0.01125 exp_diff=0/8 | moe: max_d= 0.00185 cos=0.999983
+  L04 (GDN) | attn: max_d= 0.01549 cos=0.999971 | router: max_d= 0.01208 exp_diff=0/8 | moe: max_d= 0.01552 cos=0.999971
+  L05 (GDN) | attn: max_d= 0.01576 cos=0.999971 | router: max_d= 0.01484 exp_diff=0/8 | moe: max_d= 0.01565 cos=0.999970
+  L06 (GDN) | attn: max_d= 0.01565 cos=0.999970 | router: max_d= 0.01184 exp_diff=0/8 | moe: max_d= 0.01568 cos=0.999970
+  L07 (QSA) | attn: max_d= 0.01561 cos=0.999970 | router: max_d= 0.01589 exp_diff=0/8 | moe: max_d= 0.01563 cos=0.999970
+  L08 (GDN) | attn: max_d= 0.01562 cos=0.999969 | router: max_d= 0.04198 exp_diff=0/8 | moe: max_d= 0.01561 cos=0.999969
+  L09 (GDN) | attn: max_d= 0.01560 cos=0.999969 | router: max_d= 0.01923 exp_diff=0/8 | moe: max_d= 0.01560 cos=0.999968
+  L10 (GDN) | attn: max_d= 0.01560 cos=0.999966 | router: max_d= 0.02864 exp_diff=0/8 | moe: max_d= 0.01560 cos=0.999965
+  L11 (QSA) | attn: max_d= 0.01560 cos=0.999964 | router: max_d= 0.02985 exp_diff=1/8 | moe: max_d= 0.02173 cos=0.999829
+  L12 (GDN) | attn: max_d= 0.02553 cos=0.999828 | router: max_d= 0.06599 exp_diff=0/8 | moe: max_d= 0.03387 cos=0.999806
+  L13 (GDN) | attn: max_d= 0.03652 cos=0.999791 | router: max_d= 0.10900 exp_diff=0/8 | moe: max_d= 0.03020 cos=0.999761
+  L14 (GDN) | attn: max_d= 0.03539 cos=0.999746 | router: max_d= 0.03175 exp_diff=0/8 | moe: max_d= 0.03685 cos=0.999746
+  L15 (QSA) | attn: max_d= 0.03741 cos=0.999751 | router: max_d= 0.09066 exp_diff=1/8 | moe: max_d= 0.03836 cos=0.999667
+  L16 (GDN) | attn: max_d= 0.03138 cos=0.999661 | router: max_d= 0.07518 exp_diff=0/8 | moe: max_d= 0.03133 cos=0.999660
+  L17 (GDN) | attn: max_d= 0.04009 cos=0.999613 | router: max_d= 0.06022 exp_diff=0/8 | moe: max_d= 0.04765 cos=0.999462
+  L18 (GDN) | attn: max_d= 0.05897 cos=0.999501 | router: max_d= 0.07805 exp_diff=0/8 | moe: max_d= 0.05565 cos=0.999517
+  L19 (QSA) | attn: max_d= 0.05560 cos=0.999513 | router: max_d= 0.07200 exp_diff=0/8 | moe: max_d= 0.05560 cos=0.999505
+  L20 (GDN) | attn: max_d= 0.05562 cos=0.999508 | router: max_d= 0.06020 exp_diff=0/8 | moe: max_d= 0.05558 cos=0.999508
+  L21 (GDN) | attn: max_d= 0.07585 cos=0.999509 | router: max_d= 0.04721 exp_diff=0/8 | moe: max_d= 0.07755 cos=0.999502
+  L22 (GDN) | attn: max_d= 0.08953 cos=0.999467 | router: max_d= 0.05118 exp_diff=0/8 | moe: max_d= 0.09524 cos=0.999425
+  L23 (QSA) | attn: max_d= 0.09862 cos=0.999339 | router: max_d= 0.05288 exp_diff=1/8 | moe: max_d= 0.22046 cos=0.996915
+  L24 (GDN) | attn: max_d= 0.22036 cos=0.997008 | router: max_d= 0.10261 exp_diff=0/8 | moe: max_d= 0.22012 cos=0.997072
+  L25 (GDN) | attn: max_d= 0.25357 cos=0.998261 | router: max_d= 0.10555 exp_diff=0/8 | moe: max_d= 0.25716 cos=0.998287
+  L26 (GDN) | attn: max_d= 0.24531 cos=0.998401 | router: max_d= 0.09082 exp_diff=0/8 | moe: max_d= 0.23825 cos=0.998473
+  L27 (QSA) | attn: max_d= 0.23820 cos=0.998489 | router: max_d= 0.05126 exp_diff=0/8 | moe: max_d= 0.23286 cos=0.998488
+  L28 (GDN) | attn: max_d= 0.23575 cos=0.998515 | router: max_d= 0.06813 exp_diff=0/8 | moe: max_d= 0.23858 cos=0.998545
+  L29 (GDN) | attn: max_d= 0.26450 cos=0.998938 | router: max_d= 0.08838 exp_diff=1/8 | moe: max_d= 0.26015 cos=0.998816
+  L30 (GDN) | attn: max_d= 0.26760 cos=0.998848 | router: max_d= 0.16647 exp_diff=0/8 | moe: max_d= 0.26012 cos=0.998798
+  L31 (QSA) | attn: max_d= 0.25951 cos=0.998800 | router: max_d= 0.11434 exp_diff=0/8 | moe: max_d= 0.25984 cos=0.998764
+  L32 (GDN) | attn: max_d= 0.25286 cos=0.998813 | router: max_d= 0.11255 exp_diff=0/8 | moe: max_d= 0.25320 cos=0.998777
+  L33 (GDN) | attn: max_d= 0.47865 cos=0.999166 | router: max_d= 0.07121 exp_diff=1/8 | moe: max_d= 0.47353 cos=0.999094
+  L34 (GDN) | attn: max_d= 0.47884 cos=0.999110 | router: max_d= 0.09561 exp_diff=1/8 | moe: max_d= 0.47202 cos=0.998895
+  L35 (QSA) | attn: max_d= 0.47202 cos=0.998888 | router: max_d= 0.08811 exp_diff=0/8 | moe: max_d= 0.45475 cos=0.998873
+  L36 (GDN) | attn: max_d= 0.53284 cos=0.998404 | router: max_d= 0.26422 exp_diff=0/8 | moe: max_d= 0.52311 cos=0.998402
+  L37 (GDN) | attn: max_d= 0.51469 cos=0.998476 | router: max_d= 0.11474 exp_diff=0/8 | moe: max_d= 0.48985 cos=0.998405
+  L38 (GDN) | attn: max_d= 0.56994 cos=0.998281 | router: max_d= 0.06439 exp_diff=0/8 | moe: max_d= 0.54910 cos=0.998256
+  L39 (QSA) | attn: max_d= 0.57437 cos=0.998320 | router: max_d= 0.06838 exp_diff=1/8 | moe: max_d= 0.69223 cos=0.997132
+  SUMMARY: first_nonzero_diff_layer=0 | first_expert_flip_layer=11
+
+=== LAYER BISECT: pos=7: T=1 vs T=64 (row 7) ===
+  L00 (GDN) | attn: max_d= 0.00002 cos=1.000000 | router: max_d= 0.00169 exp_diff=0/8 | moe: max_d= 0.00126 cos=0.999997
+  L01 (PLE) | attn: max_d= 0.00126 cos=0.999997 | router: max_d= 0.00624 exp_diff=0/8 | moe: max_d= 0.00135 cos=0.999996
+  L02 (GDN) | attn: max_d= 0.00135 cos=0.999995 | router: max_d= 0.01915 exp_diff=0/8 | moe: max_d= 0.00110 cos=0.999988
+  L03 (QSA) | attn: max_d= 0.00140 cos=0.999984 | router: max_d= 0.01314 exp_diff=0/8 | moe: max_d= 0.00161 cos=0.999982
+  L04 (GDN) | attn: max_d= 0.01347 cos=0.999971 | router: max_d= 0.01478 exp_diff=0/8 | moe: max_d= 0.01341 cos=0.999971
+  L05 (GDN) | attn: max_d= 0.01323 cos=0.999971 | router: max_d= 0.01300 exp_diff=0/8 | moe: max_d= 0.01457 cos=0.999970
+  L06 (GDN) | attn: max_d= 0.01457 cos=0.999970 | router: max_d= 0.01094 exp_diff=0/8 | moe: max_d= 0.01460 cos=0.999970
+  L07 (QSA) | attn: max_d= 0.01461 cos=0.999969 | router: max_d= 0.01308 exp_diff=0/8 | moe: max_d= 0.01461 cos=0.999969
+  L08 (GDN) | attn: max_d= 0.01460 cos=0.999969 | router: max_d= 0.01574 exp_diff=0/8 | moe: max_d= 0.01463 cos=0.999969
+  L09 (GDN) | attn: max_d= 0.01461 cos=0.999968 | router: max_d= 0.01312 exp_diff=0/8 | moe: max_d= 0.01462 cos=0.999968
+  L10 (GDN) | attn: max_d= 0.01462 cos=0.999966 | router: max_d= 0.02105 exp_diff=0/8 | moe: max_d= 0.01461 cos=0.999966
+  L11 (QSA) | attn: max_d= 0.01462 cos=0.999965 | router: max_d= 0.04751 exp_diff=0/8 | moe: max_d= 0.01462 cos=0.999963
+  L12 (GDN) | attn: max_d= 0.01794 cos=0.999952 | router: max_d= 0.03029 exp_diff=0/8 | moe: max_d= 0.01792 cos=0.999949
+  L13 (GDN) | attn: max_d= 0.02722 cos=0.999926 | router: max_d= 0.03095 exp_diff=1/8 | moe: max_d= 0.04023 cos=0.999622
+  L14 (GDN) | attn: max_d= 0.03901 cos=0.999637 | router: max_d= 0.04166 exp_diff=0/8 | moe: max_d= 0.03906 cos=0.999664
+  L15 (QSA) | attn: max_d= 0.03641 cos=0.999679 | router: max_d= 0.05893 exp_diff=0/8 | moe: max_d= 0.03675 cos=0.999678
+  L16 (GDN) | attn: max_d= 0.03846 cos=0.999680 | router: max_d= 0.04785 exp_diff=0/8 | moe: max_d= 0.03850 cos=0.999682
+  L17 (GDN) | attn: max_d= 0.04275 cos=0.999634 | router: max_d= 0.05667 exp_diff=0/8 | moe: max_d= 0.05343 cos=0.999582
+  L18 (GDN) | attn: max_d= 0.05564 cos=0.999590 | router: max_d= 0.03996 exp_diff=0/8 | moe: max_d= 0.05504 cos=0.999612
+  L19 (QSA) | attn: max_d= 0.05504 cos=0.999611 | router: max_d= 0.03325 exp_diff=0/8 | moe: max_d= 0.05504 cos=0.999612
+  L20 (GDN) | attn: max_d= 0.05507 cos=0.999611 | router: max_d= 0.03049 exp_diff=0/8 | moe: max_d= 0.05503 cos=0.999612
+  L21 (GDN) | attn: max_d= 0.05764 cos=0.999602 | router: max_d= 0.04791 exp_diff=0/8 | moe: max_d= 0.05691 cos=0.999602
+  L22 (GDN) | attn: max_d= 0.06833 cos=0.999564 | router: max_d= 0.04960 exp_diff=0/8 | moe: max_d= 0.07366 cos=0.999546
+  L23 (QSA) | attn: max_d= 0.08478 cos=0.999489 | router: max_d= 0.04817 exp_diff=0/8 | moe: max_d= 0.08849 cos=0.999502
+  L24 (GDN) | attn: max_d= 0.08847 cos=0.999493 | router: max_d= 0.06336 exp_diff=0/8 | moe: max_d= 0.08810 cos=0.999501
+  L25 (GDN) | attn: max_d= 0.36076 cos=0.999488 | router: max_d= 0.05699 exp_diff=0/8 | moe: max_d= 0.36129 cos=0.999497
+  L26 (GDN) | attn: max_d= 0.34961 cos=0.999449 | router: max_d= 0.02789 exp_diff=0/8 | moe: max_d= 0.34810 cos=0.999482
+  L27 (QSA) | attn: max_d= 0.34962 cos=0.999489 | router: max_d= 0.03512 exp_diff=0/8 | moe: max_d= 0.34825 cos=0.999488
+  L28 (GDN) | attn: max_d= 0.34916 cos=0.999488 | router: max_d= 0.03014 exp_diff=0/8 | moe: max_d= 0.35404 cos=0.999496
+  L29 (GDN) | attn: max_d= 0.33946 cos=0.999537 | router: max_d= 0.04264 exp_diff=1/8 | moe: max_d= 0.32807 cos=0.999408
+  L30 (GDN) | attn: max_d= 0.32525 cos=0.999422 | router: max_d= 0.11318 exp_diff=1/8 | moe: max_d= 0.31467 cos=0.999343
+  L31 (QSA) | attn: max_d= 0.31430 cos=0.999346 | router: max_d= 0.09234 exp_diff=0/8 | moe: max_d= 0.31479 cos=0.999320
+  L32 (GDN) | attn: max_d= 0.31730 cos=0.999352 | router: max_d= 0.09305 exp_diff=0/8 | moe: max_d= 0.31695 cos=0.999326
+  L33 (GDN) | attn: max_d= 0.44967 cos=0.999458 | router: max_d= 0.03914 exp_diff=0/8 | moe: max_d= 0.44849 cos=0.999460
+  L34 (GDN) | attn: max_d= 0.46986 cos=0.999465 | router: max_d= 0.04543 exp_diff=1/8 | moe: max_d= 0.46123 cos=0.999248
+  L35 (QSA) | attn: max_d= 0.46125 cos=0.999242 | router: max_d= 0.10780 exp_diff=0/8 | moe: max_d= 0.46639 cos=0.999219
+  L36 (GDN) | attn: max_d= 0.51813 cos=0.998768 | router: max_d= 0.16963 exp_diff=0/8 | moe: max_d= 0.54728 cos=0.998765
+  L37 (GDN) | attn: max_d= 0.53826 cos=0.998819 | router: max_d= 0.11184 exp_diff=0/8 | moe: max_d= 0.51240 cos=0.998762
+  L38 (GDN) | attn: max_d= 0.51049 cos=0.998590 | router: max_d= 0.06828 exp_diff=0/8 | moe: max_d= 0.51988 cos=0.998569
+  L39 (QSA) | attn: max_d= 0.51665 cos=0.998625 | router: max_d= 0.06141 exp_diff=1/8 | moe: max_d= 0.64502 cos=0.997438
+  SUMMARY: first_nonzero_diff_layer=0 | first_expert_flip_layer=13
+[EXIT=0] 2gpu_Q8_0_f32_router=1
+
+########################################################################
+# BISECT: 1gpu_UD-IQ4_XS_f32_router=0
+########################################################################
+[silex-1gpu] Loaded UD-IQ4_XS EP=1/TP=1 on GPU1 in 14.48 s | weights=19.79 GiB, free=3.28 GiB | q6k_lm=1 q6k_hc=0
+[silex-1gpu] Captured CUDA Graphs on GPU1 (T=1 + T=2..8 greedy/stoch + T=16 verify + commit[1..8], 40L, ZERO AllReduce!)
+========================================================================
+[LAYER-BISECT] engine=1gpu quant=UD-IQ4_XS git_commit=a575557 git_dirty=0 f32_router=0 moe_hw16=1
+========================================================================
+
+=== LAYER BISECT: pos=0: T=1 vs T=8 (row 0) ===
+  L00 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L01 (PLE) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L02 (GDN) | attn: max_d= 0.00069 cos=1.000000 | router: max_d= 0.00692 exp_diff=0/8 | moe: max_d= 0.00214 cos=0.999999
+  L03 (QSA) | attn: max_d= 0.00211 cos=0.999999 | router: max_d= 0.00936 exp_diff=0/8 | moe: max_d= 0.00228 cos=0.999999
+  L04 (GDN) | attn: max_d= 0.00930 cos=0.999995 | router: max_d= 0.00900 exp_diff=0/8 | moe: max_d= 0.00921 cos=0.999995
+  L05 (GDN) | attn: max_d= 0.01250 cos=0.999993 | router: max_d= 0.01418 exp_diff=0/8 | moe: max_d= 0.01256 cos=0.999993
+  L06 (GDN) | attn: max_d= 0.01823 cos=0.999994 | router: max_d= 0.02360 exp_diff=0/8 | moe: max_d= 0.01837 cos=0.999994
+  L07 (QSA) | attn: max_d= 0.01892 cos=0.999994 | router: max_d= 0.01058 exp_diff=0/8 | moe: max_d= 0.01948 cos=0.999994
+  L08 (GDN) | attn: max_d= 0.01963 cos=0.999994 | router: max_d= 0.01734 exp_diff=0/8 | moe: max_d= 0.02024 cos=0.999994
+  L09 (GDN) | attn: max_d= 0.02031 cos=0.999993 | router: max_d= 0.01270 exp_diff=0/8 | moe: max_d= 0.02118 cos=0.999993
+  L10 (GDN) | attn: max_d= 0.02112 cos=0.999994 | router: max_d= 0.01108 exp_diff=0/8 | moe: max_d= 0.02330 cos=0.999994
+  L11 (QSA) | attn: max_d= 0.02878 cos=0.999993 | router: max_d= 0.01331 exp_diff=0/8 | moe: max_d= 0.02394 cos=0.999997
+  L12 (GDN) | attn: max_d= 0.02320 cos=0.999997 | router: max_d= 0.01671 exp_diff=0/8 | moe: max_d= 0.03608 cos=0.999997
+  L13 (GDN) | attn: max_d= 0.03620 cos=0.999997 | router: max_d= 0.02972 exp_diff=0/8 | moe: max_d= 0.03618 cos=0.999997
+  L14 (GDN) | attn: max_d= 0.03715 cos=0.999997 | router: max_d= 0.01354 exp_diff=0/8 | moe: max_d= 0.03711 cos=0.999996
+  L15 (QSA) | attn: max_d= 0.03395 cos=0.999995 | router: max_d= 0.01653 exp_diff=0/8 | moe: max_d= 0.03395 cos=0.999996
+  L16 (GDN) | attn: max_d= 0.03318 cos=0.999995 | router: max_d= 0.01266 exp_diff=0/8 | moe: max_d= 0.03287 cos=0.999995
+  L17 (GDN) | attn: max_d= 0.03289 cos=0.999995 | router: max_d= 0.01597 exp_diff=0/8 | moe: max_d= 0.03340 cos=0.999995
+  L18 (GDN) | attn: max_d= 0.03209 cos=0.999995 | router: max_d= 0.06360 exp_diff=0/8 | moe: max_d= 0.03232 cos=0.999995
+  L19 (QSA) | attn: max_d= 0.03223 cos=0.999995 | router: max_d= 0.00914 exp_diff=0/8 | moe: max_d= 0.03223 cos=0.999995
+  L20 (GDN) | attn: max_d= 0.03231 cos=0.999995 | router: max_d= 0.01727 exp_diff=0/8 | moe: max_d= 0.03257 cos=0.999995
+  L21 (GDN) | attn: max_d= 0.03103 cos=0.999995 | router: max_d= 0.01347 exp_diff=0/8 | moe: max_d= 0.03096 cos=0.999994
+  L22 (GDN) | attn: max_d= 0.03028 cos=0.999994 | router: max_d= 0.01209 exp_diff=0/8 | moe: max_d= 0.03979 cos=0.999992
+  L23 (QSA) | attn: max_d= 0.04041 cos=0.999992 | router: max_d= 0.01606 exp_diff=0/8 | moe: max_d= 0.03998 cos=0.999991
+  L24 (GDN) | attn: max_d= 0.04001 cos=0.999991 | router: max_d= 0.01494 exp_diff=0/8 | moe: max_d= 0.03956 cos=0.999990
+  L25 (GDN) | attn: max_d= 0.04512 cos=0.999990 | router: max_d= 0.01479 exp_diff=0/8 | moe: max_d= 0.04498 cos=0.999990
+  L26 (GDN) | attn: max_d= 0.04401 cos=0.999990 | router: max_d= 0.01618 exp_diff=0/8 | moe: max_d= 0.05203 cos=0.999988
+  L27 (QSA) | attn: max_d= 0.05107 cos=0.999988 | router: max_d= 0.01897 exp_diff=0/8 | moe: max_d= 0.05107 cos=0.999987
+  L28 (GDN) | attn: max_d= 0.05131 cos=0.999987 | router: max_d= 0.01710 exp_diff=0/8 | moe: max_d= 0.05131 cos=0.999987
+  L29 (GDN) | attn: max_d= 0.06178 cos=0.999985 | router: max_d= 0.01762 exp_diff=0/8 | moe: max_d= 0.06178 cos=0.999985
+  L30 (GDN) | attn: max_d= 0.06193 cos=0.999985 | router: max_d= 0.03288 exp_diff=1/8 | moe: max_d= 0.16202 cos=0.999883
+  L31 (QSA) | attn: max_d= 0.16178 cos=0.999883 | router: max_d= 0.04929 exp_diff=1/8 | moe: max_d= 0.20445 cos=0.999820
+  L32 (GDN) | attn: max_d= 0.20473 cos=0.999820 | router: max_d= 0.04312 exp_diff=0/8 | moe: max_d= 0.21503 cos=0.999814
+  L33 (GDN) | attn: max_d= 0.21478 cos=0.999833 | router: max_d= 0.04466 exp_diff=0/8 | moe: max_d= 0.22503 cos=0.999832
+  L34 (GDN) | attn: max_d= 0.22437 cos=0.999832 | router: max_d= 0.04640 exp_diff=0/8 | moe: max_d= 0.20889 cos=0.999834
+  L35 (QSA) | attn: max_d= 0.20859 cos=0.999834 | router: max_d= 0.02556 exp_diff=0/8 | moe: max_d= 0.21593 cos=0.999835
+  L36 (GDN) | attn: max_d= 0.20904 cos=0.999841 | router: max_d= 0.06323 exp_diff=0/8 | moe: max_d= 0.20929 cos=0.999845
+  L37 (GDN) | attn: max_d= 0.20884 cos=0.999845 | router: max_d= 0.03875 exp_diff=0/8 | moe: max_d= 0.25312 cos=0.999843
+  L38 (GDN) | attn: max_d= 0.25472 cos=0.999843 | router: max_d= 0.05937 exp_diff=0/8 | moe: max_d= 0.29262 cos=0.999901
+  L39 (QSA) | attn: max_d= 0.28928 cos=0.999894 | router: max_d= 0.07714 exp_diff=0/8 | moe: max_d= 0.59488 cos=0.999972
+  SUMMARY: first_nonzero_diff_layer=1 | first_expert_flip_layer=30
+
+=== LAYER BISECT: pos=0: T=1 vs T=64 (row 0) ===
+  L00 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L01 (PLE) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L02 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L03 (QSA) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L04 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L05 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L06 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L07 (QSA) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L08 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L09 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00031 exp_diff=0/8 | moe: max_d= 0.00022 cos=1.000000
+  L10 (GDN) | attn: max_d= 0.01131 cos=0.999996 | router: max_d= 0.00957 exp_diff=0/8 | moe: max_d= 0.02402 cos=0.999995
+  L11 (QSA) | attn: max_d= 0.02403 cos=0.999994 | router: max_d= 0.00836 exp_diff=0/8 | moe: max_d= 0.02382 cos=0.999997
+  L12 (GDN) | attn: max_d= 0.02381 cos=0.999997 | router: max_d= 0.00596 exp_diff=0/8 | moe: max_d= 0.02454 cos=0.999997
+  L13 (GDN) | attn: max_d= 0.02454 cos=0.999997 | router: max_d= 0.01378 exp_diff=0/8 | moe: max_d= 0.02461 cos=0.999997
+  L14 (GDN) | attn: max_d= 0.02461 cos=0.999997 | router: max_d= 0.01631 exp_diff=0/8 | moe: max_d= 0.02423 cos=0.999997
+  L15 (QSA) | attn: max_d= 0.02422 cos=0.999996 | router: max_d= 0.02142 exp_diff=0/8 | moe: max_d= 0.02196 cos=0.999996
+  L16 (GDN) | attn: max_d= 0.02197 cos=0.999996 | router: max_d= 0.01376 exp_diff=0/8 | moe: max_d= 0.02107 cos=0.999996
+  L17 (GDN) | attn: max_d= 0.02107 cos=0.999996 | router: max_d= 0.01075 exp_diff=0/8 | moe: max_d= 0.02198 cos=0.999996
+  L18 (GDN) | attn: max_d= 0.02196 cos=0.999996 | router: max_d= 0.06530 exp_diff=0/8 | moe: max_d= 0.02191 cos=0.999996
+  L19 (QSA) | attn: max_d= 0.02185 cos=0.999995 | router: max_d= 0.02126 exp_diff=0/8 | moe: max_d= 0.02946 cos=0.999993
+  L20 (GDN) | attn: max_d= 0.02992 cos=0.999993 | router: max_d= 0.01099 exp_diff=0/8 | moe: max_d= 0.02885 cos=0.999993
+  L21 (GDN) | attn: max_d= 0.02881 cos=0.999993 | router: max_d= 0.02726 exp_diff=0/8 | moe: max_d= 0.02904 cos=0.999993
+  L22 (GDN) | attn: max_d= 0.02886 cos=0.999993 | router: max_d= 0.01632 exp_diff=0/8 | moe: max_d= 0.02872 cos=0.999994
+  L23 (QSA) | attn: max_d= 0.02861 cos=0.999994 | router: max_d= 0.01159 exp_diff=0/8 | moe: max_d= 0.03180 cos=0.999993
+  L24 (GDN) | attn: max_d= 0.03183 cos=0.999993 | router: max_d= 0.01258 exp_diff=0/8 | moe: max_d= 0.03670 cos=0.999992
+  L25 (GDN) | attn: max_d= 0.04481 cos=0.999993 | router: max_d= 0.02797 exp_diff=0/8 | moe: max_d= 0.04480 cos=0.999992
+  L26 (GDN) | attn: max_d= 0.04579 cos=0.999992 | router: max_d= 0.01367 exp_diff=0/8 | moe: max_d= 0.05634 cos=0.999990
+  L27 (QSA) | attn: max_d= 0.05593 cos=0.999990 | router: max_d= 0.01975 exp_diff=0/8 | moe: max_d= 0.05593 cos=0.999989
+  L28 (GDN) | attn: max_d= 0.05747 cos=0.999989 | router: max_d= 0.01881 exp_diff=0/8 | moe: max_d= 0.05747 cos=0.999989
+  L29 (GDN) | attn: max_d= 0.07260 cos=0.999987 | router: max_d= 0.02370 exp_diff=0/8 | moe: max_d= 0.07259 cos=0.999986
+  L30 (GDN) | attn: max_d= 0.07256 cos=0.999986 | router: max_d= 0.02402 exp_diff=0/8 | moe: max_d= 0.07270 cos=0.999986
+  L31 (QSA) | attn: max_d= 0.07247 cos=0.999986 | router: max_d= 0.02316 exp_diff=0/8 | moe: max_d= 0.09234 cos=0.999974
+  L32 (GDN) | attn: max_d= 0.09264 cos=0.999974 | router: max_d= 0.03238 exp_diff=0/8 | moe: max_d= 0.09134 cos=0.999973
+  L33 (GDN) | attn: max_d= 0.09944 cos=0.999969 | router: max_d= 0.01567 exp_diff=0/8 | moe: max_d= 0.09945 cos=0.999968
+  L34 (GDN) | attn: max_d= 0.09784 cos=0.999968 | router: max_d= 0.02399 exp_diff=0/8 | moe: max_d= 0.09790 cos=0.999969
+  L35 (QSA) | attn: max_d= 0.09983 cos=0.999968 | router: max_d= 0.03579 exp_diff=0/8 | moe: max_d= 0.10229 cos=0.999968
+  L36 (GDN) | attn: max_d= 0.11533 cos=0.999968 | router: max_d= 0.03665 exp_diff=0/8 | moe: max_d= 0.11503 cos=0.999968
+  L37 (GDN) | attn: max_d= 0.11350 cos=0.999968 | router: max_d= 0.01857 exp_diff=0/8 | moe: max_d= 0.11243 cos=0.999963
+  L38 (GDN) | attn: max_d= 0.11187 cos=0.999962 | router: max_d= 0.01834 exp_diff=0/8 | moe: max_d= 0.17021 cos=0.999961
+  L39 (QSA) | attn: max_d= 0.16958 cos=0.999955 | router: max_d= 0.03822 exp_diff=0/8 | moe: max_d= 0.77724 cos=0.999979
+  SUMMARY: first_nonzero_diff_layer=9 | first_expert_flip_layer=-1
+
+=== LAYER BISECT: pos=0: T=1 vs Ragged B=2 (slot 0) ===
+  L00 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L01 (PLE) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L02 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L03 (QSA) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L04 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L05 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L06 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L07 (QSA) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L08 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L09 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00031 exp_diff=0/8 | moe: max_d= 0.00022 cos=1.000000
+  L10 (GDN) | attn: max_d= 0.01131 cos=0.999996 | router: max_d= 0.00957 exp_diff=0/8 | moe: max_d= 0.02402 cos=0.999995
+  L11 (QSA) | attn: max_d= 0.02404 cos=0.999994 | router: max_d= 0.00765 exp_diff=0/8 | moe: max_d= 0.02382 cos=0.999997
+  L12 (GDN) | attn: max_d= 0.02382 cos=0.999997 | router: max_d= 0.00611 exp_diff=0/8 | moe: max_d= 0.02471 cos=0.999997
+  L13 (GDN) | attn: max_d= 0.02471 cos=0.999997 | router: max_d= 0.02221 exp_diff=0/8 | moe: max_d= 0.02483 cos=0.999997
+  L14 (GDN) | attn: max_d= 0.02552 cos=0.999997 | router: max_d= 0.01447 exp_diff=0/8 | moe: max_d= 0.02550 cos=0.999997
+  L15 (QSA) | attn: max_d= 0.02446 cos=0.999997 | router: max_d= 0.01355 exp_diff=0/8 | moe: max_d= 0.02335 cos=0.999997
+  L16 (GDN) | attn: max_d= 0.02424 cos=0.999997 | router: max_d= 0.01850 exp_diff=0/8 | moe: max_d= 0.02419 cos=0.999997
+  L17 (GDN) | attn: max_d= 0.02447 cos=0.999997 | router: max_d= 0.01106 exp_diff=0/8 | moe: max_d= 0.02403 cos=0.999997
+  L18 (GDN) | attn: max_d= 0.02389 cos=0.999997 | router: max_d= 0.01873 exp_diff=0/8 | moe: max_d= 0.02382 cos=0.999996
+  L19 (QSA) | attn: max_d= 0.02393 cos=0.999996 | router: max_d= 0.01616 exp_diff=0/8 | moe: max_d= 0.02367 cos=0.999994
+  L20 (GDN) | attn: max_d= 0.02381 cos=0.999994 | router: max_d= 0.01368 exp_diff=0/8 | moe: max_d= 0.02427 cos=0.999993
+  L21 (GDN) | attn: max_d= 0.02431 cos=0.999993 | router: max_d= 0.02312 exp_diff=0/8 | moe: max_d= 0.02430 cos=0.999993
+  L22 (GDN) | attn: max_d= 0.02579 cos=0.999993 | router: max_d= 0.01073 exp_diff=0/8 | moe: max_d= 0.03322 cos=0.999991
+  L23 (QSA) | attn: max_d= 0.03287 cos=0.999991 | router: max_d= 0.01170 exp_diff=0/8 | moe: max_d= 0.04627 cos=0.999990
+  L24 (GDN) | attn: max_d= 0.04627 cos=0.999990 | router: max_d= 0.01192 exp_diff=1/8 | moe: max_d= 0.11118 cos=0.999939
+  L25 (GDN) | attn: max_d= 0.11111 cos=0.999946 | router: max_d= 0.02566 exp_diff=0/8 | moe: max_d= 0.11056 cos=0.999946
+  L26 (GDN) | attn: max_d= 0.11009 cos=0.999945 | router: max_d= 0.02512 exp_diff=0/8 | moe: max_d= 0.10808 cos=0.999946
+  L27 (QSA) | attn: max_d= 0.10943 cos=0.999946 | router: max_d= 0.03473 exp_diff=0/8 | moe: max_d= 0.11092 cos=0.999946
+  L28 (GDN) | attn: max_d= 0.11502 cos=0.999946 | router: max_d= 0.02803 exp_diff=0/8 | moe: max_d= 0.11402 cos=0.999945
+  L29 (GDN) | attn: max_d= 0.11399 cos=0.999942 | router: max_d= 0.03767 exp_diff=1/8 | moe: max_d= 0.16761 cos=0.999857
+  L30 (GDN) | attn: max_d= 0.16856 cos=0.999857 | router: max_d= 0.05991 exp_diff=1/8 | moe: max_d= 0.22964 cos=0.999751
+  L31 (QSA) | attn: max_d= 0.22978 cos=0.999751 | router: max_d= 0.05544 exp_diff=1/8 | moe: max_d= 0.26746 cos=0.999682
+  L32 (GDN) | attn: max_d= 0.26467 cos=0.999681 | router: max_d= 0.04773 exp_diff=0/8 | moe: max_d= 0.31501 cos=0.999665
+  L33 (GDN) | attn: max_d= 0.31374 cos=0.999707 | router: max_d= 0.05165 exp_diff=0/8 | moe: max_d= 0.32432 cos=0.999699
+  L34 (GDN) | attn: max_d= 0.32364 cos=0.999700 | router: max_d= 0.10560 exp_diff=0/8 | moe: max_d= 0.33808 cos=0.999701
+  L35 (QSA) | attn: max_d= 0.33784 cos=0.999701 | router: max_d= 0.04720 exp_diff=0/8 | moe: max_d= 0.33506 cos=0.999704
+  L36 (GDN) | attn: max_d= 0.33494 cos=0.999716 | router: max_d= 0.06455 exp_diff=0/8 | moe: max_d= 0.30557 cos=0.999721
+  L37 (GDN) | attn: max_d= 0.30521 cos=0.999721 | router: max_d= 0.04402 exp_diff=0/8 | moe: max_d= 0.33645 cos=0.999724
+  L38 (GDN) | attn: max_d= 0.33388 cos=0.999725 | router: max_d= 0.05721 exp_diff=0/8 | moe: max_d= 0.39527 cos=0.999851
+  L39 (QSA) | attn: max_d= 0.39042 cos=0.999845 | router: max_d= 0.04636 exp_diff=0/8 | moe: max_d= 0.63850 cos=0.999960
+  SUMMARY: first_nonzero_diff_layer=7 | first_expert_flip_layer=24
+
+=== LAYER BISECT: pos=7: T=1 vs T=8 (row 7) ===
+  L00 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L01 (PLE) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L02 (GDN) | attn: max_d= 0.00014 cos=1.000000 | router: max_d= 0.00664 exp_diff=0/8 | moe: max_d= 0.00064 cos=0.999997
+  L03 (QSA) | attn: max_d= 0.00119 cos=0.999992 | router: max_d= 0.02608 exp_diff=0/8 | moe: max_d= 0.00125 cos=0.999988
+  L04 (GDN) | attn: max_d= 0.01409 cos=0.999963 | router: max_d= 0.02131 exp_diff=0/8 | moe: max_d= 0.01408 cos=0.999963
+  L05 (GDN) | attn: max_d= 0.01414 cos=0.999963 | router: max_d= 0.01126 exp_diff=0/8 | moe: max_d= 0.01548 cos=0.999962
+  L06 (GDN) | attn: max_d= 0.01548 cos=0.999962 | router: max_d= 0.01699 exp_diff=0/8 | moe: max_d= 0.01549 cos=0.999962
+  L07 (QSA) | attn: max_d= 0.01552 cos=0.999962 | router: max_d= 0.01557 exp_diff=0/8 | moe: max_d= 0.01548 cos=0.999962
+  L08 (GDN) | attn: max_d= 0.01550 cos=0.999962 | router: max_d= 0.01418 exp_diff=0/8 | moe: max_d= 0.01550 cos=0.999961
+  L09 (GDN) | attn: max_d= 0.01551 cos=0.999961 | router: max_d= 0.02962 exp_diff=0/8 | moe: max_d= 0.01550 cos=0.999961
+  L10 (GDN) | attn: max_d= 0.01550 cos=0.999961 | router: max_d= 0.01560 exp_diff=0/8 | moe: max_d= 0.01550 cos=0.999961
+  L11 (QSA) | attn: max_d= 0.01550 cos=0.999960 | router: max_d= 0.04668 exp_diff=0/8 | moe: max_d= 0.01550 cos=0.999959
+  L12 (GDN) | attn: max_d= 0.01550 cos=0.999959 | router: max_d= 0.01658 exp_diff=0/8 | moe: max_d= 0.01549 cos=0.999957
+  L13 (GDN) | attn: max_d= 0.01548 cos=0.999957 | router: max_d= 0.01866 exp_diff=0/8 | moe: max_d= 0.01548 cos=0.999955
+  L14 (GDN) | attn: max_d= 0.01548 cos=0.999952 | router: max_d= 0.01907 exp_diff=0/8 | moe: max_d= 0.01547 cos=0.999951
+  L15 (QSA) | attn: max_d= 0.01548 cos=0.999948 | router: max_d= 0.02124 exp_diff=0/8 | moe: max_d= 0.01548 cos=0.999948
+  L16 (GDN) | attn: max_d= 0.01548 cos=0.999946 | router: max_d= 0.02354 exp_diff=0/8 | moe: max_d= 0.01549 cos=0.999946
+  L17 (GDN) | attn: max_d= 0.01667 cos=0.999942 | router: max_d= 0.01948 exp_diff=0/8 | moe: max_d= 0.02260 cos=0.999929
+  L18 (GDN) | attn: max_d= 0.03808 cos=0.999927 | router: max_d= 0.05657 exp_diff=0/8 | moe: max_d= 0.03231 cos=0.999922
+  L19 (QSA) | attn: max_d= 0.03236 cos=0.999919 | router: max_d= 0.03674 exp_diff=0/8 | moe: max_d= 0.03235 cos=0.999918
+  L20 (GDN) | attn: max_d= 0.03175 cos=0.999917 | router: max_d= 0.02448 exp_diff=0/8 | moe: max_d= 0.03171 cos=0.999917
+  L21 (GDN) | attn: max_d= 0.03731 cos=0.999915 | router: max_d= 0.03303 exp_diff=0/8 | moe: max_d= 0.03587 cos=0.999915
+  L22 (GDN) | attn: max_d= 0.03133 cos=0.999908 | router: max_d= 0.03836 exp_diff=0/8 | moe: max_d= 0.03524 cos=0.999897
+  L23 (QSA) | attn: max_d= 0.03558 cos=0.999873 | router: max_d= 0.02267 exp_diff=0/8 | moe: max_d= 0.03749 cos=0.999868
+  L24 (GDN) | attn: max_d= 0.03753 cos=0.999864 | router: max_d= 0.03942 exp_diff=0/8 | moe: max_d= 0.03748 cos=0.999865
+  L25 (GDN) | attn: max_d= 0.09944 cos=0.999864 | router: max_d= 0.02856 exp_diff=0/8 | moe: max_d= 0.09980 cos=0.999866
+  L26 (GDN) | attn: max_d= 0.09967 cos=0.999860 | router: max_d= 0.05962 exp_diff=0/8 | moe: max_d= 0.09910 cos=0.999853
+  L27 (QSA) | attn: max_d= 0.10409 cos=0.999854 | router: max_d= 0.02917 exp_diff=1/8 | moe: max_d= 0.10091 cos=0.999797
+  L28 (GDN) | attn: max_d= 0.10543 cos=0.999801 | router: max_d= 0.06221 exp_diff=0/8 | moe: max_d= 0.09962 cos=0.999800
+  L29 (GDN) | attn: max_d= 0.11584 cos=0.999824 | router: max_d= 0.04455 exp_diff=1/8 | moe: max_d= 0.12235 cos=0.999685
+  L30 (GDN) | attn: max_d= 0.11833 cos=0.999694 | router: max_d= 0.07818 exp_diff=1/8 | moe: max_d= 0.12008 cos=0.999624
+  L31 (QSA) | attn: max_d= 0.11957 cos=0.999621 | router: max_d= 0.07688 exp_diff=1/8 | moe: max_d= 0.17754 cos=0.999457
+  L32 (GDN) | attn: max_d= 0.17514 cos=0.999487 | router: max_d= 0.09067 exp_diff=0/8 | moe: max_d= 0.20229 cos=0.999442
+  L33 (GDN) | attn: max_d= 0.24202 cos=0.999647 | router: max_d= 0.05361 exp_diff=1/8 | moe: max_d= 0.23477 cos=0.999573
+  L34 (GDN) | attn: max_d= 0.25279 cos=0.999595 | router: max_d= 0.07001 exp_diff=1/8 | moe: max_d= 0.24533 cos=0.999384
+  L35 (QSA) | attn: max_d= 0.24533 cos=0.999384 | router: max_d= 0.09755 exp_diff=0/8 | moe: max_d= 0.24706 cos=0.999368
+  L36 (GDN) | attn: max_d= 0.39507 cos=0.999040 | router: max_d= 0.17112 exp_diff=1/8 | moe: max_d= 0.44407 cos=0.998838
+  L37 (GDN) | attn: max_d= 0.43323 cos=0.998903 | router: max_d= 0.09412 exp_diff=0/8 | moe: max_d= 0.44293 cos=0.998830
+  L38 (GDN) | attn: max_d= 0.44270 cos=0.999013 | router: max_d= 0.07756 exp_diff=0/8 | moe: max_d= 0.43841 cos=0.998997
+  L39 (QSA) | attn: max_d= 0.43801 cos=0.999035 | router: max_d= 0.08059 exp_diff=1/8 | moe: max_d= 0.54506 cos=0.998005
+  SUMMARY: first_nonzero_diff_layer=2 | first_expert_flip_layer=27
+
+=== LAYER BISECT: pos=7: T=1 vs T=64 (row 7) ===
+  L00 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L01 (PLE) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L02 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L03 (QSA) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L04 (GDN) | attn: max_d= 0.00296 cos=0.999999 | router: max_d= 0.01054 exp_diff=0/8 | moe: max_d= 0.00297 cos=0.999999
+  L05 (GDN) | attn: max_d= 0.00311 cos=0.999998 | router: max_d= 0.01344 exp_diff=0/8 | moe: max_d= 0.00364 cos=0.999997
+  L06 (GDN) | attn: max_d= 0.00364 cos=0.999997 | router: max_d= 0.01097 exp_diff=0/8 | moe: max_d= 0.00364 cos=0.999997
+  L07 (QSA) | attn: max_d= 0.00361 cos=0.999997 | router: max_d= 0.01981 exp_diff=0/8 | moe: max_d= 0.00362 cos=0.999997
+  L08 (GDN) | attn: max_d= 0.00362 cos=0.999997 | router: max_d= 0.02651 exp_diff=0/8 | moe: max_d= 0.00363 cos=0.999997
+  L09 (GDN) | attn: max_d= 0.00364 cos=0.999996 | router: max_d= 0.01569 exp_diff=0/8 | moe: max_d= 0.00363 cos=0.999996
+  L10 (GDN) | attn: max_d= 0.00363 cos=0.999996 | router: max_d= 0.02594 exp_diff=0/8 | moe: max_d= 0.00362 cos=0.999996
+  L11 (QSA) | attn: max_d= 0.00362 cos=0.999995 | router: max_d= 0.01067 exp_diff=0/8 | moe: max_d= 0.00362 cos=0.999994
+  L12 (GDN) | attn: max_d= 0.00362 cos=0.999994 | router: max_d= 0.01410 exp_diff=0/8 | moe: max_d= 0.00408 cos=0.999992
+  L13 (GDN) | attn: max_d= 0.00410 cos=0.999991 | router: max_d= 0.01251 exp_diff=0/8 | moe: max_d= 0.00753 cos=0.999988
+  L14 (GDN) | attn: max_d= 0.00823 cos=0.999987 | router: max_d= 0.01145 exp_diff=0/8 | moe: max_d= 0.00801 cos=0.999985
+  L15 (QSA) | attn: max_d= 0.00750 cos=0.999983 | router: max_d= 0.02913 exp_diff=1/8 | moe: max_d= 0.02223 cos=0.999877
+  L16 (GDN) | attn: max_d= 0.02228 cos=0.999875 | router: max_d= 0.15195 exp_diff=0/8 | moe: max_d= 0.02203 cos=0.999876
+  L17 (GDN) | attn: max_d= 0.02203 cos=0.999874 | router: max_d= 0.07972 exp_diff=0/8 | moe: max_d= 0.02888 cos=0.999773
+  L18 (GDN) | attn: max_d= 0.02395 cos=0.999799 | router: max_d= 0.05646 exp_diff=0/8 | moe: max_d= 0.02708 cos=0.999800
+  L19 (QSA) | attn: max_d= 0.02712 cos=0.999797 | router: max_d= 0.07942 exp_diff=0/8 | moe: max_d= 0.02712 cos=0.999785
+  L20 (GDN) | attn: max_d= 0.02710 cos=0.999788 | router: max_d= 0.06942 exp_diff=0/8 | moe: max_d= 0.02708 cos=0.999784
+  L21 (GDN) | attn: max_d= 0.02807 cos=0.999783 | router: max_d= 0.07335 exp_diff=1/8 | moe: max_d= 0.05385 cos=0.999554
+  L22 (GDN) | attn: max_d= 0.05374 cos=0.999587 | router: max_d= 0.05052 exp_diff=0/8 | moe: max_d= 0.05174 cos=0.999550
+  L23 (QSA) | attn: max_d= 0.05171 cos=0.999554 | router: max_d= 0.07285 exp_diff=0/8 | moe: max_d= 0.05846 cos=0.999534
+  L24 (GDN) | attn: max_d= 0.05849 cos=0.999556 | router: max_d= 0.05599 exp_diff=0/8 | moe: max_d= 0.05828 cos=0.999555
+  L25 (GDN) | attn: max_d= 0.07659 cos=0.999724 | router: max_d= 0.04452 exp_diff=0/8 | moe: max_d= 0.07863 cos=0.999724
+  L26 (GDN) | attn: max_d= 0.07758 cos=0.999752 | router: max_d= 0.03339 exp_diff=0/8 | moe: max_d= 0.08120 cos=0.999753
+  L27 (QSA) | attn: max_d= 0.08131 cos=0.999756 | router: max_d= 0.04276 exp_diff=0/8 | moe: max_d= 0.08082 cos=0.999744
+  L28 (GDN) | attn: max_d= 0.07998 cos=0.999749 | router: max_d= 0.03887 exp_diff=0/8 | moe: max_d= 0.08437 cos=0.999749
+  L29 (GDN) | attn: max_d= 0.17991 cos=0.999800 | router: max_d= 0.03756 exp_diff=0/8 | moe: max_d= 0.17388 cos=0.999799
+  L30 (GDN) | attn: max_d= 0.17908 cos=0.999801 | router: max_d= 0.03633 exp_diff=0/8 | moe: max_d= 0.17924 cos=0.999796
+  L31 (QSA) | attn: max_d= 0.17876 cos=0.999796 | router: max_d= 0.05183 exp_diff=0/8 | moe: max_d= 0.17871 cos=0.999784
+  L32 (GDN) | attn: max_d= 0.18188 cos=0.999792 | router: max_d= 0.02949 exp_diff=0/8 | moe: max_d= 0.18307 cos=0.999788
+  L33 (GDN) | attn: max_d= 0.31296 cos=0.999842 | router: max_d= 0.02628 exp_diff=0/8 | moe: max_d= 0.31429 cos=0.999843
+  L34 (GDN) | attn: max_d= 0.33105 cos=0.999846 | router: max_d= 0.03926 exp_diff=0/8 | moe: max_d= 0.33212 cos=0.999845
+  L35 (QSA) | attn: max_d= 0.33215 cos=0.999844 | router: max_d= 0.03924 exp_diff=0/8 | moe: max_d= 0.35424 cos=0.999841
+  L36 (GDN) | attn: max_d= 0.29796 cos=0.999798 | router: max_d= 0.05216 exp_diff=0/8 | moe: max_d= 0.28691 cos=0.999800
+  L37 (GDN) | attn: max_d= 0.25475 cos=0.999808 | router: max_d= 0.05076 exp_diff=0/8 | moe: max_d= 0.26387 cos=0.999800
+  L38 (GDN) | attn: max_d= 0.26468 cos=0.999797 | router: max_d= 0.02730 exp_diff=1/8 | moe: max_d= 0.24658 cos=0.999699
+  L39 (QSA) | attn: max_d= 0.23527 cos=0.999703 | router: max_d= 0.06567 exp_diff=0/8 | moe: max_d= 0.38079 cos=0.999620
+  SUMMARY: first_nonzero_diff_layer=3 | first_expert_flip_layer=15
+[EXIT=0] 1gpu_UD-IQ4_XS_f32_router=0
+
+########################################################################
+# BISECT: 1gpu_UD-IQ4_XS_f32_router=1
+########################################################################
+[silex-1gpu] Loaded UD-IQ4_XS EP=1/TP=1 on GPU1 in 14.15 s | weights=19.79 GiB, free=3.28 GiB | q6k_lm=1 q6k_hc=0
+[silex-1gpu] Captured CUDA Graphs on GPU1 (T=1 + T=2..8 greedy/stoch + T=16 verify + commit[1..8], 40L, ZERO AllReduce!)
+========================================================================
+[LAYER-BISECT] engine=1gpu quant=UD-IQ4_XS git_commit=a575557 git_dirty=0 f32_router=1 moe_hw16=1
+========================================================================
+
+=== LAYER BISECT: pos=0: T=1 vs T=8 (row 0) ===
+  L00 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L01 (PLE) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L02 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L03 (QSA) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L04 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L05 (GDN) | attn: max_d= 0.00030 cos=1.000000 | router: max_d= 0.00119 exp_diff=0/8 | moe: max_d= 0.00112 cos=1.000000
+  L06 (GDN) | attn: max_d= 0.00195 cos=1.000000 | router: max_d= 0.00275 exp_diff=0/8 | moe: max_d= 0.00195 cos=1.000000
+  L07 (QSA) | attn: max_d= 0.00214 cos=1.000000 | router: max_d= 0.00667 exp_diff=0/8 | moe: max_d= 0.00368 cos=0.999999
+  L08 (GDN) | attn: max_d= 0.00371 cos=0.999999 | router: max_d= 0.03545 exp_diff=0/8 | moe: max_d= 0.00379 cos=0.999999
+  L09 (GDN) | attn: max_d= 0.00377 cos=0.999999 | router: max_d= 0.00482 exp_diff=0/8 | moe: max_d= 0.00403 cos=0.999998
+  L10 (GDN) | attn: max_d= 0.00732 cos=0.999999 | router: max_d= 0.00318 exp_diff=0/8 | moe: max_d= 0.00559 cos=0.999998
+  L11 (QSA) | attn: max_d= 0.01017 cos=0.999996 | router: max_d= 0.01077 exp_diff=0/8 | moe: max_d= 0.03223 cos=0.999996
+  L12 (GDN) | attn: max_d= 0.03224 cos=0.999996 | router: max_d= 0.00525 exp_diff=0/8 | moe: max_d= 0.02885 cos=0.999997
+  L13 (GDN) | attn: max_d= 0.02901 cos=0.999997 | router: max_d= 0.02967 exp_diff=0/8 | moe: max_d= 0.02823 cos=0.999997
+  L14 (GDN) | attn: max_d= 0.02900 cos=0.999997 | router: max_d= 0.02682 exp_diff=0/8 | moe: max_d= 0.02895 cos=0.999996
+  L15 (QSA) | attn: max_d= 0.02869 cos=0.999996 | router: max_d= 0.01373 exp_diff=0/8 | moe: max_d= 0.02833 cos=0.999996
+  L16 (GDN) | attn: max_d= 0.02956 cos=0.999996 | router: max_d= 0.00921 exp_diff=0/8 | moe: max_d= 0.02947 cos=0.999996
+  L17 (GDN) | attn: max_d= 0.02960 cos=0.999996 | router: max_d= 0.00880 exp_diff=0/8 | moe: max_d= 0.03034 cos=0.999996
+  L18 (GDN) | attn: max_d= 0.03020 cos=0.999996 | router: max_d= 0.08103 exp_diff=0/8 | moe: max_d= 0.02935 cos=0.999995
+  L19 (QSA) | attn: max_d= 0.02934 cos=0.999995 | router: max_d= 0.01196 exp_diff=0/8 | moe: max_d= 0.02929 cos=0.999995
+  L20 (GDN) | attn: max_d= 0.02928 cos=0.999995 | router: max_d= 0.00734 exp_diff=0/8 | moe: max_d= 0.02920 cos=0.999995
+  L21 (GDN) | attn: max_d= 0.02872 cos=0.999995 | router: max_d= 0.01540 exp_diff=0/8 | moe: max_d= 0.02861 cos=0.999994
+  L22 (GDN) | attn: max_d= 0.02860 cos=0.999994 | router: max_d= 0.00896 exp_diff=0/8 | moe: max_d= 0.05627 cos=0.999995
+  L23 (QSA) | attn: max_d= 0.05634 cos=0.999995 | router: max_d= 0.01004 exp_diff=0/8 | moe: max_d= 0.05740 cos=0.999994
+  L24 (GDN) | attn: max_d= 0.05740 cos=0.999994 | router: max_d= 0.01255 exp_diff=0/8 | moe: max_d= 0.05364 cos=0.999993
+  L25 (GDN) | attn: max_d= 0.05426 cos=0.999993 | router: max_d= 0.01176 exp_diff=0/8 | moe: max_d= 0.05420 cos=0.999993
+  L26 (GDN) | attn: max_d= 0.05390 cos=0.999993 | router: max_d= 0.01175 exp_diff=0/8 | moe: max_d= 0.07027 cos=0.999984
+  L27 (QSA) | attn: max_d= 0.07094 cos=0.999984 | router: max_d= 0.02017 exp_diff=0/8 | moe: max_d= 0.07095 cos=0.999984
+  L28 (GDN) | attn: max_d= 0.06987 cos=0.999984 | router: max_d= 0.01620 exp_diff=0/8 | moe: max_d= 0.07022 cos=0.999983
+  L29 (GDN) | attn: max_d= 0.08271 cos=0.999976 | router: max_d= 0.03137 exp_diff=0/8 | moe: max_d= 0.08271 cos=0.999976
+  L30 (GDN) | attn: max_d= 0.08341 cos=0.999976 | router: max_d= 0.01634 exp_diff=0/8 | moe: max_d= 0.08273 cos=0.999975
+  L31 (QSA) | attn: max_d= 0.08294 cos=0.999975 | router: max_d= 0.01780 exp_diff=1/8 | moe: max_d= 0.14396 cos=0.999931
+  L32 (GDN) | attn: max_d= 0.14295 cos=0.999930 | router: max_d= 0.01718 exp_diff=0/8 | moe: max_d= 0.14058 cos=0.999928
+  L33 (GDN) | attn: max_d= 0.14044 cos=0.999933 | router: max_d= 0.01883 exp_diff=0/8 | moe: max_d= 0.14447 cos=0.999934
+  L34 (GDN) | attn: max_d= 0.14412 cos=0.999933 | router: max_d= 0.01750 exp_diff=0/8 | moe: max_d= 0.15057 cos=0.999936
+  L35 (QSA) | attn: max_d= 0.15372 cos=0.999937 | router: max_d= 0.02816 exp_diff=0/8 | moe: max_d= 0.15522 cos=0.999937
+  L36 (GDN) | attn: max_d= 0.18850 cos=0.999935 | router: max_d= 0.02035 exp_diff=0/8 | moe: max_d= 0.18860 cos=0.999936
+  L37 (GDN) | attn: max_d= 0.18937 cos=0.999936 | router: max_d= 0.01664 exp_diff=0/8 | moe: max_d= 0.19279 cos=0.999935
+  L38 (GDN) | attn: max_d= 0.19277 cos=0.999934 | router: max_d= 0.02750 exp_diff=0/8 | moe: max_d= 0.19305 cos=0.999960
+  L39 (QSA) | attn: max_d= 0.18762 cos=0.999955 | router: max_d= 0.01889 exp_diff=0/8 | moe: max_d= 0.44281 cos=0.999981
+  SUMMARY: first_nonzero_diff_layer=2 | first_expert_flip_layer=31
+
+=== LAYER BISECT: pos=0: T=1 vs T=64 (row 0) ===
+  L00 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L01 (PLE) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L02 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L03 (QSA) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L04 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L05 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L06 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00099 exp_diff=0/8 | moe: max_d= 0.00037 cos=1.000000
+  L07 (QSA) | attn: max_d= 0.00038 cos=1.000000 | router: max_d= 0.00628 exp_diff=0/8 | moe: max_d= 0.00349 cos=0.999999
+  L08 (GDN) | attn: max_d= 0.00353 cos=0.999999 | router: max_d= 0.02689 exp_diff=0/8 | moe: max_d= 0.00353 cos=0.999999
+  L09 (GDN) | attn: max_d= 0.00353 cos=0.999999 | router: max_d= 0.00975 exp_diff=0/8 | moe: max_d= 0.00350 cos=0.999999
+  L10 (GDN) | attn: max_d= 0.00815 cos=0.999999 | router: max_d= 0.00326 exp_diff=0/8 | moe: max_d= 0.01786 cos=0.999998
+  L11 (QSA) | attn: max_d= 0.01686 cos=0.999997 | router: max_d= 0.00648 exp_diff=0/8 | moe: max_d= 0.01614 cos=0.999997
+  L12 (GDN) | attn: max_d= 0.01605 cos=0.999998 | router: max_d= 0.00600 exp_diff=0/8 | moe: max_d= 0.01852 cos=0.999998
+  L13 (GDN) | attn: max_d= 0.01860 cos=0.999998 | router: max_d= 0.01875 exp_diff=0/8 | moe: max_d= 0.01830 cos=0.999998
+  L14 (GDN) | attn: max_d= 0.01855 cos=0.999997 | router: max_d= 0.01210 exp_diff=0/8 | moe: max_d= 0.01849 cos=0.999997
+  L15 (QSA) | attn: max_d= 0.01737 cos=0.999997 | router: max_d= 0.01327 exp_diff=0/8 | moe: max_d= 0.02040 cos=0.999997
+  L16 (GDN) | attn: max_d= 0.02033 cos=0.999997 | router: max_d= 0.00605 exp_diff=0/8 | moe: max_d= 0.02065 cos=0.999997
+  L17 (GDN) | attn: max_d= 0.02064 cos=0.999997 | router: max_d= 0.00492 exp_diff=0/8 | moe: max_d= 0.01992 cos=0.999997
+  L18 (GDN) | attn: max_d= 0.01995 cos=0.999997 | router: max_d= 0.05123 exp_diff=0/8 | moe: max_d= 0.02015 cos=0.999996
+  L19 (QSA) | attn: max_d= 0.02204 cos=0.999996 | router: max_d= 0.01376 exp_diff=0/8 | moe: max_d= 0.03412 cos=0.999996
+  L20 (GDN) | attn: max_d= 0.03419 cos=0.999996 | router: max_d= 0.00394 exp_diff=0/8 | moe: max_d= 0.03395 cos=0.999996
+  L21 (GDN) | attn: max_d= 0.03392 cos=0.999996 | router: max_d= 0.00667 exp_diff=0/8 | moe: max_d= 0.03410 cos=0.999995
+  L22 (GDN) | attn: max_d= 0.03411 cos=0.999995 | router: max_d= 0.01065 exp_diff=0/8 | moe: max_d= 0.04751 cos=0.999993
+  L23 (QSA) | attn: max_d= 0.04770 cos=0.999993 | router: max_d= 0.01211 exp_diff=0/8 | moe: max_d= 0.07635 cos=0.999992
+  L24 (GDN) | attn: max_d= 0.07631 cos=0.999992 | router: max_d= 0.01078 exp_diff=0/8 | moe: max_d= 0.07654 cos=0.999992
+  L25 (GDN) | attn: max_d= 0.07077 cos=0.999992 | router: max_d= 0.01238 exp_diff=0/8 | moe: max_d= 0.07081 cos=0.999992
+  L26 (GDN) | attn: max_d= 0.06905 cos=0.999991 | router: max_d= 0.01094 exp_diff=0/8 | moe: max_d= 0.07985 cos=0.999987
+  L27 (QSA) | attn: max_d= 0.08057 cos=0.999987 | router: max_d= 0.01827 exp_diff=0/8 | moe: max_d= 0.08057 cos=0.999987
+  L28 (GDN) | attn: max_d= 0.07934 cos=0.999986 | router: max_d= 0.01314 exp_diff=0/8 | moe: max_d= 0.07937 cos=0.999985
+  L29 (GDN) | attn: max_d= 0.09396 cos=0.999979 | router: max_d= 0.01391 exp_diff=0/8 | moe: max_d= 0.09395 cos=0.999979
+  L30 (GDN) | attn: max_d= 0.09407 cos=0.999979 | router: max_d= 0.02157 exp_diff=0/8 | moe: max_d= 0.09434 cos=0.999978
+  L31 (QSA) | attn: max_d= 0.09469 cos=0.999978 | router: max_d= 0.05024 exp_diff=0/8 | moe: max_d= 0.09468 cos=0.999965
+  L32 (GDN) | attn: max_d= 0.09498 cos=0.999965 | router: max_d= 0.02814 exp_diff=0/8 | moe: max_d= 0.09500 cos=0.999963
+  L33 (GDN) | attn: max_d= 0.10707 cos=0.999963 | router: max_d= 0.02369 exp_diff=0/8 | moe: max_d= 0.10707 cos=0.999962
+  L34 (GDN) | attn: max_d= 0.10652 cos=0.999962 | router: max_d= 0.02594 exp_diff=0/8 | moe: max_d= 0.10636 cos=0.999963
+  L35 (QSA) | attn: max_d= 0.10635 cos=0.999963 | router: max_d= 0.02156 exp_diff=0/8 | moe: max_d= 0.10636 cos=0.999963
+  L36 (GDN) | attn: max_d= 0.11161 cos=0.999961 | router: max_d= 0.01906 exp_diff=0/8 | moe: max_d= 0.11382 cos=0.999962
+  L37 (GDN) | attn: max_d= 0.11416 cos=0.999961 | router: max_d= 0.01961 exp_diff=0/8 | moe: max_d= 0.16100 cos=0.999956
+  L38 (GDN) | attn: max_d= 0.16188 cos=0.999956 | router: max_d= 0.02379 exp_diff=0/8 | moe: max_d= 0.16164 cos=0.999968
+  L39 (QSA) | attn: max_d= 0.17473 cos=0.999965 | router: max_d= 0.02950 exp_diff=0/8 | moe: max_d= 0.55901 cos=0.999981
+  SUMMARY: first_nonzero_diff_layer=2 | first_expert_flip_layer=-1
+
+=== LAYER BISECT: pos=0: T=1 vs Ragged B=2 (slot 0) ===
+  L00 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L01 (PLE) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L02 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L03 (QSA) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L04 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L05 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L06 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L07 (QSA) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L08 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L09 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L10 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L11 (QSA) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L12 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L13 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L14 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L15 (QSA) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L16 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L17 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L18 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L19 (QSA) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L20 (GDN) | attn: max_d= 0.00153 cos=1.000000 | router: max_d= 0.00065 exp_diff=0/8 | moe: max_d= 0.00230 cos=1.000000
+  L21 (GDN) | attn: max_d= 0.00464 cos=1.000000 | router: max_d= 0.00684 exp_diff=0/8 | moe: max_d= 0.00464 cos=1.000000
+  L22 (GDN) | attn: max_d= 0.00769 cos=1.000000 | router: max_d= 0.00509 exp_diff=0/8 | moe: max_d= 0.02680 cos=0.999998
+  L23 (QSA) | attn: max_d= 0.02641 cos=0.999998 | router: max_d= 0.00393 exp_diff=0/8 | moe: max_d= 0.02719 cos=0.999998
+  L24 (GDN) | attn: max_d= 0.02725 cos=0.999998 | router: max_d= 0.00709 exp_diff=0/8 | moe: max_d= 0.02813 cos=0.999998
+  L25 (GDN) | attn: max_d= 0.02403 cos=0.999997 | router: max_d= 0.00306 exp_diff=0/8 | moe: max_d= 0.02416 cos=0.999997
+  L26 (GDN) | attn: max_d= 0.02620 cos=0.999997 | router: max_d= 0.01677 exp_diff=0/8 | moe: max_d= 0.04717 cos=0.999991
+  L27 (QSA) | attn: max_d= 0.04723 cos=0.999991 | router: max_d= 0.01539 exp_diff=0/8 | moe: max_d= 0.04723 cos=0.999991
+  L28 (GDN) | attn: max_d= 0.04950 cos=0.999991 | router: max_d= 0.01139 exp_diff=0/8 | moe: max_d= 0.04955 cos=0.999990
+  L29 (GDN) | attn: max_d= 0.05765 cos=0.999987 | router: max_d= 0.00863 exp_diff=1/8 | moe: max_d= 0.14358 cos=0.999905
+  L30 (GDN) | attn: max_d= 0.14355 cos=0.999906 | router: max_d= 0.06820 exp_diff=0/8 | moe: max_d= 0.14569 cos=0.999903
+  L31 (QSA) | attn: max_d= 0.14584 cos=0.999903 | router: max_d= 0.02991 exp_diff=0/8 | moe: max_d= 0.15118 cos=0.999892
+  L32 (GDN) | attn: max_d= 0.15379 cos=0.999892 | router: max_d= 0.03952 exp_diff=0/8 | moe: max_d= 0.15526 cos=0.999890
+  L33 (GDN) | attn: max_d= 0.15505 cos=0.999898 | router: max_d= 0.03988 exp_diff=0/8 | moe: max_d= 0.15734 cos=0.999899
+  L34 (GDN) | attn: max_d= 0.15682 cos=0.999899 | router: max_d= 0.03730 exp_diff=0/8 | moe: max_d= 0.16193 cos=0.999903
+  L35 (QSA) | attn: max_d= 0.16144 cos=0.999903 | router: max_d= 0.04485 exp_diff=0/8 | moe: max_d= 0.16235 cos=0.999903
+  L36 (GDN) | attn: max_d= 0.16232 cos=0.999905 | router: max_d= 0.02917 exp_diff=0/8 | moe: max_d= 0.17678 cos=0.999907
+  L37 (GDN) | attn: max_d= 0.17326 cos=0.999907 | router: max_d= 0.02476 exp_diff=0/8 | moe: max_d= 0.18195 cos=0.999905
+  L38 (GDN) | attn: max_d= 0.18145 cos=0.999906 | router: max_d= 0.02372 exp_diff=0/8 | moe: max_d= 0.22536 cos=0.999944
+  L39 (QSA) | attn: max_d= 0.23396 cos=0.999939 | router: max_d= 0.02394 exp_diff=0/8 | moe: max_d= 0.50790 cos=0.999975
+  SUMMARY: first_nonzero_diff_layer=2 | first_expert_flip_layer=29
+
+=== LAYER BISECT: pos=7: T=1 vs T=8 (row 7) ===
+  L00 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L01 (PLE) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L02 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L03 (QSA) | attn: max_d= 0.00072 cos=0.999999 | router: max_d= 0.00835 exp_diff=0/8 | moe: max_d= 0.00059 cos=0.999998
+  L04 (GDN) | attn: max_d= 0.00998 cos=0.999980 | router: max_d= 0.00887 exp_diff=0/8 | moe: max_d= 0.01001 cos=0.999980
+  L05 (GDN) | attn: max_d= 0.00998 cos=0.999980 | router: max_d= 0.01418 exp_diff=0/8 | moe: max_d= 0.01020 cos=0.999979
+  L06 (GDN) | attn: max_d= 0.01020 cos=0.999979 | router: max_d= 0.01064 exp_diff=0/8 | moe: max_d= 0.01022 cos=0.999979
+  L07 (QSA) | attn: max_d= 0.01023 cos=0.999979 | router: max_d= 0.01626 exp_diff=0/8 | moe: max_d= 0.01022 cos=0.999979
+  L08 (GDN) | attn: max_d= 0.01021 cos=0.999979 | router: max_d= 0.01160 exp_diff=0/8 | moe: max_d= 0.01023 cos=0.999979
+  L09 (GDN) | attn: max_d= 0.01025 cos=0.999979 | router: max_d= 0.00842 exp_diff=0/8 | moe: max_d= 0.01025 cos=0.999978
+  L10 (GDN) | attn: max_d= 0.01025 cos=0.999978 | router: max_d= 0.02949 exp_diff=0/8 | moe: max_d= 0.01025 cos=0.999978
+  L11 (QSA) | attn: max_d= 0.01025 cos=0.999977 | router: max_d= 0.04116 exp_diff=0/8 | moe: max_d= 0.01025 cos=0.999976
+  L12 (GDN) | attn: max_d= 0.01025 cos=0.999976 | router: max_d= 0.01405 exp_diff=0/8 | moe: max_d= 0.01020 cos=0.999975
+  L13 (GDN) | attn: max_d= 0.01021 cos=0.999975 | router: max_d= 0.01910 exp_diff=0/8 | moe: max_d= 0.01020 cos=0.999972
+  L14 (GDN) | attn: max_d= 0.01021 cos=0.999972 | router: max_d= 0.00753 exp_diff=0/8 | moe: max_d= 0.01021 cos=0.999970
+  L15 (QSA) | attn: max_d= 0.01021 cos=0.999969 | router: max_d= 0.02456 exp_diff=0/8 | moe: max_d= 0.01021 cos=0.999968
+  L16 (GDN) | attn: max_d= 0.01021 cos=0.999968 | router: max_d= 0.03329 exp_diff=0/8 | moe: max_d= 0.01021 cos=0.999967
+  L17 (GDN) | attn: max_d= 0.01021 cos=0.999965 | router: max_d= 0.01527 exp_diff=0/8 | moe: max_d= 0.01497 cos=0.999953
+  L18 (GDN) | attn: max_d= 0.01403 cos=0.999956 | router: max_d= 0.02876 exp_diff=0/8 | moe: max_d= 0.01530 cos=0.999951
+  L19 (QSA) | attn: max_d= 0.01530 cos=0.999950 | router: max_d= 0.02533 exp_diff=0/8 | moe: max_d= 0.01530 cos=0.999949
+  L20 (GDN) | attn: max_d= 0.01531 cos=0.999949 | router: max_d= 0.03278 exp_diff=0/8 | moe: max_d= 0.01525 cos=0.999949
+  L21 (GDN) | attn: max_d= 0.01546 cos=0.999948 | router: max_d= 0.02052 exp_diff=0/8 | moe: max_d= 0.01572 cos=0.999947
+  L22 (GDN) | attn: max_d= 0.01641 cos=0.999946 | router: max_d= 0.01297 exp_diff=0/8 | moe: max_d= 0.02286 cos=0.999930
+  L23 (QSA) | attn: max_d= 0.02579 cos=0.999921 | router: max_d= 0.03061 exp_diff=0/8 | moe: max_d= 0.04038 cos=0.999911
+  L24 (GDN) | attn: max_d= 0.04045 cos=0.999912 | router: max_d= 0.02166 exp_diff=0/8 | moe: max_d= 0.04053 cos=0.999912
+  L25 (GDN) | attn: max_d= 0.06328 cos=0.999915 | router: max_d= 0.02492 exp_diff=0/8 | moe: max_d= 0.06409 cos=0.999916
+  L26 (GDN) | attn: max_d= 0.06145 cos=0.999911 | router: max_d= 0.01197 exp_diff=0/8 | moe: max_d= 0.06643 cos=0.999900
+  L27 (QSA) | attn: max_d= 0.06280 cos=0.999900 | router: max_d= 0.02917 exp_diff=0/8 | moe: max_d= 0.06303 cos=0.999898
+  L28 (GDN) | attn: max_d= 0.06158 cos=0.999897 | router: max_d= 0.03256 exp_diff=0/8 | moe: max_d= 0.06300 cos=0.999898
+  L29 (GDN) | attn: max_d= 0.08328 cos=0.999915 | router: max_d= 0.03387 exp_diff=0/8 | moe: max_d= 0.08080 cos=0.999915
+  L30 (GDN) | attn: max_d= 0.07984 cos=0.999915 | router: max_d= 0.01759 exp_diff=0/8 | moe: max_d= 0.07883 cos=0.999914
+  L31 (QSA) | attn: max_d= 0.07848 cos=0.999914 | router: max_d= 0.01598 exp_diff=0/8 | moe: max_d= 0.07852 cos=0.999911
+  L32 (GDN) | attn: max_d= 0.07883 cos=0.999913 | router: max_d= 0.02056 exp_diff=0/8 | moe: max_d= 0.07903 cos=0.999912
+  L33 (GDN) | attn: max_d= 0.13301 cos=0.999918 | router: max_d= 0.01682 exp_diff=0/8 | moe: max_d= 0.13480 cos=0.999917
+  L34 (GDN) | attn: max_d= 0.13818 cos=0.999917 | router: max_d= 0.02663 exp_diff=0/8 | moe: max_d= 0.13843 cos=0.999916
+  L35 (QSA) | attn: max_d= 0.13842 cos=0.999915 | router: max_d= 0.02045 exp_diff=0/8 | moe: max_d= 0.14142 cos=0.999914
+  L36 (GDN) | attn: max_d= 0.15022 cos=0.999854 | router: max_d= 0.02784 exp_diff=0/8 | moe: max_d= 0.15397 cos=0.999854
+  L37 (GDN) | attn: max_d= 0.15875 cos=0.999858 | router: max_d= 0.05461 exp_diff=0/8 | moe: max_d= 0.15137 cos=0.999850
+  L38 (GDN) | attn: max_d= 0.29776 cos=0.999729 | router: max_d= 0.07783 exp_diff=0/8 | moe: max_d= 0.29673 cos=0.999722
+  L39 (QSA) | attn: max_d= 0.31186 cos=0.999729 | router: max_d= 0.03250 exp_diff=0/8 | moe: max_d= 0.33123 cos=0.999689
+  SUMMARY: first_nonzero_diff_layer=2 | first_expert_flip_layer=-1
+
+=== LAYER BISECT: pos=7: T=1 vs T=64 (row 7) ===
+  L00 (GDN) | attn: max_d= 0.00000 cos=1.000000 | router: max_d= 0.00000 exp_diff=0/8 | moe: max_d= 0.00000 cos=1.000000
+  L01 (PLE) | attn: max_d= 0.00011 cos=1.000000 | router: max_d= 0.00755 exp_diff=0/8 | moe: max_d= 0.00023 cos=0.999999
+  L02 (GDN) | attn: max_d= 0.00042 cos=0.999998 | router: max_d= 0.00460 exp_diff=0/8 | moe: max_d= 0.00075 cos=0.999994
+  L03 (QSA) | attn: max_d= 0.00100 cos=0.999993 | router: max_d= 0.01095 exp_diff=0/8 | moe: max_d= 0.00120 cos=0.999991
+  L04 (GDN) | attn: max_d= 0.01286 cos=0.999979 | router: max_d= 0.01214 exp_diff=0/8 | moe: max_d= 0.01290 cos=0.999979
+  L05 (GDN) | attn: max_d= 0.01298 cos=0.999979 | router: max_d= 0.00999 exp_diff=0/8 | moe: max_d= 0.01366 cos=0.999979
+  L06 (GDN) | attn: max_d= 0.01366 cos=0.999978 | router: max_d= 0.01154 exp_diff=0/8 | moe: max_d= 0.01364 cos=0.999978
+  L07 (QSA) | attn: max_d= 0.01360 cos=0.999978 | router: max_d= 0.01328 exp_diff=0/8 | moe: max_d= 0.01359 cos=0.999978
+  L08 (GDN) | attn: max_d= 0.01358 cos=0.999978 | router: max_d= 0.02398 exp_diff=0/8 | moe: max_d= 0.01355 cos=0.999978
+  L09 (GDN) | attn: max_d= 0.01353 cos=0.999978 | router: max_d= 0.01024 exp_diff=0/8 | moe: max_d= 0.01354 cos=0.999977
+  L10 (GDN) | attn: max_d= 0.01354 cos=0.999978 | router: max_d= 0.02780 exp_diff=0/8 | moe: max_d= 0.01353 cos=0.999977
+  L11 (QSA) | attn: max_d= 0.01353 cos=0.999977 | router: max_d= 0.04919 exp_diff=0/8 | moe: max_d= 0.01353 cos=0.999976
+  L12 (GDN) | attn: max_d= 0.01353 cos=0.999976 | router: max_d= 0.01672 exp_diff=0/8 | moe: max_d= 0.01360 cos=0.999974
+  L13 (GDN) | attn: max_d= 0.01360 cos=0.999974 | router: max_d= 0.02255 exp_diff=0/8 | moe: max_d= 0.01360 cos=0.999971
+  L14 (GDN) | attn: max_d= 0.01359 cos=0.999971 | router: max_d= 0.01169 exp_diff=0/8 | moe: max_d= 0.01361 cos=0.999969
+  L15 (QSA) | attn: max_d= 0.01360 cos=0.999968 | router: max_d= 0.04251 exp_diff=0/8 | moe: max_d= 0.01360 cos=0.999968
+  L16 (GDN) | attn: max_d= 0.01360 cos=0.999968 | router: max_d= 0.02222 exp_diff=0/8 | moe: max_d= 0.01360 cos=0.999968
+  L17 (GDN) | attn: max_d= 0.01360 cos=0.999966 | router: max_d= 0.01495 exp_diff=0/8 | moe: max_d= 0.01360 cos=0.999959
+  L18 (GDN) | attn: max_d= 0.01359 cos=0.999958 | router: max_d= 0.05911 exp_diff=0/8 | moe: max_d= 0.01739 cos=0.999953
+  L19 (QSA) | attn: max_d= 0.01739 cos=0.999950 | router: max_d= 0.03424 exp_diff=0/8 | moe: max_d= 0.01739 cos=0.999949
+  L20 (GDN) | attn: max_d= 0.01743 cos=0.999949 | router: max_d= 0.03314 exp_diff=0/8 | moe: max_d= 0.01742 cos=0.999948
+  L21 (GDN) | attn: max_d= 0.01682 cos=0.999948 | router: max_d= 0.02726 exp_diff=0/8 | moe: max_d= 0.01729 cos=0.999947
+  L22 (GDN) | attn: max_d= 0.01865 cos=0.999943 | router: max_d= 0.02734 exp_diff=0/8 | moe: max_d= 0.02211 cos=0.999934
+  L23 (QSA) | attn: max_d= 0.02572 cos=0.999909 | router: max_d= 0.02127 exp_diff=0/8 | moe: max_d= 0.03127 cos=0.999906
+  L24 (GDN) | attn: max_d= 0.03127 cos=0.999906 | router: max_d= 0.01277 exp_diff=0/8 | moe: max_d= 0.03130 cos=0.999906
+  L25 (GDN) | attn: max_d= 0.05394 cos=0.999911 | router: max_d= 0.02916 exp_diff=0/8 | moe: max_d= 0.05593 cos=0.999911
+  L26 (GDN) | attn: max_d= 0.05759 cos=0.999911 | router: max_d= 0.02296 exp_diff=0/8 | moe: max_d= 0.06049 cos=0.999896
+  L27 (QSA) | attn: max_d= 0.06305 cos=0.999896 | router: max_d= 0.02420 exp_diff=0/8 | moe: max_d= 0.06352 cos=0.999893
+  L28 (GDN) | attn: max_d= 0.06389 cos=0.999893 | router: max_d= 0.01675 exp_diff=0/8 | moe: max_d= 0.06259 cos=0.999894
+  L29 (GDN) | attn: max_d= 0.09310 cos=0.999903 | router: max_d= 0.02815 exp_diff=1/8 | moe: max_d= 0.09581 cos=0.999763
+  L30 (GDN) | attn: max_d= 0.09424 cos=0.999769 | router: max_d= 0.08373 exp_diff=1/8 | moe: max_d= 0.11144 cos=0.999694
+  L31 (QSA) | attn: max_d= 0.11549 cos=0.999694 | router: max_d= 0.08039 exp_diff=1/8 | moe: max_d= 0.14661 cos=0.999537
+  L32 (GDN) | attn: max_d= 0.15254 cos=0.999560 | router: max_d= 0.11876 exp_diff=0/8 | moe: max_d= 0.18449 cos=0.999512
+  L33 (GDN) | attn: max_d= 0.18449 cos=0.999690 | router: max_d= 0.05403 exp_diff=0/8 | moe: max_d= 0.17830 cos=0.999684
+  L34 (GDN) | attn: max_d= 0.17730 cos=0.999700 | router: max_d= 0.04541 exp_diff=1/8 | moe: max_d= 0.21377 cos=0.999495
+  L35 (QSA) | attn: max_d= 0.21453 cos=0.999494 | router: max_d= 0.06941 exp_diff=0/8 | moe: max_d= 0.20768 cos=0.999476
+  L36 (GDN) | attn: max_d= 0.35290 cos=0.999188 | router: max_d= 0.16773 exp_diff=0/8 | moe: max_d= 0.35939 cos=0.999194
+  L37 (GDN) | attn: max_d= 0.35802 cos=0.999238 | router: max_d= 0.06315 exp_diff=0/8 | moe: max_d= 0.38602 cos=0.999199
+  L38 (GDN) | attn: max_d= 0.38756 cos=0.999315 | router: max_d= 0.05356 exp_diff=0/8 | moe: max_d= 0.38991 cos=0.999304
+  L39 (QSA) | attn: max_d= 0.38962 cos=0.999332 | router: max_d= 0.08127 exp_diff=0/8 | moe: max_d= 0.38380 cos=0.999273
+  SUMMARY: first_nonzero_diff_layer=1 | first_expert_flip_layer=29
+[EXIT=0] 1gpu_UD-IQ4_XS_f32_router=1
