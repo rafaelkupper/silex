@@ -1188,4 +1188,242 @@ static __global__ void k_qsa_flash_paged_int8_splitk_batch(
     }
 }
 
+// =============================================================================
+// 3b. SM86 Tensor-Core Paged int8 FlashDecoding for Prefill (T >= 64)
+// Uses INT8 mma.m16n8k32 for QK (8 Q-heads x 16 KV tokens) + FP16 mma.m16n8k16
+// for PV with bank-conflict-free s_v[16][260] -> ~3x faster than scalar QSA!
+// Launch: grid = dim3(T * (2/TP), SPLIT_K), block = 128 (4 warps)
+// =============================================================================
+template <int SPLIT_K = 4, int TP = 2, typename PktT = BatchInputPacket>
+static __global__ void k_qsa_flash_paged_int8_tc_batch(
+    const float*   __restrict__ q,          // [T, 16/TP, 256]
+    const int8_t*  __restrict__ k_qs_pool,  // [max_toks, 2/TP, 256]
+    const half*    __restrict__ k_d_pool,   // [max_toks, 2/TP, 8]
+    const int8_t*  __restrict__ v_qs_pool,
+    const half*    __restrict__ v_d_pool,
+    const int32_t* __restrict__ page_tbl,
+    const int32_t* __restrict__ sel_blocks, // [T, kIdxTopBlocks] or nullptr
+    float* __restrict__ split_acc,          // [T, SPLIT_K, 16/TP, 256]
+    float* __restrict__ split_m,            // [T, SPLIT_K, 16/TP]
+    float* __restrict__ split_l,            // [T, SPLIT_K, 16/TP]
+    const PktT* __restrict__ pkt
+) {
+    constexpr int kQHds  = 16 / TP;
+    constexpr int kKVHds = 2 / TP;
+    constexpr int kQDim  = kQHds * 256;
+
+    const int qt   = (kKVHds == 1) ? blockIdx.x : (blockIdx.x / kKVHds);
+    const int kv_h = (kKVHds == 1) ? 0 : (blockIdx.x % kKVHds);
+    const int sk   = blockIdx.y;
+    const int tid  = threadIdx.x;       // 0..127
+    const int wid  = tid >> 5;          // 0..3
+    const int lane = tid & 31;          // 0..31
+
+    const int q_pos    = pkt->pos + qt;
+    const int seq_len  = q_pos + 1;
+    const int n_blocks = q_pos >> 2;
+    const bool sparse  = (sel_blocks != nullptr) && (n_blocks > kIdxTopBlocks);
+
+    const int tail_start = n_blocks * 4;
+    const int sparse_end = kIdxTopBlocks * 4;
+    const int n_items = sparse ? (sparse_end + (seq_len - tail_start)) : seq_len;
+    const int chunk   = (n_items + SPLIT_K - 1) / SPLIT_K;
+    const int i0      = sk * chunk;
+    const int i1      = min(n_items, i0 + chunk);
+
+    if (i0 >= i1) {
+        if (tid < 8) {
+            const size_t ml_idx = (size_t(qt) * SPLIT_K + sk) * kQHds + kv_h * 8 + tid;
+            split_m[ml_idx] = -1e30f;
+            split_l[ml_idx] = 0.0f;
+        }
+        return;
+    }
+
+    // 1. Quantize the 8 Q-heads [8, 256] sharing this KV head to Q8_1 (exact 32-dim block match with K!)
+    __shared__ __align__(16) int8_t s_q[8][256];
+    __shared__ float s_qd[8][8];
+    for (int g = wid; g < 64; g += 4) {
+        const int h   = g >> 3;
+        const int blk = g & 7;
+        float v  = q[size_t(qt) * kQDim + (kv_h * 8 + h) * 256 + blk * 32 + lane] * 0.0625f;
+        float mx = fabsf(v);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+        float d   = (mx > 0.0f) ? (mx * (1.0f / 127.0f)) : 0.0f;
+        float inv = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+        s_q[h][blk * 32 + lane] = static_cast<int8_t>(__float2int_rn(v * inv));
+        if (lane == 0) s_qd[h][blk] = d;
+    }
+    __syncthreads();
+
+    // Preload each warp's Q fragments for its 2 blocks of 32 dims (stays register-resident for full loop!)
+    const int gid = lane >> 2; // 0..7
+    const int sub = lane & 3;  // 0..3
+    uint32_t q_b[2][2];
+    float    qd_r[2][2];
+    #pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const int blk = wid * 2 + u;
+        q_b[u][0]  = *reinterpret_cast<const uint32_t*>(s_q[gid] + blk * 32 + sub * 4);
+        q_b[u][1]  = *reinterpret_cast<const uint32_t*>(s_q[gid] + blk * 32 + 16 + sub * 4);
+        qd_r[u][0] = s_qd[sub * 2 + 0][blk];
+        qd_r[u][1] = s_qd[sub * 2 + 1][blk];
+    }
+
+    __shared__ __align__(16) int8_t s_k[16][256];
+    __shared__ half  s_kd[16][8];
+    __shared__ __align__(16) half s_v[16][260]; // +4 half padding -> 130 banks/row -> 0 bank conflicts in PV!
+    __shared__ float s_qk[4][16][8];
+    __shared__ half  s_p[8][16];
+    __shared__ float s_alpha[8];
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+
+    if (tid < 8) { s_m[tid] = -1e30f; s_l[tid] = 0.0f; }
+
+    // Each warp owns 64 output dims (4 x 16-dim tiles) x 8 Q-heads in registers!
+    float acc[4][4];
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.0f;
+
+    const int32_t* sb = sparse ? (sel_blocks + size_t(qt) * kIdxTopBlocks) : nullptr;
+
+    for (int it0 = i0; it0 < i1; it0 += 16) {
+        const int tile_n = min(16, i1 - it0);
+        // Cooperatively load 16 KV tokens (256 int4s -> 2/thread) and dequant V into FP16 s_v
+        #pragma unroll
+        for (int idx = tid; idx < 256; idx += 128) {
+            const int j = idx >> 4; // 0..15
+            const int c = idx & 15; // 0..15 (16 dims each)
+            if (j < tile_n) {
+                const int it = it0 + j;
+                const int pos_t = !sparse ? it
+                                : ((it < sparse_end) ? (sb[it >> 2] * 4 + (it & 3))
+                                                     : (tail_start + (it - sparse_end)));
+                const size_t phys_tok = size_t(page_tbl[pos_t >> 7]) * kKvPageSize + (pos_t & 127);
+                const size_t kv_base  = (phys_tok * kKVHds + kv_h) * 256;
+                const size_t s_base   = (phys_tok * kKVHds + kv_h) * 8;
+                *reinterpret_cast<int4*>(s_k[j] + c * 16) = __ldg(reinterpret_cast<const int4*>(k_qs_pool + kv_base) + c);
+                if (c < 8) s_kd[j][c] = __ldg(k_d_pool + s_base + c);
+                const int4 vv = __ldg(reinterpret_cast<const int4*>(v_qs_pool + kv_base) + c);
+                const float vs = __half2float(__ldg(v_d_pool + s_base + (c >> 1)));
+                const int8_t* vb = reinterpret_cast<const int8_t*>(&vv);
+                half* dst = s_v[j] + c * 16;
+                #pragma unroll
+                for (int m = 0; m < 16; ++m) dst[m] = __float2half(vs * float(vb[m]));
+            } else {
+                *reinterpret_cast<int4*>(s_k[j] + c * 16) = make_int4(0, 0, 0, 0);
+                if (c < 8) s_kd[j][c] = __float2half(0.0f);
+                half* dst = s_v[j] + c * 16;
+                #pragma unroll
+                for (int m = 0; m < 16; ++m) dst[m] = __float2half(0.0f);
+            }
+        }
+        __syncthreads();
+
+        // 2. QK via INT8 mma.m16n8k32 (A = K[16, 32], B = Q[8, 32], 2 calls/warp covering 64 dims/warp!)
+        float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+        #pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int blk = wid * 2 + u;
+            uint32_t a0 = *reinterpret_cast<const uint32_t*>(s_k[gid]     + blk * 32 + sub * 4);
+            uint32_t a1 = *reinterpret_cast<const uint32_t*>(s_k[gid + 8] + blk * 32 + sub * 4);
+            uint32_t a2 = *reinterpret_cast<const uint32_t*>(s_k[gid]     + blk * 32 + 16 + sub * 4);
+            uint32_t a3 = *reinterpret_cast<const uint32_t*>(s_k[gid + 8] + blk * 32 + 16 + sub * 4);
+            int32_t d0, d1, d2, d3;
+            asm volatile(
+                "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+                : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(q_b[u][0]), "r"(q_b[u][1]),
+                  "r"(0), "r"(0), "r"(0), "r"(0));
+            const float ks0 = __half2float(s_kd[gid][blk]);
+            const float ks1 = __half2float(s_kd[gid + 8][blk]);
+            f0 = fmaf(ks0 * qd_r[u][0], float(d0), f0);
+            f1 = fmaf(ks0 * qd_r[u][1], float(d1), f1);
+            f2 = fmaf(ks1 * qd_r[u][0], float(d2), f2);
+            f3 = fmaf(ks1 * qd_r[u][1], float(d3), f3);
+        }
+        s_qk[wid][gid][sub * 2 + 0]     = f0;
+        s_qk[wid][gid][sub * 2 + 1]     = f1;
+        s_qk[wid][gid + 8][sub * 2 + 0] = f2;
+        s_qk[wid][gid + 8][sub * 2 + 1] = f3;
+        __syncthreads();
+
+        // 3. Reduce 4 warps' QK scores + online softmax across 8 heads x 16 KV (1 thread per (head, j)!)
+        {
+            const int h = tid >> 4; // 0..7
+            const int j = tid & 15; // 0..15
+            float s = (j < tile_n) ? (s_qk[0][j][h] + s_qk[1][j][h] + s_qk[2][j][h] + s_qk[3][j][h]) : -1e30f;
+            float mx = s;
+            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 2));
+            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 4));
+            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 8));
+            const float old_m = s_m[h];
+            const float new_m = fmaxf(old_m, mx);
+            const float alpha = expf(old_m - new_m);
+            const float beta  = (j < tile_n) ? expf(s - new_m) : 0.0f;
+            float bsum = beta;
+            bsum += __shfl_xor_sync(0xFFFFFFFFu, bsum, 1);
+            bsum += __shfl_xor_sync(0xFFFFFFFFu, bsum, 2);
+            bsum += __shfl_xor_sync(0xFFFFFFFFu, bsum, 4);
+            bsum += __shfl_xor_sync(0xFFFFFFFFu, bsum, 8);
+            s_p[h][j] = __float2half(beta);
+            if (j == 0) {
+                s_alpha[h] = alpha;
+                s_m[h]     = new_m;
+                s_l[h]     = s_l[h] * alpha + bsum;
+            }
+        }
+        __syncthreads();
+
+        // 4. PV via FP16 mma.m16n8k16 (A = V^T[64_dims_per_warp, 16], B = P[8_heads, 16])
+        const float al0 = s_alpha[sub * 2 + 0];
+        const float al1 = s_alpha[sub * 2 + 1];
+        const uint32_t bp0 = *reinterpret_cast<const uint32_t*>(&s_p[gid][sub * 2]);
+        const uint32_t bp1 = *reinterpret_cast<const uint32_t*>(&s_p[gid][sub * 2 + 8]);
+
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            acc[t][0] *= al0; acc[t][1] *= al1;
+            acc[t][2] *= al0; acc[t][3] *= al1;
+            const int d0 = wid * 64 + t * 16;
+            half2 h0 = make_half2(s_v[sub * 2 + 0][d0 + gid],     s_v[sub * 2 + 1][d0 + gid]);
+            half2 h1 = make_half2(s_v[sub * 2 + 0][d0 + gid + 8], s_v[sub * 2 + 1][d0 + gid + 8]);
+            half2 h2 = make_half2(s_v[sub * 2 + 8][d0 + gid],     s_v[sub * 2 + 9][d0 + gid]);
+            half2 h3 = make_half2(s_v[sub * 2 + 8][d0 + gid + 8], s_v[sub * 2 + 9][d0 + gid + 8]);
+            uint32_t av0 = *reinterpret_cast<uint32_t*>(&h0);
+            uint32_t av1 = *reinterpret_cast<uint32_t*>(&h1);
+            uint32_t av2 = *reinterpret_cast<uint32_t*>(&h2);
+            uint32_t av3 = *reinterpret_cast<uint32_t*>(&h3);
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+                : "=f"(acc[t][0]), "=f"(acc[t][1]), "=f"(acc[t][2]), "=f"(acc[t][3])
+                : "r"(av0), "r"(av1), "r"(av2), "r"(av3), "r"(bp0), "r"(bp1),
+                  "f"(acc[t][0]), "f"(acc[t][1]), "f"(acc[t][2]), "f"(acc[t][3]));
+        }
+        __syncthreads();
+    }
+
+    // 5. Store unnormalized partial acc + (m, l) for exact Split-K reduce!
+    const size_t ml_base = (size_t(qt) * SPLIT_K + sk) * kQHds + kv_h * 8;
+    const size_t idx0 = ml_base + sub * 2 + 0;
+    const size_t idx1 = ml_base + sub * 2 + 1;
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int d0 = wid * 64 + t * 16;
+        split_acc[idx0 * 256 + d0 + gid]     = acc[t][0];
+        split_acc[idx1 * 256 + d0 + gid]     = acc[t][1];
+        split_acc[idx0 * 256 + d0 + gid + 8] = acc[t][2];
+        split_acc[idx1 * 256 + d0 + gid + 8] = acc[t][3];
+    }
+    if (tid < 8) {
+        split_m[ml_base + tid] = s_m[tid];
+        split_l[ml_base + tid] = s_l[tid];
+    }
+}
+
 } // namespace q4

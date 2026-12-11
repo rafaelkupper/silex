@@ -1,5 +1,6 @@
 #include "engine_1gpu.hpp"
 #include "kernels_ragged.cuh"
+#include "kernels_tc.cuh"
 #include "model_arena.cuh"
 #include "model_common.hpp"
 
@@ -479,9 +480,10 @@ bool Qwen4Engine1GPU::init(Qwen4Model1GPU* model, int max_seq, bool use_graphs, 
     alloc_dev(&b_qsa_qkv_,       kMaxChunkT * 9856);
     alloc_dev(&b_qsa_q_,         kMaxChunkT * 4096);
     alloc_dev(&b_qsa_gate_,      kMaxChunkT * 4096);
-    alloc_dev(&b_qsa_split_acc_, kMaxChunkT * kQsaSplitK * 16 * 256);
-    alloc_dev(&b_qsa_split_m_,   kMaxChunkT * kQsaSplitK * 16);
-    alloc_dev(&b_qsa_split_l_,   kMaxChunkT * kQsaSplitK * 16);
+    const size_t qsa_split_cap = std::max(size_t(kMaxVerifyT) * kQsaSplitK, size_t(kMaxChunkT) * 4);
+    alloc_dev(&b_qsa_split_acc_, qsa_split_cap * 16 * 256);
+    alloc_dev(&b_qsa_split_m_,   qsa_split_cap * 16);
+    alloc_dev(&b_qsa_split_l_,   qsa_split_cap * 16);
 
     alloc_dev(&b_moe_logits_,   kMaxChunkT * 256);
     alloc_dev(&b_moe_top_e_,    kMaxChunkT * 8);
@@ -546,6 +548,7 @@ void Qwen4Engine1GPU::destroy() {
         if (g_v_stoch_[tv]) { cudaGraphExecDestroy(g_v_stoch_[tv]); g_v_stoch_[tv] = nullptr; }
     }
     if (g_v16_) { cudaGraphExecDestroy(g_v16_); g_v16_ = nullptr; }
+    if (g_pf_chunk_) { cudaGraphExecDestroy(g_pf_chunk_); g_pf_chunk_ = nullptr; }
     for (int nc = 1; nc <= 8; ++nc) {
         if (g_commit_[nc]) { cudaGraphExecDestroy(g_commit_[nc]); g_commit_[nc] = nullptr; }
     }
@@ -637,6 +640,7 @@ void Qwen4Engine1GPU::record_batch(
 ) {
     const int ny  = (T + 7) / 8;
     const int max_u = std::min(256, T * 8);
+    const bool use_tc = (T >= 32);
 
     auto dispatch_tb = [](int tc, auto&& fn) -> bool {
         switch (tc) {
@@ -656,7 +660,9 @@ void Qwen4Engine1GPU::record_batch(
 
     auto launch_q8 = [&](auto K_tag, MatQ8_0 W, const int8_t* xqs, const float* xd, float* y, int N) {
         constexpr int K = decltype(K_tag)::value;
-        if (T == 1) {
+        if (use_tc) {
+            k_gemm_q8_tc_m16n8k32<K><<<dim3((N + 63) / 64, (T + 63) / 64), 128, 0, stream_>>>(W, xqs, xd, y, N, T);
+        } else if (T == 1) {
             k_gemv_q8_dp4a<4, K><<<(N + 3) / 4, 128, 0, stream_>>>(W, xqs, xd, y, N);
         } else if (!dispatch_tb(T, [&](auto TB_tag) {
             constexpr int TB = decltype(TB_tag)::value;
@@ -677,7 +683,23 @@ void Qwen4Engine1GPU::record_batch(
                 res_in, w_norm, b_hc_xn_, b_hc_xn_qs_, b_hc_xn_d_, Qwen4Config::kRmsEps);
         }
         hc_norm_ready = false;
-        if (dispatch_tb(Tc, [&](auto TB_tag) {
+        if (Tc >= 32) {
+            k_gemm_q8_tc_m16n8k32<8192><<<dim3((down_rows + 63) / 64, (Tc + 63) / 64), 128, 0, stream_>>>(
+                w_down_inj, b_hc_xn_qs_, b_hc_xn_d_, b_hc_lo_inj_, down_rows, Tc);
+            if (w_up_q6k.qs != nullptr) {
+                k_hc_up_mix_quant_q6k_batch<<<dim3(64, (Tc + 3) / 4), 256, 0, stream_>>>(
+                    w_up_q6k, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, Tc,
+                    tap_dst, tap_idx);
+            } else {
+                // SM86 INT8 Tensor-Core HC_Up (SiLU+Q8 -> TC GEMM [8192,256] -> mix+Q8, 4x faster @ T>=32!)
+                k_hc_lo_silu_quant_tc<<<Tc, 256, 0, stream_>>>(
+                    b_hc_lo_inj_, down_rows, b_shexp_mid_qs_, b_shexp_mid_d_);
+                k_gemm_q8_tc_m16n8k32<256><<<dim3(8192 / 64, (Tc + 63) / 64), 128, 0, stream_>>>(
+                    w_up_t, b_shexp_mid_qs_, b_shexp_mid_d_, b_ple_kn_, 8192, Tc);
+                k_hc_mix_from_gates_quant_tc<<<dim3(64, Tc), 32, 0, stream_>>>(
+                    b_ple_kn_, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, tap_dst, tap_idx);
+            }
+        } else if (dispatch_tb(Tc, [&](auto TB_tag) {
             constexpr int TB = decltype(TB_tag)::value;
             k_hc_down_batch_splitk8_exact<TB><<<down_rows, 256, 0, stream_>>>(
                 w_down_inj, b_hc_xn_qs_, b_hc_xn_d_, b_hc_lo_inj_, down_rows);
@@ -716,11 +738,13 @@ void Qwen4Engine1GPU::record_batch(
                     w_up_q6k, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, Tc,
                     tap_dst, tap_idx);
             } else {
-                k_hc_up_mix_quant_batch_dp4a<<<dim3(64, nyc), 256, 0, stream_>>>(
-                    w_up_t, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, Tc);
-                if (tap_dst != nullptr) {
-                    k_copy_tap_cur_batch<<<dim3(2048 / 256, Tc), 256, 0, stream_>>>(b_cur_, tap_dst, tap_idx);
-                }
+                // SM86 INT8 Tensor-Core HC_Up (SiLU+Q8 -> TC GEMM [8192,256] -> mix+Q8, 4x faster @ T>=32!)
+                k_hc_lo_silu_quant_tc<<<Tc, 256, 0, stream_>>>(
+                    b_hc_lo_inj_, down_rows, b_shexp_mid_qs_, b_shexp_mid_d_);
+                k_gemm_q8_tc_m16n8k32<256><<<dim3(8192 / 64, (Tc + 63) / 64), 128, 0, stream_>>>(
+                    w_up_t, b_shexp_mid_qs_, b_shexp_mid_d_, b_ple_kn_, 8192, Tc);
+                k_hc_mix_from_gates_quant_tc<<<dim3(64, Tc), 32, 0, stream_>>>(
+                    b_ple_kn_, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, tap_dst, tap_idx);
             }
         }
     };
@@ -815,7 +839,14 @@ void Qwen4Engine1GPU::record_batch(
                     }
                 }
             }
-            if (T >= 4) {
+            if (T >= 64) {
+                k_qsa_flash_paged_int8_tc_batch<4, 1><<<dim3(T * 2, 4), 128, 0, stream_>>>(
+                    b_qsa_q_, qsa_k_qs_[qi], qsa_k_d_[qi], qsa_v_qs_[qi], qsa_v_d_[qi],
+                    d_page_table_, (max_seq_ > 2048) ? b_idx_sel_blocks_ : nullptr,
+                    b_qsa_split_acc_, b_qsa_split_m_, b_qsa_split_l_, d_pkt_);
+                k_qsa_flash_reduce_gated_quant_batch<4, 1><<<dim3(16, T), 256, 0, stream_>>>(
+                    b_qsa_split_acc_, b_qsa_split_m_, b_qsa_split_l_, b_qsa_gate_, b_attn_in_qs_, b_attn_in_d_);
+            } else if (T >= 4) {
                 k_qsa_flash_paged_int8_splitk_batch<16, 1><<<dim3(T * 2, 16), 256, 0, stream_>>>(
                     b_qsa_q_, qsa_k_qs_[qi], qsa_k_d_[qi], qsa_v_qs_[qi], qsa_v_d_[qi],
                     d_page_table_, (max_seq_ > 2048) ? b_idx_sel_blocks_ : nullptr,
@@ -895,6 +926,9 @@ void Qwen4Engine1GPU::record_batch(
             })) {
                 if (silex_f32_router()) {
                     k_gemm_f32_router_batch<<<dim3(256, ny), 128, 0, stream_>>>(lw.ffn_gate_inp, b_cur_, b_moe_logits_, T);
+                } else if (use_tc) {
+                    k_gemm_q8_tc_m16n8k32<2048><<<dim3(256 / 64, (T + 63) / 64), 128, 0, stream_>>>(
+                        lw.ffn_gate_inp_q8, b_cur_qs_, b_cur_d_, b_moe_logits_, 256, T);
                 } else {
                     k_gemm_q8_dp4a_t8<4, 2048><<<dim3(256 / 4, ny), 128, 0, stream_>>>(
                         lw.ffn_gate_inp_q8, b_cur_qs_, b_cur_d_, b_moe_logits_, 256, T);
@@ -910,34 +944,56 @@ void Qwen4Engine1GPU::record_batch(
                                               b_moe_logits_ + size_t(trace_sink_->watch_t) * 256,
                                               256 * sizeof(float), cudaMemcpyDeviceToHost, stream_));
             }
-            const bool use_moe_hw16 = silex_moe_hw16();
-            if (use_moe_hw16 && T <= 8) {
-                k_moe_batch_gate_up_quant_iq4_xs_hw16<<<dim3(16, max_u), 512, 0, stream_>>>(
+            if (use_tc) {
+                k_moe_prefill_tc_gate_up_iq4_xs<<<dim3(512 / 32, max_u), 128, 0, stream_>>>(
                     lw.moe_gate_up_iq4, b_cur_qs_, b_cur_d_,
-                    b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_,
+                    b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_, b_moe_pair_hid_);
+                k_quant_moe_pairs_to_q8<<<T * 8, 128, 0, stream_>>>(
+                    b_moe_pair_hid_, b_moe_uniq_off_, b_moe_n_uniq_,
                     b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_);
-            } else {
-                k_moe_batch_gate_up_quant_iq4_xs_prmt<<<dim3(16, max_u), 256, 0, stream_>>>(
-                    lw.moe_gate_up_iq4, b_cur_qs_, b_cur_d_,
-                    b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_,
-                    b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_);
-            }
-            if (use_atomic) {
-                k_moe_batch_down_q4_k_hw16_atomic<<<dim3(128, std::min(48, max_u)), 256, 0, stream_>>>(
-                    lw.moe_down_q4k, b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_,
-                    b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_,
-                    b_moe_pair_tok_, pw_buf, b_moe_out_f_);
-            } else {
-                k_moe_batch_down_q4_k_hw16<<<dim3(128, max_u), 256, 0, stream_>>>(
+                k_moe_prefill_tc_down_q4_k<<<dim3(2048 / 64, max_u), 128, 0, stream_>>>(
                     lw.moe_down_q4k, b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_,
                     b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_out_);
                 k_moe_reduce_det_batch<<<dim3(2048 / 256, T), 256, 0, stream_>>>(
                     b_moe_pair_out_, b_moe_s2p_, b_moe_top_w_, b_moe_n_loc_, b_moe_out_f_);
+            } else {
+                const bool use_moe_hw16 = silex_moe_hw16();
+                if (use_moe_hw16 && T <= 8) {
+                    k_moe_batch_gate_up_quant_iq4_xs_hw16<<<dim3(16, max_u), 512, 0, stream_>>>(
+                        lw.moe_gate_up_iq4, b_cur_qs_, b_cur_d_,
+                        b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_,
+                        b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_);
+                } else {
+                    k_moe_batch_gate_up_quant_iq4_xs_prmt<<<dim3(16, max_u), 256, 0, stream_>>>(
+                        lw.moe_gate_up_iq4, b_cur_qs_, b_cur_d_,
+                        b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_,
+                        b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_);
+                }
+                if (use_atomic) {
+                    k_moe_batch_down_q4_k_hw16_atomic<<<dim3(128, std::min(48, max_u)), 256, 0, stream_>>>(
+                        lw.moe_down_q4k, b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_,
+                        b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_,
+                        b_moe_pair_tok_, pw_buf, b_moe_out_f_);
+                } else {
+                    k_moe_batch_down_q4_k_hw16<<<dim3(128, max_u), 256, 0, stream_>>>(
+                        lw.moe_down_q4k, b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_,
+                        b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_out_);
+                    k_moe_reduce_det_batch<<<dim3(2048 / 256, T), 256, 0, stream_>>>(
+                        b_moe_pair_out_, b_moe_s2p_, b_moe_top_w_, b_moe_n_loc_, b_moe_out_f_);
+                }
             }
         }
 
-        // 1x-W-Read 128x128 Shared Expert GU -> L2 mid_f32 -> 256-CTA Shared-Mem Q8_1 DP4A Down!
-        if (!dispatch_tb(T, [&](auto TB_tag) {
+        // 1x-W-Read 128x128 Shared Expert GU -> L2 mid_f32 -> 256-CTA Shared-Mem Q8_1 DP4A Down (or INT8 TC for prefill!)
+        if (use_tc) {
+            k_gemm_q8_tc_m16n8k32<2048><<<dim3(1024 / 64, (T + 63) / 64), 128, 0, stream_>>>(
+                lw.ffn_gate_up_shexp, b_cur_qs_, b_cur_d_, b_qsa_qkv_, 1024, T);
+            k_shexp_silu_mul_quant_and_gate_tc<<<T, 512, 0, stream_>>>(
+                b_qsa_qkv_, lw.ffn_gate_inp_shexp, b_cur_, b_shexp_mid_qs_, b_shexp_mid_d_, b_shexp_gate_s_);
+            k_gemm_q8_tc_m16n8k32<512><<<dim3(2048 / 64, (T + 63) / 64), 128, 0, stream_>>>(
+                lw.ffn_down_shexp, b_shexp_mid_qs_, b_shexp_mid_d_, b_shexp_out_f_, 2048, T);
+            k_shexp_apply_scalar_gate<<<T, 256, 0, stream_>>>(b_shexp_out_f_, b_shexp_gate_s_);
+        } else if (!dispatch_tb(T, [&](auto TB_tag) {
             constexpr int TB = decltype(TB_tag)::value;
             k_shexp_gu_f32_exact<TB><<<128, 128, 0, stream_>>>(
                 lw.ffn_gate_up_shexp, lw.ffn_gate_inp_shexp, b_cur_, b_cur_qs_, b_cur_d_,
@@ -1065,6 +1121,15 @@ void Qwen4Engine1GPU::capture_graphs() {
         cap(g_v_stoch_[tv], tv, false, true, true);
     }
     cap(g_v16_, 16, false, true, false);
+    {
+        cudaGraph_t g = nullptr;
+        Q4_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+        record_batch(kMaxChunkT, /*commit_immediately=*/true, /*compute_logits=*/false, false, nullptr, 1.0f, false, false);
+        Q4_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+        Q4_CUDA_CHECK(cudaGraphInstantiate(&g_pf_chunk_, g, nullptr, nullptr, 0));
+        Q4_CUDA_CHECK(cudaGraphDestroy(g));
+        Q4_CUDA_CHECK(cudaGraphUpload(g_pf_chunk_, stream_));
+    }
     for (int nc = 1; nc <= 8; ++nc) {
         cudaGraph_t g = nullptr;
         Q4_CUDA_CHECK(cudaStreamBeginCapture(copy_s_, cudaStreamCaptureModeRelaxed));
@@ -1134,11 +1199,14 @@ void Qwen4Engine1GPU::run_batch(
 
     const bool is_slot0 = (d_page_table_ == slot_page_tbl_[0]);
     bool use_t1_g = use_graphs_ && is_slot0 && !trace_sink_ && commit_immediately && compute_logits && !capture_taps && !need_sampling_stats && !force_write_logits && (T == 1);
+    bool use_pf_g = use_graphs_ && is_slot0 && !trace_sink_ && commit_immediately && !compute_logits && !capture_taps && !need_sampling_stats && !force_write_logits && (T == kMaxChunkT) && (g_pf_chunk_ != nullptr);
     bool use_v_g  = use_graphs_ && is_slot0 && !trace_sink_ && !commit_immediately && compute_logits && !force_write_logits &&
                     ((T >= 2 && T <= 8) || (!need_sampling_stats && T == 16));
 
     if (use_t1_g) {
         Q4_CUDA_CHECK(cudaGraphLaunch(g_t1_decode_, stream_));
+    } else if (use_pf_g) {
+        Q4_CUDA_CHECK(cudaGraphLaunch(g_pf_chunk_, stream_));
     } else if (use_v_g) {
         cudaGraphExec_t vg = (T >= 2 && T <= 8)
                            ? (need_sampling_stats ? g_v_stoch_[T] : g_v_[T])

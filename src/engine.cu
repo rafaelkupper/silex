@@ -211,9 +211,10 @@ bool Qwen4Engine::init(Qwen4Model* model, int max_seq, bool use_graphs, int max_
         alloc_dev(&s.b_qsa_qkv_out,   kMaxPrefillT * Qwen4Config::kQsaLocalQKVIdx);
         alloc_dev(&s.b_qsa_q,         kMaxPrefillT * Qwen4Config::kEmbd);
         alloc_dev(&s.b_qsa_gate,      kMaxPrefillT * Qwen4Config::kEmbd);
-        alloc_dev(&s.b_qsa_split_acc, kMaxPrefillT * kQsaSplitK * Qwen4Config::kQsaLocalQHeads * Qwen4Config::kHeadDim);
-        alloc_dev(&s.b_qsa_split_m,   kMaxPrefillT * kQsaSplitK * Qwen4Config::kQsaLocalQHeads);
-        alloc_dev(&s.b_qsa_split_l,   kMaxPrefillT * kQsaSplitK * Qwen4Config::kQsaLocalQHeads);
+        const size_t qsa_split_cap = std::max(size_t(kMaxVerifyT) * kQsaSplitK, size_t(kMaxPrefillT) * 4);
+        alloc_dev(&s.b_qsa_split_acc, qsa_split_cap * Qwen4Config::kQsaLocalQHeads * Qwen4Config::kHeadDim);
+        alloc_dev(&s.b_qsa_split_m,   qsa_split_cap * Qwen4Config::kQsaLocalQHeads);
+        alloc_dev(&s.b_qsa_split_l,   qsa_split_cap * Qwen4Config::kQsaLocalQHeads);
 
         alloc_dev(&s.b_idx_qk_out,     kMaxPrefillT * Qwen4Config::kQsaIdxQK);
         alloc_dev(&s.b_idx_q_qs,       kMaxPrefillT * kIdxHeads * kIdxDim);
@@ -670,9 +671,9 @@ void Qwen4Engine::capture_graphs() {
         }
         capture_verify(16, s.graph_verify16, false);
 
-        // Capture Tensor-Core prefill chunk graph (T=256 default, T=128 if SILEX_F32_ALLREDUCE=1)
+        // Capture Tensor-Core prefill chunk graph (T=512 default, T=256 if SILEX_F32_ALLREDUCE=1)
         {
-            const int prefill_chunk = silex_f32_allreduce() ? 128 : kMaxPrefillT;
+            const int prefill_chunk = silex_f32_allreduce() ? (kMaxPrefillT / 2) : kMaxPrefillT;
             cudaGraph_t graph = nullptr;
             Q4_CUDA_CHECK(cudaStreamBeginCapture(s.comp_s, cudaStreamCaptureModeRelaxed));
             record_batch_rank(r, prefill_chunk, /*commit_immediately=*/true, /*compute_logits=*/false,
@@ -714,7 +715,8 @@ void Qwen4Engine::capture_graphs() {
         Q4_CUDA_CHECK(cudaStreamSynchronize(s.comp_s));
         Q4_CUDA_CHECK(cudaStreamSynchronize(s.copy_s));
     }
-    std::printf("[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)\n");
+    std::printf("[silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=%d TC prefill + commit[1..8], 40L)\n",
+                silex_f32_allreduce() ? (kMaxPrefillT / 2) : kMaxPrefillT);
 }
 
 StepResult Qwen4Engine::step_token(int32_t token_id, bool compute_logits, float* out_logits_full) {
@@ -800,7 +802,7 @@ void Qwen4Engine::record_batch_rank(
     const auto& gm = model_->gpu[r];
     const int ny = (T + 7) / 8;
     const int max_u = std::min(gm.exp_count, T * 8);
-    const bool use_tc = (T >= 128); // SM86 INT8 Tensor Core mma.m16n8k32 for prefill chunks (T=256); dp4a for T<=64 verify!
+    const bool use_tc = (T >= 32); // SM86 INT8 Tensor Core mma.m16n8k32 for prefill chunks (T=32..512); dp4a for T<=16 verify!
     const bool is_exact_tb = (T >= 2 && T <= 8);
 
     auto dispatch_tb = [&](int t_val, auto&& fn) -> bool {
@@ -851,11 +853,13 @@ void Qwen4Engine::record_batch_rank(
                     w_up_q6k, s.b_hc_lo_inj, down_rows, s.b_hc_xn, s.b_cur, s.b_cur_qs, s.b_cur_d, T_cur,
                     tap_dst, tap_idx);
             } else {
-                k_hc_up_mix_quant_batch_dp4a<<<dim3(64, ny_c), 256, 0, s.comp_s>>>(
-                    w_up_t, s.b_hc_lo_inj, down_rows, s.b_hc_xn, s.b_cur, s.b_cur_qs, s.b_cur_d, T_cur);
-                if (tap_dst != nullptr) {
-                    k_copy_tap_cur_batch<<<dim3(2048 / 256, T_cur), 256, 0, s.comp_s>>>(s.b_cur, tap_dst, tap_idx);
-                }
+                // SM86 INT8 Tensor-Core HC_Up (SiLU+Q8 -> TC GEMM [8192,256] -> mix+Q8, 4x faster @ T>=32!)
+                k_hc_lo_silu_quant_tc<<<T_cur, 256, 0, s.comp_s>>>(
+                    s.b_hc_lo_inj, down_rows, s.b_shexp_mid_qs, s.b_shexp_mid_d);
+                k_gemm_q8_tc_m16n8k32<256><<<dim3(8192 / 64, (T_cur + 63) / 64), 128, 0, s.comp_s>>>(
+                    w_up_t, s.b_shexp_mid_qs, s.b_shexp_mid_d, s.b_ple_kn, 8192, T_cur);
+                k_hc_mix_from_gates_quant_tc<<<dim3(64, T_cur), 32, 0, s.comp_s>>>(
+                    s.b_ple_kn, s.b_hc_xn, s.b_cur, s.b_cur_qs, s.b_cur_d, tap_dst, tap_idx);
             }
         } else if (dispatch_tb(T_cur, [&](auto TB_tag) {
             constexpr int TB = decltype(TB_tag)::value;
@@ -894,11 +898,13 @@ void Qwen4Engine::record_batch_rank(
                     w_up_q6k, s.b_hc_lo_inj, down_rows, s.b_hc_xn, s.b_cur, s.b_cur_qs, s.b_cur_d, T_cur,
                     tap_dst, tap_idx);
             } else {
-                k_hc_up_mix_quant_batch_dp4a<<<dim3(64, ny_c), 256, 0, s.comp_s>>>(
-                    w_up_t, s.b_hc_lo_inj, down_rows, s.b_hc_xn, s.b_cur, s.b_cur_qs, s.b_cur_d, T_cur);
-                if (tap_dst != nullptr) {
-                    k_copy_tap_cur_batch<<<dim3(2048 / 256, T_cur), 256, 0, s.comp_s>>>(s.b_cur, tap_dst, tap_idx);
-                }
+                // SM86 INT8 Tensor-Core HC_Up (SiLU+Q8 -> TC GEMM [8192,256] -> mix+Q8, 4x faster @ T>=32!)
+                k_hc_lo_silu_quant_tc<<<T_cur, 256, 0, s.comp_s>>>(
+                    s.b_hc_lo_inj, down_rows, s.b_shexp_mid_qs, s.b_shexp_mid_d);
+                k_gemm_q8_tc_m16n8k32<256><<<dim3(8192 / 64, (T_cur + 63) / 64), 128, 0, s.comp_s>>>(
+                    w_up_t, s.b_shexp_mid_qs, s.b_shexp_mid_d, s.b_ple_kn, 8192, T_cur);
+                k_hc_mix_from_gates_quant_tc<<<dim3(64, T_cur), 32, 0, s.comp_s>>>(
+                    s.b_ple_kn, s.b_hc_xn, s.b_cur, s.b_cur_qs, s.b_cur_d, tap_dst, tap_idx);
             }
         }
     };
@@ -1021,7 +1027,16 @@ void Qwen4Engine::record_batch_rank(
                 }
             }
 
-            if (T >= 4) {
+            if (T >= 64) {
+                // SM86 Tensor-Core Split-K=4 QSA Prefill (INT8 QK + FP16 PV, ~3x faster than scalar!)
+                k_qsa_flash_paged_int8_tc_batch<4><<<dim3(T, 4), 128, 0, s.comp_s>>>(
+                    s.b_qsa_q, s.qsa_k_qs[qi], s.qsa_k_d[qi], s.qsa_v_qs[qi], s.qsa_v_d[qi],
+                    s.d_page_table, s.b_idx_sel_blocks,
+                    s.b_qsa_split_acc, s.b_qsa_split_m, s.b_qsa_split_l, s.d_bpkt);
+                k_qsa_flash_reduce_gated_quant_batch<4, 2><<<dim3(8, T), 256, 0, s.comp_s>>>(
+                    s.b_qsa_split_acc, s.b_qsa_split_m, s.b_qsa_split_l, s.b_qsa_gate,
+                    s.b_attn_out_qs, s.b_attn_out_d);
+            } else if (T >= 4) {
                 // Split-K=16 for T>=4 (64..128 CTAs fills 82 SMs, HALVES split_acc traffic & reduce iterations!)
                 k_qsa_flash_paged_int8_splitk_batch<16><<<dim3(T, 16), 256, 0, s.comp_s>>>(
                     s.b_qsa_q, s.qsa_k_qs[qi], s.qsa_k_d[qi], s.qsa_v_qs[qi], s.qsa_v_d[qi],
@@ -1116,6 +1131,9 @@ void Qwen4Engine::record_batch_rank(
         })) {
             if (silex_f32_router()) {
                 k_gemm_f32_router_batch<<<dim3(256, ny), 128, 0, s.comp_s>>>(lw.ffn_gate_inp, s.b_cur, s.b_moe_logits, T);
+            } else if (use_tc) {
+                k_gemm_q8_tc_m16n8k32<2048><<<dim3(256 / 64, (T + 63) / 64), 128, 0, s.comp_s>>>(
+                    lw.ffn_gate_inp_q8, s.b_cur_qs, s.b_cur_d, s.b_moe_logits, 256, T);
             } else {
                 k_gemm_q8_dp4a_t8<4, 2048><<<dim3(256 / 4, ny), 128, 0, s.comp_s>>>(
                     lw.ffn_gate_inp_q8, s.b_cur_qs, s.b_cur_d, s.b_moe_logits, 256, T);
@@ -1134,29 +1152,44 @@ void Qwen4Engine::record_batch_rank(
         }
 
         if (model_->is_q4_moe) {
-            const bool use_moe_hw16 = silex_moe_hw16();
-            if (use_moe_hw16 && T <= 8) {
-                k_moe_batch_gate_up_quant_iq4_xs_hw16<<<dim3(16, max_u), 512, 0, s.comp_s>>>(
+            if (use_tc) {
+                // 64B-coalesced SM86 INT8 Tensor-Core MoE Prefill (IQ4_XS Gate/Up + Q4_K Down, bit-exact!)
+                k_moe_prefill_tc_gate_up_iq4_xs<<<dim3(512 / 32, max_u), 128, 0, s.comp_s>>>(
                     lw.ffn_gate_up_exps_iq4, s.b_cur_qs, s.b_cur_d,
-                    s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_tok,
+                    s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_tok, s.b_moe_pair_hid);
+                k_quant_moe_pairs_to_q8<<<T * 8, 128, 0, s.comp_s>>>(
+                    s.b_moe_pair_hid, s.b_moe_uniq_off, s.b_moe_n_uniq,
                     s.b_moe_pair_qs, s.b_moe_pair_d, s.b_moe_pair_s);
-            } else {
-                k_moe_batch_gate_up_quant_iq4_xs_prmt<<<dim3(16, max_u), 256, 0, s.comp_s>>>(
-                    lw.ffn_gate_up_exps_iq4, s.b_cur_qs, s.b_cur_d,
-                    s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_tok,
-                    s.b_moe_pair_qs, s.b_moe_pair_d, s.b_moe_pair_s);
-            }
-            if (use_q4_atomic) {
-                k_moe_batch_down_q4_k_hw16_atomic<<<dim3(128, std::min(16, max_u)), 256, 0, s.comp_s>>>(
-                    lw.ffn_down_exps_q4k, s.b_moe_pair_qs, s.b_moe_pair_d, s.b_moe_pair_s,
-                    s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq,
-                    s.b_moe_pair_tok, q4_pw, s.b_moe_partial_f);
-            } else {
-                k_moe_batch_down_q4_k_hw16<<<dim3(128, max_u), 256, 0, s.comp_s>>>(
+                k_moe_prefill_tc_down_q4_k<<<dim3(2048 / 64, max_u), 128, 0, s.comp_s>>>(
                     lw.ffn_down_exps_q4k, s.b_moe_pair_qs, s.b_moe_pair_d, s.b_moe_pair_s,
                     s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_out);
                 k_moe_reduce_det_batch<<<dim3(2048 / 256, T), 256, 0, s.comp_s>>>(
                     s.b_moe_pair_out, s.b_moe_slot2pair, s.b_moe_local_w, s.b_moe_n_local, s.b_moe_partial_f);
+            } else {
+                const bool use_moe_hw16 = silex_moe_hw16();
+                if (use_moe_hw16 && T <= 8) {
+                    k_moe_batch_gate_up_quant_iq4_xs_hw16<<<dim3(16, max_u), 512, 0, s.comp_s>>>(
+                        lw.ffn_gate_up_exps_iq4, s.b_cur_qs, s.b_cur_d,
+                        s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_tok,
+                        s.b_moe_pair_qs, s.b_moe_pair_d, s.b_moe_pair_s);
+                } else {
+                    k_moe_batch_gate_up_quant_iq4_xs_prmt<<<dim3(16, max_u), 256, 0, s.comp_s>>>(
+                        lw.ffn_gate_up_exps_iq4, s.b_cur_qs, s.b_cur_d,
+                        s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_tok,
+                        s.b_moe_pair_qs, s.b_moe_pair_d, s.b_moe_pair_s);
+                }
+                if (use_q4_atomic) {
+                    k_moe_batch_down_q4_k_hw16_atomic<<<dim3(128, std::min(16, max_u)), 256, 0, s.comp_s>>>(
+                        lw.ffn_down_exps_q4k, s.b_moe_pair_qs, s.b_moe_pair_d, s.b_moe_pair_s,
+                        s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq,
+                        s.b_moe_pair_tok, q4_pw, s.b_moe_partial_f);
+                } else {
+                    k_moe_batch_down_q4_k_hw16<<<dim3(128, max_u), 256, 0, s.comp_s>>>(
+                        lw.ffn_down_exps_q4k, s.b_moe_pair_qs, s.b_moe_pair_d, s.b_moe_pair_s,
+                        s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_out);
+                    k_moe_reduce_det_batch<<<dim3(2048 / 256, T), 256, 0, s.comp_s>>>(
+                        s.b_moe_pair_out, s.b_moe_slot2pair, s.b_moe_local_w, s.b_moe_n_local, s.b_moe_partial_f);
+                }
             }
         } else if (use_tc) {
             k_moe_prefill_tc_gate_up<<<dim3(512 / 32, max_u), 128, 0, s.comp_s>>>(
@@ -1421,7 +1454,7 @@ void Qwen4Engine::run_batch_forward(
                            (st_[0].d_page_table == st_[0].slot_page_tbl[0]);
     const bool use_v_graph = (can_graph && !commit_immediately && compute_logits &&
                               ((T >= 2 && T <= 8) || T == 16));
-    const int prefill_chunk = silex_f32_allreduce() ? 128 : kMaxPrefillT;
+    const int prefill_chunk = silex_f32_allreduce() ? (kMaxPrefillT / 2) : kMaxPrefillT;
     const bool use_p256_graph = (can_graph && commit_immediately && !compute_logits && !capture_taps &&
                                  T == prefill_chunk);
 
@@ -1519,7 +1552,7 @@ StepResult Qwen4Engine::prefill_tokens_with_vision(
 ) {
     StepResult res;
     int img_cursor = 0;
-    const int kPrefillChunk = silex_f32_allreduce() ? 128 : kMaxPrefillT; // T=256 TC default (128 if F32 AR)
+    const int kPrefillChunk = silex_f32_allreduce() ? (kMaxPrefillT / 2) : kMaxPrefillT; // T=512 TC default (256 if F32 AR)
     for (int off = 0; off < n; off += kPrefillChunk) {
         int nb = std::min(kPrefillChunk, n - off);
         bool is_last = (off + nb == n);
@@ -1911,7 +1944,7 @@ StepResult Qwen4Engine::prefill_slot(
         int img_cursor = 0;
         if (n > 1) {
             // Prefill first n-1 tokens (with vision), then sample the final token stochastically
-            const int kPrefillChunk = silex_f32_allreduce() ? 128 : kMaxPrefillT;
+            const int kPrefillChunk = silex_f32_allreduce() ? (kMaxPrefillT / 2) : kMaxPrefillT;
             for (int off = 0; off < n - 1; off += kPrefillChunk) {
                 int nb = std::min(kPrefillChunk, (n - 1) - off);
                 bool need_taps = (sid == 0) && dflash2_.is_loaded() && (off + nb > n - DFlash2Drafter::kWindow);

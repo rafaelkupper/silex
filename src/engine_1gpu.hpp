@@ -127,14 +127,16 @@ struct Qwen4Model1GPU {
     void lookup_ple_embd(int32_t tok_cur, int32_t tok_prev1, int32_t tok_prev2, float* out_f32) const;
 };
 
+static constexpr int kMaxChunkT1GPU = 512;
+
 struct alignas(16) Batch1GPUPacket {
     int32_t pos;
     int32_t T;
     int32_t pad[2];
     int32_t draft_ids[16];
     float   inv_temps[16];
-    float emb[64 * 2048];
-    float ple[64 * 2048];
+    float emb[kMaxChunkT1GPU * 2048];
+    float ple[kMaxChunkT1GPU * 2048];
 };
 
 static constexpr int kMaxBatchSlots1GPU = 16;
@@ -169,7 +171,7 @@ using Spec1GPUStats = SpecStats;
 
 class Qwen4Engine1GPU {
 public:
-    static constexpr int kMaxChunkT  = 64;
+    static constexpr int kMaxChunkT  = kMaxChunkT1GPU;
     static constexpr int kMaxVerifyT = 16;
     static_assert(kMaxChunkT <= kMaxPrefillT, "1-GPU prefill chunk must fit GDN shared-memory decay table");
 
@@ -266,6 +268,7 @@ private:
     cudaGraphExec_t g_v_[9]       = {}; // T=2..8 greedy verify graphs!
     cudaGraphExec_t g_v_stoch_[9] = {}; // T=2..8 100%-graphed stochastic verify graphs!
     cudaGraphExec_t g_v16_ = nullptr;
+    cudaGraphExec_t g_pf_chunk_ = nullptr; // CUDA-graphed T=kMaxChunkT (512) TC prefill!
     cudaGraphExec_t g_commit_[9] = {}; // CUDA-graphed commit_batch for n_commit = 1..8!
     cudaGraphExec_t g_ragged_[kMaxBatchSlots1GPU + 1]       = {}; // lazy-captured B=1..16 greedy ragged graphs!
     cudaGraphExec_t g_ragged_stoch_[kMaxBatchSlots1GPU + 1] = {}; // lazy-captured B=1..16 stochastic ragged graphs!

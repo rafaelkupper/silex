@@ -33,7 +33,7 @@ namespace q4 {
 //    local GPU compute (e.g. moe_shared_exp) on compute_stream!
 struct PhbAllReduce2 {
     static constexpr int kSlots = 128; // > 80 allreduces/step (40 attn + 40 MoE): zero slot reuse within a forward pass!
-    static constexpr int kMaxElems = 256 * 2048; // up to T=256 prefill chunks x 2048 hidden (1 MB FP16/slot in host RAM)
+    static constexpr int kMaxElems = 512 * 2048; // up to T=512 prefill chunks x 2048 hidden (2 MB FP16/slot in host RAM)
 
     // Pinned host-mapped memory visible to both GPUs (NUMA 0 PHB)
     // Layout: buf[slot][gpu][elem]
