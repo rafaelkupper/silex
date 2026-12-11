@@ -731,8 +731,9 @@ static __global__ void k_gdn_recurrent_prefill_batch(
 
 // =============================================================================
 // Chunkwise WY SM86 TF32 Tensor-Core GDN Prefill (C=32, V_TILE=32, 100% Register-Resident S!)
-// Mathematically identical to k_gdn_recurrent_prefill_batch, zero positive exponents
-// (overflow-free!), and ~5-7x faster on RTX 3090 via mma.sync.aligned.m16n8k8.tf32!
+// Algebraically equivalent to k_gdn_recurrent_prefill_batch in exact arithmetic;
+// operands are rounded to TF32 (10-bit mantissa, ~5e-4 rel) for mma.sync.aligned.m16n8k8.tf32
+// while accumulators and recurrent state S remain FP32 (non-positive exponents, overflow-free).
 // Launch: grid = dim3(32 / TP, 4), block = 128 (4 warps)
 // =============================================================================
 static __device__ __forceinline__ uint32_t gdn_f32_to_tf32(float x) {
@@ -3235,7 +3236,7 @@ static __global__ void k_phb_doorbell_wait_reduce_f16(
     }
 }
 
-// Opt-in FP32 batched PHB AllReduce kernels (SILEX_F32_ALLREDUCE=1, T <= 128; matches T=1 FP32 precision).
+// Opt-in FP32 batched PHB AllReduce kernels (SILEX_F32_ALLREDUCE=1, T <= 1024; matches T=1 FP32 precision).
 static __global__ void k_phb_push_batch_f32_exact(
     const float* __restrict__ local_partial, // [T, 2048]
     half* __restrict__ mapped_buf_h,

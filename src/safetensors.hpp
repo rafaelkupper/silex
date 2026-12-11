@@ -225,7 +225,9 @@ struct SafetensorsShard {
             }
             return true;
         };
-        auto skip_value = [&](auto&& self) -> bool {
+        constexpr int kMaxJsonDepth = 64;
+        auto skip_value = [&](auto&& self, int depth) -> bool {
+            if (depth > kMaxJsonDepth) return false;
             skip_ws();
             if (pos >= hdr.size()) return false;
             char c = hdr[pos];
@@ -240,7 +242,7 @@ struct SafetensorsShard {
                     skip_ws();
                     if (pos >= hdr.size() || hdr[pos] != ':') return false;
                     ++pos;
-                    if (!self(self)) return false;
+                    if (!self(self, depth + 1)) return false;
                     skip_ws();
                     if (pos < hdr.size() && hdr[pos] == ',') { ++pos; continue; }
                     if (pos < hdr.size() && hdr[pos] == '}') { ++pos; return true; }
@@ -253,7 +255,7 @@ struct SafetensorsShard {
                 skip_ws();
                 if (pos < hdr.size() && hdr[pos] == ']') { ++pos; return true; }
                 while (pos < hdr.size()) {
-                    if (!self(self)) return false;
+                    if (!self(self, depth + 1)) return false;
                     skip_ws();
                     if (pos < hdr.size() && hdr[pos] == ',') { ++pos; continue; }
                     if (pos < hdr.size() && hdr[pos] == ']') { ++pos; return true; }
@@ -279,7 +281,7 @@ struct SafetensorsShard {
             if (pos >= hdr.size() || hdr[pos] != ':') { err = "safetensors header missing ':'"; return false; }
             ++pos;
             if (tname == "__metadata__") {
-                if (!skip_value(skip_value)) { err = "safetensors header malformed __metadata__"; return false; }
+                if (!skip_value(skip_value, 0)) { err = "safetensors header malformed __metadata__"; return false; }
             } else {
                 skip_ws();
                 if (pos >= hdr.size() || hdr[pos] != '{') { err = "safetensors tensor entry missing '{'"; return false; }
@@ -328,7 +330,7 @@ struct SafetensorsShard {
                         ++pos;
                         has_off = true;
                     } else {
-                        if (!skip_value(skip_value)) { err = "safetensors bad unknown field"; return false; }
+                        if (!skip_value(skip_value, 0)) { err = "safetensors bad unknown field"; return false; }
                     }
                     skip_ws();
                     if (pos < hdr.size() && hdr[pos] == ',') ++pos;
@@ -394,6 +396,14 @@ struct SafetensorsModel {
         weight_map.clear();
         dir_path.clear();
         is_single_file = false;
+    }
+
+    static bool is_safe_shard_filename(const std::string& fn) {
+        if (fn.empty() || fn == "." || fn == "..") return false;
+        if (fn.find('/') != std::string::npos || fn.find('\\') != std::string::npos) return false;
+        if (fn.find("..") != std::string::npos) return false;
+        if (fn.find('\0') != std::string::npos) return false;
+        return true;
     }
 
     static bool is_safetensors_path(const std::string& path) {
@@ -500,6 +510,10 @@ struct SafetensorsModel {
             if (pos >= js.size() || js[pos] != ':') { err = "index json missing ':'"; return false; }
             ++pos;
             if (!parse_str(v)) { err = "index json bad val in weight_map"; return false; }
+            if (!is_safe_shard_filename(v)) {
+                err = "index json unsafe shard filename: " + v;
+                return false;
+            }
             weight_map.emplace(std::move(k), std::move(v));
             skip_ws();
             if (pos < js.size() && js[pos] == ',') ++pos;
@@ -520,6 +534,10 @@ struct SafetensorsModel {
         auto wmit = weight_map.find(name);
         if (wmit == weight_map.end()) return nullptr;
         const std::string& fname = wmit->second;
+        if (!is_safe_shard_filename(fname)) {
+            err = "unsafe shard filename: " + fname;
+            return nullptr;
+        }
         auto sit = shards.find(fname);
         if (sit == shards.end()) {
             auto sh = std::make_unique<SafetensorsShard>();

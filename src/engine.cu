@@ -732,7 +732,7 @@ void Qwen4Engine::capture_graphs() {
         }
         capture_verify(16, s.graph_verify16, false);
 
-        // Capture Tensor-Core prefill chunk graph (T=512 default, T=256 if SILEX_F32_ALLREDUCE=1)
+        // Capture Tensor-Core prefill chunk graph (T=2048 default, T=1024 if SILEX_F32_ALLREDUCE=1)
         {
             const int prefill_chunk = silex_f32_allreduce() ? (kMaxPrefillT / 2) : kMaxPrefillT;
             cudaGraph_t graph = nullptr;
@@ -1723,7 +1723,7 @@ StepResult Qwen4Engine::prefill_tokens_with_vision(
 ) {
     StepResult res;
     int img_cursor = 0;
-    const int kPrefillChunk = silex_f32_allreduce() ? (kMaxPrefillT / 2) : kMaxPrefillT; // T=512 TC default (256 if F32 AR)
+    const int kPrefillChunk = silex_f32_allreduce() ? (kMaxPrefillT / 2) : kMaxPrefillT; // T=2048 TC default (1024 if F32 AR)
     for (int off = 0; off < n; off += kPrefillChunk) {
         int nb = std::min(kPrefillChunk, n - off);
         bool is_last = (off + nb == n);

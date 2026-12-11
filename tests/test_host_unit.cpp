@@ -1041,6 +1041,56 @@ void test_nvfp4_fp8_safetensors_and_q6k_quant() {
     CHECK(unpack_st_rows_to_soa_q8_checked(tw, 0, 2, 32, q8_qs.data(), q8_d.data(), err), "BF16->Q8_0 SOA");
     CHECK_NEAR(float(q8_qs[0]) * fp16_bits_to_f32(q8_d[0]), -4.0f, 0.05f, "BF16->Q8_0 dequant elem 0");
     st.close();
+
+    // 5. Corrupt safetensors & safety rejection tests (matching GGUF hardening!)
+    auto write_raw_st = [](const std::string& p, uint64_t hlen, const std::string& hdr_str, size_t payload_bytes) {
+        std::ofstream f(p, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(&hlen), 8);
+        f.write(hdr_str.data(), std::streamsize(hdr_str.size()));
+        if (payload_bytes > 0) {
+            std::vector<uint8_t> zeros(payload_bytes, 0);
+            f.write(reinterpret_cast<const char*>(zeros.data()), std::streamsize(payload_bytes));
+        }
+    };
+    {
+        // 5a. Truncated (< 8 bytes)
+        const std::string p_trunc = st_dir + "/trunc.safetensors";
+        { std::ofstream f(p_trunc, std::ios::binary); f.write("abc", 3); }
+        SafetensorsShard sh;
+        CHECK(!sh.open(p_trunc, err), "reject truncated < 8B safetensors");
+
+        // 5b. Absurd header length
+        const std::string p_big = st_dir + "/bighdr.safetensors";
+        write_raw_st(p_big, 999999999ULL, "{}", 0);
+        CHECK(!sh.open(p_big, err), "reject absurd header length safetensors");
+
+        // 5c. Out-of-bounds data_offsets
+        const std::string p_oob = st_dir + "/oob.safetensors";
+        std::string hdr_oob = "{\"w\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,9999]}}";
+        write_raw_st(p_oob, hdr_oob.size(), hdr_oob, 16);
+        CHECK(!sh.open(p_oob, err), "reject out-of-range data_offsets");
+
+        // 5d. Excessively nested JSON in __metadata__ (> kMaxJsonDepth=64)
+        const std::string p_deep = st_dir + "/deep.safetensors";
+        std::string deep_val;
+        for (int i = 0; i < 80; ++i) deep_val += "[";
+        deep_val += "1";
+        for (int i = 0; i < 80; ++i) deep_val += "]";
+        std::string hdr_deep = "{\"__metadata__\":" + deep_val + "}";
+        write_raw_st(p_deep, hdr_deep.size(), hdr_deep, 0);
+        CHECK(!sh.open(p_deep, err), "reject deeply nested JSON > depth limit");
+
+        // 5e. Path-traversal shard filename in model.safetensors.index.json
+        const std::string trav_dir = st_dir + "/trav";
+        std::filesystem::create_directories(trav_dir, ec);
+        for (const char* bad_shard : {"../etc/passwd", "/etc/passwd", "sub/model.safetensors", "..", ""}) {
+            std::ofstream idxf(trav_dir + "/model.safetensors.index.json");
+            idxf << "{\"weight_map\":{\"w\":\"" << bad_shard << "\"}}\n";
+            idxf.close();
+            SafetensorsModel sm;
+            CHECK(!sm.open(trav_dir, err), "reject unsafe shard filename in index json");
+        }
+    }
     std::filesystem::remove_all(st_dir, ec);
 
     std::printf("[PASS] test_nvfp4_fp8_safetensors_and_q6k_quant\n");

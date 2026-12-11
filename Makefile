@@ -35,14 +35,14 @@ $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
 CORE_SRCS := src/engine.cu src/model.cu src/dflash2.cu src/loop_adapter.cu src/gguf.cpp
-CORE_HDRS := src/engine.hpp src/model.hpp src/model_arena.cuh src/model_common.hpp src/daemon_common.hpp \
+CORE_HDRS := src/engine.hpp src/model.hpp src/model_arena.cuh src/model_common.hpp src/model_safetensors.cuh src/daemon_common.hpp \
              src/dflash2.hpp src/loop_adapter.hpp \
              src/kernels_q8.cuh src/kernels_layers.cuh src/kernels_batch.cuh \
-             src/kernels_ragged.cuh src/kernels_tc.cuh src/kv_cache.cuh \
-             src/quant_host.hpp src/quant_soa.cuh src/comm_pcie.cuh \
-             src/gguf.hpp src/sampler.hpp src/spec_driver.hpp src/spec_policy.hpp src/suffix_drafter.hpp
+             src/kernels_ragged.cuh src/kernels_tc.cuh src/kernels_q4_1_tc.cuh src/kv_cache.cuh \
+             src/quant_host.hpp src/quant_soa.cuh src/quant_nvfp4.cuh src/comm_pcie.cuh \
+             src/gguf.hpp src/safetensors.hpp src/sampler.hpp src/spec_driver.hpp src/spec_policy.hpp src/suffix_drafter.hpp
 
-$(BUILD_DIR)/test_host_unit: tests/test_host_unit.cpp src/gguf.cpp src/gguf.hpp src/quant_host.hpp src/model_common.hpp src/sampler.hpp src/spec_driver.hpp src/spec_policy.hpp src/suffix_drafter.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/test_host_unit: tests/test_host_unit.cpp src/gguf.cpp src/gguf.hpp src/safetensors.hpp src/quant_host.hpp src/model_common.hpp src/sampler.hpp src/spec_driver.hpp src/spec_policy.hpp src/suffix_drafter.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -o $@ tests/test_host_unit.cpp src/gguf.cpp
 
 $(BUILD_DIR)/test_scheduler_unit: tests/test_scheduler_unit.cpp src/daemon_common.hpp src/sampler.hpp src/spec_policy.hpp $(GIT_STAMP) | $(BUILD_DIR)
@@ -78,12 +78,13 @@ $(BUILD_DIR)/silex-daemon: src/server_daemon.cu $(CORE_SRCS) $(CORE_HDRS) $(GIT_
 	$(NVCC) $(NVCCFLAGS) -o $@ src/server_daemon.cu $(CORE_SRCS) -lpthread
 
 CORE_1GPU_SRCS := src/engine_1gpu.cu src/model.cu src/dflash2.cu src/gguf.cpp
-CORE_1GPU_HDRS := src/engine_1gpu.hpp src/model_arena.cuh src/model_common.hpp src/daemon_common.hpp \
-                  src/quant_host.hpp src/quant_soa.cuh src/dflash2.hpp \
+CORE_1GPU_HDRS := src/engine_1gpu.hpp src/model_arena.cuh src/model_common.hpp src/model_safetensors.cuh src/daemon_common.hpp \
+                  src/quant_host.hpp src/quant_soa.cuh src/quant_nvfp4.cuh src/dflash2.hpp \
                   src/kernels_q8.cuh src/kernels_layers.cuh src/kernels_batch.cuh src/kernels_ragged.cuh \
-                  src/kv_cache.cuh src/gguf.hpp src/sampler.hpp src/spec_driver.hpp src/spec_policy.hpp src/suffix_drafter.hpp
+                  src/kernels_tc.cuh src/kernels_q4_1_tc.cuh src/kv_cache.cuh src/gguf.hpp src/safetensors.hpp \
+                  src/sampler.hpp src/spec_driver.hpp src/spec_policy.hpp src/suffix_drafter.hpp
 
-$(BUILD_DIR)/test_gpu_sampler_verify: tests/test_gpu_sampler_verify.cu src/kernels_batch.cuh src/kv_cache.cuh src/quant_host.hpp src/quant_soa.cuh src/sampler.hpp $(GIT_STAMP) | $(BUILD_DIR)
+$(BUILD_DIR)/test_gpu_sampler_verify: tests/test_gpu_sampler_verify.cu src/kernels_batch.cuh src/kernels_tc.cuh src/kernels_q4_1_tc.cuh src/kv_cache.cuh src/quant_host.hpp src/quant_soa.cuh src/quant_nvfp4.cuh src/safetensors.hpp src/sampler.hpp $(GIT_STAMP) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -o $@ tests/test_gpu_sampler_verify.cu
 
 $(BUILD_DIR)/test_m5_1gpu: tests/test_m5_1gpu.cu tests/sparse_parity_common.hpp $(CORE_1GPU_SRCS) $(CORE_1GPU_HDRS) $(GIT_STAMP) | $(BUILD_DIR)

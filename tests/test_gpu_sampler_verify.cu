@@ -1,7 +1,11 @@
 #include "kernels_batch.cuh"
+#include "kernels_q4_1_tc.cuh"
+#include "kernels_tc.cuh"
 #include "kv_cache.cuh"
 #include "quant_host.hpp"
+#include "quant_nvfp4.cuh"
 #include "quant_soa.cuh"
+#include "safetensors.hpp"
 #include "sampler.hpp"
 
 #include <algorithm>
@@ -587,6 +591,486 @@ void test_prefill_vs_decode_top512_selection() {
                 mismatches_fixed, mismatches_ragged, (SEQ - 2052) * kIdxTopBlocks, mismatches_old);
 }
 
+// =============================================================================
+// Direct Kernel Test 5: Chunkwise WY TF32 GDN Prefill vs FP32 Recurrent GDN
+// Measures state & output error growth at T = 2048, 8192, and 32768 tokens!
+// =============================================================================
+void test_gdn_chunkwise_wy_tf32_vs_fp32_recurrent() {
+    constexpr int kChunk = 2048;
+    constexpr int kMaxT  = 32768;
+    constexpr int kQkv   = 8192;
+    constexpr int kIn    = 12352;
+    constexpr int kOut   = 4096;
+    constexpr int kStateElems = 32 * 128 * 128; // 524,288 floats
+
+    CUDA_OK(cudaFuncSetAttribute(
+        k_gdn_chunkwise_wy_prefill<1>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100));
+
+    FastRng rng(20261211ULL);
+    std::vector<float> h_a(32), h_dt(32);
+    for (int h = 0; h < 32; ++h) {
+        // Realistic Qwen4 GDN decay spectrum: mix of fast (0.5..2.0) and slow (0.01..0.2) heads
+        h_a[h]  = -0.015f * std::pow(1.18f, float(h));
+        h_dt[h] = -2.2f + 0.08f * float(h % 16);
+    }
+
+    std::vector<float> h_qkv(size_t(kChunk) * kQkv);
+    std::vector<float> h_in(size_t(kChunk) * kIn, 0.0f);
+
+    float *d_qkv = nullptr, *d_in = nullptr, *d_a = nullptr, *d_dt = nullptr;
+    float *d_s_fp32 = nullptr, *d_s_tf32 = nullptr;
+    float *d_o_fp32 = nullptr, *d_o_tf32 = nullptr;
+    CUDA_OK(cudaMalloc(&d_qkv,    size_t(kChunk) * kQkv * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_in,     size_t(kChunk) * kIn  * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_a,      32 * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_dt,     32 * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_s_fp32, size_t(kStateElems) * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_s_tf32, size_t(kStateElems) * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_o_fp32, size_t(kChunk) * kOut * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_o_tf32, size_t(kChunk) * kOut * sizeof(float)));
+    CUDA_OK(cudaMemcpy(d_a,  h_a.data(),  32 * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_dt, h_dt.data(), 32 * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemset(d_s_fp32, 0, size_t(kStateElems) * sizeof(float)));
+    CUDA_OK(cudaMemset(d_s_tf32, 0, size_t(kStateElems) * sizeof(float)));
+
+    std::vector<float> h_s_ref(kStateElems), h_s_wy(kStateElems);
+    std::vector<float> h_o_ref(size_t(kChunk) * kOut), h_o_wy(size_t(kChunk) * kOut);
+
+    auto measure_vec = [](const std::vector<float>& a, const std::vector<float>& b,
+                          double& rel_l2, double& cos_sim, double& max_abs) {
+        double dot = 0.0, na = 0.0, nb = 0.0, d2 = 0.0;
+        max_abs = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            double va = double(a[i]), vb = double(b[i]);
+            double diff = va - vb;
+            dot += va * vb;
+            na  += va * va;
+            nb  += vb * vb;
+            d2  += diff * diff;
+            if (std::fabs(diff) > max_abs) max_abs = std::fabs(diff);
+        }
+        rel_l2  = std::sqrt(d2 / std::max(1e-30, na));
+        cos_sim = dot / std::sqrt(std::max(1e-30, na * nb));
+    };
+
+    for (int done = 0; done < kMaxT; done += kChunk) {
+        // Generate realistic unit-normed Q, K (per 128-dim head), V ~ N(0, 0.25), alpha/beta
+        for (int t = 0; t < kChunk; ++t) {
+            float* qr = h_qkv.data() + size_t(t) * kQkv;
+            float* ir = h_in.data()  + size_t(t) * kIn;
+            for (int h = 0; h < 16; ++h) {
+                float qn = 0.0f, kn = 0.0f;
+                for (int d = 0; d < 128; ++d) {
+                    float qv = (rng.uniform() - 0.5f) * 2.0f;
+                    float kv = (rng.uniform() - 0.5f) * 2.0f;
+                    qr[h * 128 + d]        = qv;
+                    qr[2048 + h * 128 + d] = kv;
+                    qn += qv * qv;
+                    kn += kv * kv;
+                }
+                float iq = 1.0f / std::sqrt(qn + 1e-6f);
+                float ik = 1.0f / std::sqrt(kn + 1e-6f);
+                for (int d = 0; d < 128; ++d) {
+                    qr[h * 128 + d]        *= iq;
+                    qr[2048 + h * 128 + d] *= ik;
+                }
+            }
+            for (int i = 4096; i < 8192; ++i) qr[i] = (rng.uniform() - 0.5f) * 0.5f;
+            for (int h = 0; h < 32; ++h) {
+                ir[12288 + h]      = (rng.uniform() - 0.5f) * 1.5f; // alpha raw
+                ir[12288 + 32 + h] = -1.5f + rng.uniform() * 2.0f;  // beta raw -> sigmoid ~0.18..0.62
+            }
+        }
+        CUDA_OK(cudaMemcpy(d_qkv, h_qkv.data(), size_t(kChunk) * kQkv * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(d_in,  h_in.data(),  size_t(kChunk) * kIn  * sizeof(float), cudaMemcpyHostToDevice));
+
+        k_gdn_recurrent_prefill_batch<1><<<dim3(32, 16), dim3(32, 8)>>>(
+            d_qkv, d_in, d_a, d_dt, d_s_fp32, d_o_fp32, kChunk, /*write_state=*/true);
+        k_gdn_chunkwise_wy_prefill<1><<<dim3(32, 4), 128>>>(
+            d_qkv, d_in, d_a, d_dt, d_s_tf32, d_o_tf32, kChunk, /*write_state=*/true);
+        CUDA_OK(cudaDeviceSynchronize());
+
+        const int cur_T = done + kChunk;
+        if (cur_T == 2048 || cur_T == 8192 || cur_T == 32768) {
+            CUDA_OK(cudaMemcpy(h_s_ref.data(), d_s_fp32, size_t(kStateElems) * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_OK(cudaMemcpy(h_s_wy.data(),  d_s_tf32, size_t(kStateElems) * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_OK(cudaMemcpy(h_o_ref.data(), d_o_fp32, size_t(kChunk) * kOut * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_OK(cudaMemcpy(h_o_wy.data(),  d_o_tf32, size_t(kChunk) * kOut * sizeof(float), cudaMemcpyDeviceToHost));
+
+            double s_rel = 0, s_cos = 0, s_max = 0;
+            double o_rel = 0, o_cos = 0, o_max = 0;
+            measure_vec(h_s_ref, h_s_wy, s_rel, s_cos, s_max);
+            measure_vec(h_o_ref, h_o_wy, o_rel, o_cos, o_max);
+            std::printf("       GDN TF32-WY vs FP32 @ T=%5d | state_rel_l2=%.6f state_cos=%.7f state_max=%.6f | out_rel_l2=%.6f out_cos=%.7f out_max=%.6f\n",
+                        cur_T, s_rel, s_cos, s_max, o_rel, o_cos, o_max);
+            CHECK(s_rel < 5e-3, "GDN TF32 WY state rel L2 < 5e-3 vs FP32 recurrent");
+            CHECK(s_cos > 0.99999, "GDN TF32 WY state cosine > 0.99999");
+            CHECK(o_rel < 5e-3, "GDN TF32 WY output rel L2 < 5e-3 vs FP32 recurrent");
+            CHECK(o_cos > 0.99999, "GDN TF32 WY output cosine > 0.99999");
+        }
+    }
+
+    cudaFree(d_qkv); cudaFree(d_in); cudaFree(d_a); cudaFree(d_dt);
+    cudaFree(d_s_fp32); cudaFree(d_s_tf32); cudaFree(d_o_fp32); cudaFree(d_o_tf32);
+    std::printf("[PASS] test_gdn_chunkwise_wy_tf32_vs_fp32_recurrent\n");
+}
+
+// =============================================================================
+// Direct Kernel Test 6: NVFP4 (MatNVFP4_SOA) hw16 Gate+Up, HW16 Down, and INT8 TC Prefill vs CPU
+// =============================================================================
+void test_nvfp4_gpu_kernels_vs_cpu() {
+    constexpr int E = 2;
+    constexpr int T = 6;   // verify batch for hw16 & HW16 Down
+    constexpr int TP = 32; // prefill batch for INT8 TC MoE
+    FastRng rng(777888ULL);
+
+    // Build E experts of NVFP4 Gate+Up [512, 2048] each & Down [2048, 512] each
+    std::vector<uint8_t> raw_g_w(size_t(E) * 512 * 1024), raw_u_w(size_t(E) * 512 * 1024);
+    std::vector<uint8_t> raw_g_s(size_t(E) * 512 * 128),  raw_u_s(size_t(E) * 512 * 128);
+    std::vector<uint8_t> raw_d_w(size_t(E) * 2048 * 256), raw_d_s(size_t(E) * 2048 * 32);
+    std::vector<float>   s2_gu(E * 2), s2_dn(E);
+
+    auto rand_fp8_scale = [&]() -> uint8_t {
+        // Valid non-NaN positive/negative E4M3 scales in ~[0.125, 2.0]
+        static constexpr uint8_t kValid[] = {0x28, 0x2C, 0x30, 0x34, 0x38, 0x3C, 0x40, 0xB0, 0xB8};
+        return kValid[rng.next_u64() % (sizeof(kValid) / sizeof(kValid[0]))];
+    };
+    for (auto& b : raw_g_w) b = uint8_t(rng.next_u64() & 0xFFu);
+    for (auto& b : raw_u_w) b = uint8_t(rng.next_u64() & 0xFFu);
+    for (auto& b : raw_d_w) b = uint8_t(rng.next_u64() & 0xFFu);
+    for (auto& b : raw_g_s) b = rand_fp8_scale();
+    for (auto& b : raw_u_s) b = rand_fp8_scale();
+    for (auto& b : raw_d_s) b = rand_fp8_scale();
+    for (int e = 0; e < E; ++e) {
+        s2_gu[e * 2 + 0] = 0.05f + 0.02f * float(e);
+        s2_gu[e * 2 + 1] = 0.06f + 0.02f * float(e);
+        s2_dn[e]         = 0.04f + 0.01f * float(e);
+    }
+
+    // Pack to MatNVFP4_SOA
+    std::vector<uint8_t>  gu_qs(size_t(E) * 1024 * 1024), dn_qs(size_t(E) * 2048 * 256);
+    std::vector<uint16_t> gu_ds(size_t(E) * 1024 * 64),   dn_ds(size_t(E) * 2048 * 16);
+    std::vector<float>    gu_s2_half(E * 2), dn_s2_half(E);
+    for (int e = 0; e < E; ++e) {
+        gu_s2_half[e * 2 + 0] = 0.5f * s2_gu[e * 2 + 0];
+        gu_s2_half[e * 2 + 1] = 0.5f * s2_gu[e * 2 + 1];
+        dn_s2_half[e]         = 0.5f * s2_dn[e];
+        for (int r = 0; r < 512; ++r) {
+            pack_nvfp4_row_prmt(
+                raw_g_w.data() + (size_t(e) * 512 + r) * 1024,
+                raw_g_s.data() + (size_t(e) * 512 + r) * 128,
+                2048,
+                gu_qs.data() + (size_t(e) * 1024 + r * 2 + 0) * 1024,
+                gu_ds.data() + (size_t(e) * 1024 + r * 2 + 0) * 64);
+            pack_nvfp4_row_prmt(
+                raw_u_w.data() + (size_t(e) * 512 + r) * 1024,
+                raw_u_s.data() + (size_t(e) * 512 + r) * 128,
+                2048,
+                gu_qs.data() + (size_t(e) * 1024 + r * 2 + 1) * 1024,
+                gu_ds.data() + (size_t(e) * 1024 + r * 2 + 1) * 64);
+        }
+        for (int r = 0; r < 2048; ++r) {
+            pack_nvfp4_row_prmt(
+                raw_d_w.data() + (size_t(e) * 2048 + r) * 256,
+                raw_d_s.data() + (size_t(e) * 2048 + r) * 32,
+                512,
+                dn_qs.data() + (size_t(e) * 2048 + r) * 256,
+                dn_ds.data() + (size_t(e) * 2048 + r) * 16);
+        }
+    }
+
+    // Synthetic Q8_1 activations for TP tokens
+    std::vector<int8_t> h_xqs(size_t(TP) * 2048);
+    std::vector<float>  h_xd(size_t(TP) * 64);
+    for (int t = 0; t < TP; ++t) {
+        for (int b = 0; b < 64; ++b) {
+            h_xd[t * 64 + b] = 0.008f + 0.004f * rng.uniform();
+            for (int j = 0; j < 32; ++j) h_xqs[t * 2048 + b * 32 + j] = int8_t(int(rng.next_u64() % 255) - 127);
+        }
+    }
+
+    // Upload NVFP4 matrices & activations
+    uint8_t *d_gu_qs = nullptr, *d_dn_qs = nullptr;
+    uint16_t *d_gu_ds = nullptr, *d_dn_ds = nullptr;
+    float *d_gu_s2 = nullptr, *d_dn_s2 = nullptr;
+    int8_t *d_xqs = nullptr, *d_pqs = nullptr;
+    float *d_xd = nullptr, *d_pd = nullptr, *d_ps = nullptr, *d_phid = nullptr, *d_pout = nullptr;
+    int32_t *d_ue = nullptr, *d_uoff = nullptr, *d_nu = nullptr, *d_ptok = nullptr;
+    int32_t *d_te = nullptr, *d_tp0 = nullptr, *d_tnt = nullptr, *d_nt = nullptr;
+
+    CUDA_OK(cudaMalloc(&d_gu_qs, gu_qs.size()));
+    CUDA_OK(cudaMalloc(&d_gu_ds, gu_ds.size() * sizeof(uint16_t)));
+    CUDA_OK(cudaMalloc(&d_gu_s2, gu_s2_half.size() * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_dn_qs, dn_qs.size()));
+    CUDA_OK(cudaMalloc(&d_dn_ds, dn_ds.size() * sizeof(uint16_t)));
+    CUDA_OK(cudaMalloc(&d_dn_s2, dn_s2_half.size() * sizeof(float)));
+    CUDA_OK(cudaMemcpy(d_gu_qs, gu_qs.data(), gu_qs.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_gu_ds, gu_ds.data(), gu_ds.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_gu_s2, gu_s2_half.data(), gu_s2_half.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_dn_qs, dn_qs.data(), dn_qs.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_dn_ds, dn_ds.data(), dn_ds.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_dn_s2, dn_s2_half.data(), dn_s2_half.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    MatNVFP4_SOA m_gu{d_gu_qs, d_gu_ds, d_gu_s2, E * 1024, 2048};
+    MatNVFP4_SOA m_dn{d_dn_qs, d_dn_ds, d_dn_s2, E * 2048, 512};
+
+    CUDA_OK(cudaMalloc(&d_xqs, h_xqs.size()));
+    CUDA_OK(cudaMalloc(&d_xd,  h_xd.size() * sizeof(float)));
+    CUDA_OK(cudaMemcpy(d_xqs, h_xqs.data(), h_xqs.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_xd,  h_xd.data(),  h_xd.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    CUDA_OK(cudaMalloc(&d_pqs,  size_t(TP) * 512));
+    CUDA_OK(cudaMalloc(&d_pd,   size_t(TP) * 16 * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_ps,   size_t(TP) * 16 * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_phid, size_t(TP) * 512 * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_pout, size_t(TP) * 2048 * sizeof(float)));
+
+    // Part A: hw16 Gate+Up (p0..p1: expert 0 gets 1 token [fast path], expert 1 gets 5 tokens [multi-tok path]) + HW16 Down!
+    std::vector<int32_t> h_ue = {0, 1}, h_uoff = {0, 1, T}, h_ptok = {0, 1, 2, 3, 4, 5};
+    int32_t h_nu = 2;
+    CUDA_OK(cudaMalloc(&d_ue, 2 * sizeof(int32_t)));
+    CUDA_OK(cudaMalloc(&d_uoff, 3 * sizeof(int32_t)));
+    CUDA_OK(cudaMalloc(&d_nu, sizeof(int32_t)));
+    CUDA_OK(cudaMalloc(&d_ptok, size_t(TP) * sizeof(int32_t)));
+    CUDA_OK(cudaMemcpy(d_ue,   h_ue.data(),   2 * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_uoff, h_uoff.data(), 3 * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_nu,   &h_nu,         sizeof(int32_t),     cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_ptok, h_ptok.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    k_moe_batch_gate_up_quant_nvfp4_hw16<<<dim3(16, 2), 512>>>(
+        m_gu, d_xqs, d_xd, d_ue, d_uoff, d_nu, d_ptok, d_pqs, d_pd, d_ps);
+    k_moe_batch_down_nvfp4_prmt<<<dim3(128, 2), 256>>>(
+        m_dn, d_pqs, d_pd, d_ue, d_uoff, d_nu, d_pout);
+    CUDA_OK(cudaDeviceSynchronize());
+
+    std::vector<int8_t> g_pqs(size_t(T) * 512);
+    std::vector<float>  g_pd(size_t(T) * 16), g_pout(size_t(T) * 2048);
+    CUDA_OK(cudaMemcpy(g_pqs.data(),  d_pqs,  g_pqs.size(), cudaMemcpyDeviceToHost));
+    CUDA_OK(cudaMemcpy(g_pd.data(),   d_pd,   g_pd.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_OK(cudaMemcpy(g_pout.data(), d_pout, g_pout.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+    // CPU reference check for hw16 Gate+Up (via dequantized pair_hid) and HW16 Down!
+    std::vector<float> w_row(2048), w_row2(2048);
+    double max_gu_qstep = 0.0, max_dn_err = 0.0;
+    for (int p = 0; p < T; ++p) {
+        int e = (p == 0) ? 0 : 1;
+        int tk = h_ptok[p];
+        // Verify Gate+Up -> SiLU*Up against CPU
+        for (int r = 0; r < 512; ++r) {
+            dequant_nvfp4_row_f32(raw_g_w.data() + (size_t(e) * 512 + r) * 1024,
+                                  raw_g_s.data() + (size_t(e) * 512 + r) * 128, s2_gu[e * 2 + 0], 2048, w_row.data());
+            dequant_nvfp4_row_f32(raw_u_w.data() + (size_t(e) * 512 + r) * 1024,
+                                  raw_u_s.data() + (size_t(e) * 512 + r) * 128, s2_gu[e * 2 + 1], 2048, w_row2.data());
+            double gd = 0.0, ud = 0.0;
+            for (int c = 0; c < 2048; ++c) {
+                double xv = double(h_xqs[tk * 2048 + c]) * double(h_xd[tk * 64 + (c >> 5)]);
+                gd += double(w_row[c])  * xv;
+                ud += double(w_row2[c]) * xv;
+            }
+            double ref_h = (gd / (1.0 + std::exp(-gd))) * ud;
+            double gpu_h = double(g_pqs[p * 512 + r]) * double(g_pd[p * 16 + (r >> 5)]);
+            // Quantization step size is d = amax / 127; check error within 0.65 quantization steps + 1e-4
+            double dstep = double(g_pd[p * 16 + (r >> 5)]);
+            double err_h = std::fabs(gpu_h - ref_h);
+            double qstep = (dstep > 1e-9) ? (err_h / dstep) : 0.0;
+            if (qstep > max_gu_qstep) max_gu_qstep = qstep;
+            CHECK(err_h <= 0.65 * dstep + 1e-4, "NVFP4 hw16 Gate+Up matches CPU within 0.65 Q8_1 quantization step");
+        }
+        // Verify HW16 Down against CPU using the exact Q8_1 hidden activations
+        for (int r = 0; r < 2048; r += 31) {
+            dequant_nvfp4_row_f32(raw_d_w.data() + (size_t(e) * 2048 + r) * 256,
+                                  raw_d_s.data() + (size_t(e) * 2048 + r) * 32, s2_dn[e], 512, w_row.data());
+            double ref_o = 0.0;
+            for (int c = 0; c < 512; ++c) {
+                ref_o += double(w_row[c]) * double(g_pqs[p * 512 + c]) * double(g_pd[p * 16 + (c >> 5)]);
+            }
+            double err_o = std::fabs(double(g_pout[p * 2048 + r]) - ref_o);
+            if (err_o > max_dn_err) max_dn_err = err_o;
+            CHECK(err_o < 5e-4 * (1.0 + std::fabs(ref_o)), "NVFP4 HW16 Down matches CPU within 5e-4 rel");
+        }
+    }
+
+    // Part B: SM86 INT8 Tensor-Core NVFP4 Prefill Gate+Up & Down vs CPU!
+    std::vector<int32_t> h_ptok_tc(TP);
+    std::iota(h_ptok_tc.begin(), h_ptok_tc.end(), 0);
+    int32_t h_te = 0, h_tp0 = 0, h_tnt = TP, h_nt = 1;
+    CUDA_OK(cudaMalloc(&d_te,  sizeof(int32_t)));
+    CUDA_OK(cudaMalloc(&d_tp0, sizeof(int32_t)));
+    CUDA_OK(cudaMalloc(&d_tnt, sizeof(int32_t)));
+    CUDA_OK(cudaMalloc(&d_nt,  sizeof(int32_t)));
+    CUDA_OK(cudaMemcpy(d_ptok, h_ptok_tc.data(), TP * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_te,  &h_te,  sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_tp0, &h_tp0, sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_tnt, &h_tnt, sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_nt,  &h_nt,  sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    k_moe_prefill_tc_gate_up_nvfp4<<<dim3(512 / 32, 1), 256>>>(
+        m_gu, d_xqs, d_xd, d_te, d_tp0, d_tnt, d_nt, d_ptok, d_phid);
+    CUDA_OK(cudaDeviceSynchronize());
+
+    std::vector<float> g_phid(size_t(TP) * 512);
+    CUDA_OK(cudaMemcpy(g_phid.data(), d_phid, g_phid.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+    double max_tc_gu = 0.0;
+    for (int t = 0; t < TP; t += 5) {
+        for (int r = 0; r < 512; r += 17) {
+            dequant_nvfp4_row_f32(raw_g_w.data() + size_t(r) * 1024, raw_g_s.data() + size_t(r) * 128, s2_gu[0], 2048, w_row.data());
+            dequant_nvfp4_row_f32(raw_u_w.data() + size_t(r) * 1024, raw_u_s.data() + size_t(r) * 128, s2_gu[1], 2048, w_row2.data());
+            double gd = 0.0, ud = 0.0;
+            for (int c = 0; c < 2048; ++c) {
+                double xv = double(h_xqs[t * 2048 + c]) * double(h_xd[t * 64 + (c >> 5)]);
+                gd += double(w_row[c])  * xv;
+                ud += double(w_row2[c]) * xv;
+            }
+            double ref_h = (gd / (1.0 + std::exp(-gd))) * ud;
+            double err_h = std::fabs(double(g_phid[t * 512 + r]) - ref_h);
+            if (err_h > max_tc_gu) max_tc_gu = err_h;
+            CHECK(err_h < 1e-3 * (1.0 + std::fabs(ref_h)), "NVFP4 TC prefill Gate+Up matches CPU within 1e-3 rel");
+        }
+    }
+
+    // Quantize phid -> Q8_1 on CPU & run TC Down
+    std::vector<int8_t> h_pqs_tc(size_t(TP) * 512);
+    std::vector<float>  h_pd_tc(size_t(TP) * 16);
+    for (int t = 0; t < TP; ++t) {
+        for (int b = 0; b < 16; ++b) {
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(g_phid[t * 512 + b * 32 + j]));
+            float sc = amax / 127.0f;
+            float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            h_pd_tc[t * 16 + b] = sc;
+            for (int j = 0; j < 32; ++j) {
+                h_pqs_tc[t * 512 + b * 32 + j] = int8_t(std::clamp(int(std::lrintf(g_phid[t * 512 + b * 32 + j] * inv)), -127, 127));
+            }
+        }
+    }
+    CUDA_OK(cudaMemcpy(d_pqs, h_pqs_tc.data(), h_pqs_tc.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_pd,  h_pd_tc.data(),  h_pd_tc.size() * sizeof(float), cudaMemcpyHostToDevice));
+    k_moe_prefill_tc_down_nvfp4<<<dim3(2048 / 64, 1), 256>>>(
+        m_dn, d_pqs, d_pd, d_te, d_tp0, d_tnt, d_nt, d_pout);
+    CUDA_OK(cudaDeviceSynchronize());
+
+    std::vector<float> g_pout_tc(size_t(TP) * 2048);
+    CUDA_OK(cudaMemcpy(g_pout_tc.data(), d_pout, g_pout_tc.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    double max_tc_dn = 0.0;
+    for (int t = 0; t < TP; t += 5) {
+        for (int r = 0; r < 2048; r += 31) {
+            dequant_nvfp4_row_f32(raw_d_w.data() + size_t(r) * 256, raw_d_s.data() + size_t(r) * 32, s2_dn[0], 512, w_row.data());
+            double ref_o = 0.0;
+            for (int c = 0; c < 512; ++c) {
+                ref_o += double(w_row[c]) * double(h_pqs_tc[t * 512 + c]) * double(h_pd_tc[t * 16 + (c >> 5)]);
+            }
+            double err_o = std::fabs(double(g_pout_tc[t * 2048 + r]) - ref_o);
+            if (err_o > max_tc_dn) max_tc_dn = err_o;
+            CHECK(err_o < 5e-4 * (1.0 + std::fabs(ref_o)), "NVFP4 TC prefill Down matches CPU within 5e-4 rel");
+        }
+    }
+
+    cudaFree(d_gu_qs); cudaFree(d_gu_ds); cudaFree(d_gu_s2);
+    cudaFree(d_dn_qs); cudaFree(d_dn_ds); cudaFree(d_dn_s2);
+    cudaFree(d_xqs); cudaFree(d_xd); cudaFree(d_pqs); cudaFree(d_pd); cudaFree(d_ps);
+    cudaFree(d_phid); cudaFree(d_pout); cudaFree(d_ue); cudaFree(d_uoff); cudaFree(d_nu); cudaFree(d_ptok);
+    cudaFree(d_te); cudaFree(d_tp0); cudaFree(d_tnt); cudaFree(d_nt);
+    std::printf("[PASS] test_nvfp4_gpu_kernels_vs_cpu (hw16_gu_max=%.3f qstep, hw16_dn_max=%.6f, tc_gu_max=%.6f, tc_dn_max=%.6f)\n",
+                max_gu_qstep, max_dn_err, max_tc_gu, max_tc_dn);
+}
+
+// =============================================================================
+// Direct Kernel Test 7: GPU MSE-Optimal MatQ4_1_MMA TC (splitk verify + prefill) vs FP32 Reference
+// =============================================================================
+void test_q4_1_mma_tc_vs_cpu() {
+    constexpr int N = 256;
+    constexpr int K = 2048;
+    constexpr int TV = 8;
+    constexpr int TP = 64;
+    FastRng rng(991122ULL);
+
+    std::vector<float> h_w(size_t(N) * K);
+    for (auto& v : h_w) v = (rng.uniform() - 0.5f) * 0.4f;
+
+    std::vector<int8_t> h_xqs(size_t(TP) * K);
+    std::vector<float>  h_xd(size_t(TP) * (K / 32)), h_xs(size_t(TP) * (K / 32));
+    for (int t = 0; t < TP; ++t) {
+        for (int b = 0; b < K / 32; ++b) {
+            float d = 0.01f + 0.005f * rng.uniform();
+            h_xd[t * (K / 32) + b] = d;
+            int sum_q = 0;
+            for (int j = 0; j < 32; ++j) {
+                int8_t q = int8_t(int(rng.next_u64() % 255) - 127);
+                h_xqs[t * K + b * 32 + j] = q;
+                sum_q += int(q);
+            }
+            h_xs[t * (K / 32) + b] = d * float(sum_q);
+        }
+    }
+
+    float *d_w = nullptr, *d_xd = nullptr, *d_xs = nullptr, *d_yv = nullptr, *d_yp = nullptr;
+    int8_t* d_xqs = nullptr;
+    uint4*  d_pair = nullptr;
+    half2*  d_dm = nullptr;
+    const size_t pair_n = size_t(N / 16) * (K / 64) * 32;
+    const size_t dm_n   = size_t(N / 16) * (K / 32) * 16;
+
+    CUDA_OK(cudaMalloc(&d_w,    h_w.size() * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_pair, pair_n * sizeof(uint4)));
+    CUDA_OK(cudaMalloc(&d_dm,   dm_n   * sizeof(half2)));
+    CUDA_OK(cudaMalloc(&d_xqs,  h_xqs.size()));
+    CUDA_OK(cudaMalloc(&d_xd,   h_xd.size() * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_xs,   h_xs.size() * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_yv,   size_t(TV) * N * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_yp,   size_t(TP) * N * sizeof(float)));
+
+    CUDA_OK(cudaMemcpy(d_w,   h_w.data(),   h_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_xqs, h_xqs.data(), h_xqs.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_xd,  h_xd.data(),  h_xd.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_xs,  h_xs.data(),  h_xs.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    MatQ4_1_MMA W41{d_pair, d_dm, N, K};
+    k_convert_f32_to_q4_1_mma_mse<<<dim3(N / 16, K / 64), 32>>>(d_w, W41, N, K, 0);
+    k_gemm_q4_1_tc_splitk<8, K, TV><<<N / 16, 8 * 32>>>(W41, d_xqs, d_xd, d_xs, d_yv, N);
+    k_gemm_q4_1_tc_prefill<K><<<dim3((N + 63) / 64, (TP + 63) / 64), 128>>>(W41, d_xqs, d_xd, d_xs, d_yp, N, TP);
+    CUDA_OK(cudaDeviceSynchronize());
+
+    std::vector<float> h_yv(size_t(TV) * N), h_yp(size_t(TP) * N);
+    CUDA_OK(cudaMemcpy(h_yv.data(), d_yv, h_yv.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_OK(cudaMemcpy(h_yp.data(), d_yp, h_yp.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+    // 1. Verify verify-vs-prefill kernel consistency on tokens 0..TV-1 (same quantized weights!)
+    double max_vp_diff = 0.0;
+    for (int t = 0; t < TV; ++t) {
+        for (int n = 0; n < N; ++n) {
+            double df = std::fabs(double(h_yv[t * N + n]) - double(h_yp[t * N + n]));
+            if (df > max_vp_diff) max_vp_diff = df;
+        }
+    }
+    CHECK(max_vp_diff < 5e-4, "Q4_1 splitk verify vs TC prefill agree within 5e-4");
+
+    // 2. Verify Q4_1 quantized GEMM cosine against unquantized FP32 weight GEMM
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (int t = 0; t < TP; t += 4) {
+        for (int n = 0; n < N; ++n) {
+            double ref = 0.0;
+            const float* wr = h_w.data() + size_t(n) * K;
+            for (int c = 0; c < K; ++c) {
+                ref += double(wr[c]) * double(h_xqs[t * K + c]) * double(h_xd[t * (K / 32) + (c >> 5)]);
+            }
+            double gv = double(h_yp[t * N + n]);
+            dot += ref * gv;
+            na  += ref * ref;
+            nb  += gv * gv;
+        }
+    }
+    double cos_sim = dot / std::sqrt(std::max(1e-30, na * nb));
+    CHECK(cos_sim > 0.996, "Q4_1 MMA TC GEMM cosine > 0.996 vs unquantized FP32 weights");
+
+    cudaFree(d_w); cudaFree(d_pair); cudaFree(d_dm);
+    cudaFree(d_xqs); cudaFree(d_xd); cudaFree(d_xs); cudaFree(d_yv); cudaFree(d_yp);
+    std::printf("[PASS] test_q4_1_mma_tc_vs_cpu (verify_vs_prefill_max_diff=%.6f, fp32_ref_cos=%.6f)\n",
+                max_vp_diff, cos_sim);
+}
+
 } // namespace
 
 int main() {
@@ -621,6 +1105,9 @@ int main() {
     test_sharded_2gpu_and_per_pos_inv_temp();
     test_q6k_soa_gpu_kernel_vs_cpu();
     test_prefill_vs_decode_top512_selection();
+    test_gdn_chunkwise_wy_tf32_vs_fp32_recurrent();
+    test_nvfp4_gpu_kernels_vs_cpu();
+    test_q4_1_mma_tc_vs_cpu();
     if (g_failures > 0) {
         std::fprintf(stderr, "\nFAILED: %d check(s) failed\n", g_failures);
         return 1;

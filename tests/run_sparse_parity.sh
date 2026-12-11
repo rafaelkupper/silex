@@ -12,6 +12,13 @@ cd "$REPO_ROOT"
 MODELS_DIR="${MODELS_DIR:-./models/Qwen4-35B-A3B}"
 TRUNK_Q8="${SILEX_TRUNK_Q8:-${MODELS_DIR}/qwen4-35b-a3b-Q8_0-trunk40.gguf}"
 TRUNK_IQ4="${SILEX_TRUNK_IQ4:-${MODELS_DIR}/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf}"
+if [[ -n "${SILEX_TRUNK_NVFP4:-}" ]]; then
+    TRUNK_NVFP4="$SILEX_TRUNK_NVFP4"
+elif [[ -d "${MODELS_DIR}/Qwen4-35B-A3B-NVFP4" ]]; then
+    TRUNK_NVFP4="${MODELS_DIR}/Qwen4-35B-A3B-NVFP4"
+else
+    TRUNK_NVFP4="$(dirname "$MODELS_DIR")/Qwen4-35B-A3B-NVFP4"
+fi
 PLE_PATH="${SILEX_PLE:-${MODELS_DIR}/Qwen4-35B-A3B-PLE-Q8_0.gguf}"
 GPU1_ID="${SILEX_GPU1_ID:-1}"
 if [[ "${SILEX_UPDATE_BENCHMARKS:-0}" == "1" ]]; then
@@ -97,6 +104,15 @@ run_case "1gpu_UD-IQ4_XS_f32_router=0" "$OUT_LOG" \
 run_case "1gpu_UD-IQ4_XS_f32_router=1" "$OUT_LOG" \
     env SILEX_F32_ROUTER=1 ./build/test_m5_1gpu --gpu-id "$GPU1_ID" --trunk "$TRUNK_IQ4" --ple "$PLE_PATH" \
         --sparse-parity --sp-prompt "$P_CPP" --sp-prompt "$P_PROSE" --sp-prompt "$P_PY"
+
+if [[ -d "$TRUNK_NVFP4" ]]; then
+    run_case "2gpu_NVFP4_f32_router=0" "$OUT_LOG" \
+        env SILEX_F32_ROUTER=0 ./build/test_m3_longctx --sparse-parity "$TRUNK_NVFP4" "$PLE_PATH" \
+            --prompt-file "$P_CPP" --prompt-file "$P_PROSE" --prompt-file "$P_PY"
+    run_case "1gpu_NVFP4_f32_router=0" "$OUT_LOG" \
+        env SILEX_F32_ROUTER=0 ./build/test_m5_1gpu --gpu-id "$GPU1_ID" --trunk "$TRUNK_NVFP4" --ple "$PLE_PATH" \
+            --sparse-parity --sp-prompt "$P_CPP" --sp-prompt "$P_PROSE" --sp-prompt "$P_PY"
+fi
 
 {
     echo ""

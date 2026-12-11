@@ -5,6 +5,7 @@ Tests:
   2. 256K (~245K) Needle-in-a-Haystack (3/3: 10% beginning, 50% middle, 90% end)
 Reports prefill tok/s, decode tok/s at 64K & 256K, clean free VRAM, and exact passkey recall!
 """
+import datetime
 import json
 import os
 import struct
@@ -70,24 +71,40 @@ def make_needle_prompt(target_tokens: int, depth_frac: float, passkey: str):
 
 os.makedirs("build/m3_prompts", exist_ok=True)
 CASES = [
-    ("64k_10pct",  64000,  0.10, "482917"),
-    ("64k_50pct",  64000,  0.50, "739104"),
-    ("64k_90pct",  64000,  0.90, "615283"),
-    ("256k_10pct", 245000, 0.10, "904721"),
-    ("256k_50pct", 245000, 0.50, "318659"),
-    ("256k_90pct", 245000, 0.90, "527490"),
+    ("64k_10pct",   64000,  0.10, "482917"),
+    ("64k_50pct",   64000,  0.50, "739104"),
+    ("64k_90pct",   64000,  0.90, "615283"),
+    ("128k_10pct", 128000,  0.10, "841392"),
+    ("128k_50pct", 128000,  0.50, "275648"),
+    ("128k_90pct", 128000,  0.90, "693105"),
+    ("256k_10pct", 245000,  0.10, "904721"),
+    ("256k_50pct", 245000,  0.50, "318659"),
+    ("256k_90pct", 245000,  0.90, "527490"),
 ]
 
-# Optional subset filter from argv (e.g. "64k" or "256k" or "all")
+# Optional subset filter from argv (e.g. "64k", "128k", "256k", or "all")
 mode = sys.argv[1] if len(sys.argv) > 1 else "all"
 if mode == "64k":
     CASES = [c for c in CASES if c[0].startswith("64k")]
     max_seq = 65536
+elif mode == "128k":
+    CASES = [c for c in CASES if c[0].startswith("128k")]
+    max_seq = 131072
 elif mode == "256k":
     CASES = [c for c in CASES if c[0].startswith("256k")]
     max_seq = 262144
 else:
     max_seq = 262144
+
+git_commit = "unknown"
+git_dirty = "1"
+try:
+    git_commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+    git_dirty = "1" if subprocess.check_output(["git", "status", "--porcelain"], stderr=subprocess.DEVNULL, text=True).strip() else "0"
+except Exception:
+    pass
+print(f"# Silex Needle-in-a-Haystack Verification | git_commit={git_commit} | git_dirty={git_dirty} | utc={datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}", flush=True)
+print(f"# trunk={os.path.basename(TRUNK_PATH)} | mode={mode} | max_seq={max_seq}", flush=True)
 
 stdin_lines = []
 expected = {}
@@ -112,6 +129,7 @@ proc.stdin.write("\n".join(stdin_lines) + "\n")
 proc.stdin.close()
 
 passed_64, total_64 = 0, 0
+passed_128, total_128 = 0, 0
 passed_256, total_256 = 0, 0
 for line in proc.stdout:
     line = line.rstrip("\n")
@@ -123,6 +141,8 @@ for line in proc.stdout:
         ok = expected[cid] in text
         if cid.startswith("64k"):
             total_64 += 1; passed_64 += int(ok)
+        elif cid.startswith("128k"):
+            total_128 += 1; passed_128 += int(ok)
         else:
             total_256 += 1; passed_256 += int(ok)
         prefix = line.split("| IDS:")[0]
@@ -134,5 +154,5 @@ stderr_out = proc.stderr.read()
 rc = proc.wait()
 if stderr_out:
     print("STDERR:", stderr_out, file=sys.stderr)
-print(f"\nSUMMARY: 64K={passed_64}/{total_64} | 256K={passed_256}/{total_256}", flush=True)
-sys.exit(0 if (rc == 0 and passed_64 == total_64 and passed_256 == total_256) else 1)
+print(f"\nSUMMARY: 64K={passed_64}/{total_64} | 128K={passed_128}/{total_128} | 256K={passed_256}/{total_256}", flush=True)
+sys.exit(0 if (rc == 0 and passed_64 == total_64 and passed_128 == total_128 and passed_256 == total_256) else 1)

@@ -237,14 +237,20 @@ def main():
             gen_tps.append(tps)
 
     git_commit = git_commit_arg or os.environ.get("GIT_COMMIT", "unknown")
+    git_dirty = None
     if git_commit == "unknown":
         try:
             git_commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
         except Exception:
             pass
+    try:
+        git_dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], stderr=subprocess.DEVNULL, text=True).strip())
+    except Exception:
+        pass
     report = {
         "_meta": {
             "git_commit": git_commit,
+            "git_dirty": git_dirty,
             "engine": engine_mode,
             "ingest": ingest_mode,
             "gpu_id": gpu_id if engine_mode == "1gpu" else "0,1",
