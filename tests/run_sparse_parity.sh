@@ -14,8 +14,13 @@ TRUNK_Q8="${SILEX_TRUNK_Q8:-${MODELS_DIR}/qwen4-35b-a3b-Q8_0-trunk40.gguf}"
 TRUNK_IQ4="${SILEX_TRUNK_IQ4:-${MODELS_DIR}/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf}"
 PLE_PATH="${SILEX_PLE:-${MODELS_DIR}/Qwen4-35B-A3B-PLE-Q8_0.gguf}"
 GPU1_ID="${SILEX_GPU1_ID:-1}"
-OUT_LOG="${SILEX_SPARSE_LOG:-benchmarks/real_sparse_parity.txt}"
-BISECT_LOG="${SILEX_BISECT_LOG:-benchmarks/layer_bisect.txt}"
+if [[ "${SILEX_UPDATE_BENCHMARKS:-0}" == "1" ]]; then
+    OUT_LOG="${SILEX_SPARSE_LOG:-benchmarks/real_sparse_parity.txt}"
+    BISECT_LOG="${SILEX_BISECT_LOG:-benchmarks/layer_bisect.txt}"
+else
+    OUT_LOG="${SILEX_SPARSE_LOG:-build/real_sparse_parity.txt}"
+    BISECT_LOG="${SILEX_BISECT_LOG:-build/layer_bisect.txt}"
+fi
 FIXTURE_DIR="${SILEX_FIXTURE_DIR:-tests/fixtures}"
 
 P_CPP="real_cpp_2560:${FIXTURE_DIR}/real_cpp_2560.bin"

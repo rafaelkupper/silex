@@ -4,15 +4,46 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test-cpu:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
       - name: Run host C++20 and Python server unit tests
-        run: make test-cpu
+        run: |
+          make test-cpu
+          make build/test_gguf_inspect
+
+      - name: Validate shell scripts, Python syntax, benchmark JSON, and frozen fixtures
+        run: |
+          bash -n tests/run_sparse_parity.sh
+          python3 -m py_compile server/*.py tests/*.py
+          python3 - <<'EOF'
+          import glob, hashlib, json, pathlib
+
+          for p in sorted(glob.glob("benchmarks/**/*.json", recursive=True)):
+              with open(p, "r", encoding="utf-8") as f:
+                  json.load(f)
+
+          expected = {
+              "tests/fixtures/real_cpp_2560.bin": "16dec7b89c8c6c9caa14f637d5d9b6c0f823f02e2013fdfbff5bc9a6f2d91a53",
+              "tests/fixtures/real_prose_2563.bin": "7a455867dc354fbc5cb4eb2fc665ae96dd8b73ee03687649ee05cb0235b7f299",
+              "tests/fixtures/real_python_2601.bin": "18a401ab1f7562288f9b1c73de02f3d4094b10592760d71089d11b6550709a83",
+          }
+          for path, want in expected.items():
+              got = hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+              assert got == want, f"{path}: expected {want}, got {got}"
+          print("Validated JSON artifacts and 3 frozen prompt fixtures.")
+          EOF
