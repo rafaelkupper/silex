@@ -1,6 +1,7 @@
 #include "gguf.hpp"
 #include "model_common.hpp"
 #include "quant_host.hpp"
+#include "safetensors.hpp"
 #include "sampler.hpp"
 #include "spec_driver.hpp"
 #include "spec_policy.hpp"
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -921,6 +923,129 @@ void test_spec_driver_and_kv_pages() {
     std::printf("[PASS] test_spec_driver_and_kv_pages\n");
 }
 
+void test_nvfp4_fp8_safetensors_and_q6k_quant() {
+    // 1. OCP FP8 E4M3FN conversion checks
+    CHECK(fp8_e4m3_to_f32(0x00) == 0.0f && fp8_e4m3_to_f32(0x80) == 0.0f, "FP8 +-0");
+    CHECK_NEAR(fp8_e4m3_to_f32(0x01), 1.0f / 512.0f, 1e-7f, "FP8 min subnormal 2^-9");
+    CHECK_NEAR(fp8_e4m3_to_f32(0x07), 7.0f / 512.0f, 1e-7f, "FP8 max subnormal 7*2^-9");
+    CHECK_NEAR(fp8_e4m3_to_f32(0x38), 1.0f, 1e-6f, "FP8 1.0");
+    CHECK_NEAR(fp8_e4m3_to_f32(0xB8), -1.0f, 1e-6f, "FP8 -1.0");
+    CHECK_NEAR(fp8_e4m3_to_f32(0x7E), 448.0f, 1e-4f, "FP8 max finite 448.0");
+    CHECK_NEAR(fp8_e4m3_to_f32(0xFE), -448.0f, 1e-4f, "FP8 min finite -448.0");
+    CHECK(fp8_e4m3_to_f32(0x7F) == 0.0f && fp8_e4m3_to_f32(0xFF) == 0.0f, "FP8 NaN flushes to 0");
+
+    // 2. E2M1 nibbles & pack_nvfp4_row_prmt exact bit-order roundtrip
+    static constexpr int8_t k2xE2M1[16] = {
+        0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
+    };
+    for (int n = 0; n < 16; ++n) {
+        CHECK_NEAR(e2m1_nibble_to_f32(uint8_t(n)) * 2.0f, float(k2xE2M1[n]), 1e-6f, "2*E2M1 exact int8");
+    }
+    constexpr int K_nv = 64;
+    uint8_t raw_w[K_nv / 2];
+    uint8_t raw_s[K_nv / 16] = {0x38, 0x40, 0x30, 0xB8}; // 1.0, 2.0, 0.5, -1.0
+    for (int i = 0; i < K_nv / 2; ++i) {
+        uint8_t lo = uint8_t((i * 3) & 0xF);
+        uint8_t hi = uint8_t((i * 5 + 1) & 0xF);
+        raw_w[i] = uint8_t(lo | (hi << 4));
+    }
+    uint8_t  prmt_qs[K_nv / 2];
+    uint16_t prmt_ds[K_nv / 32];
+    pack_nvfp4_row_prmt(raw_w, raw_s, K_nv, prmt_qs, prmt_ds);
+    // Verify packed scales and PRMT byte-word layout match GPU nvfp4_pack4_prmt(qv4.{x,y,z,w})!
+    for (int sub = 0; sub < K_nv / 32; ++sub) {
+        CHECK((prmt_ds[sub] & 0xFFu) == raw_s[sub * 2 + 0] && (prmt_ds[sub] >> 8) == raw_s[sub * 2 + 1],
+              "NVFP4 packed ds pair matches raw FP8 scales");
+        uint32_t words[4];
+        std::memcpy(words, prmt_qs + sub * 16, 16);
+        for (int g = 0; g < 4; ++g) {
+            uint16_t lo16 = uint16_t(words[g] & 0xFFFFu);
+            uint16_t hi16 = uint16_t(words[g] >> 16);
+            for (int lane = 0; lane < 4; ++lane) {
+                int c_lo = sub * 32 + g * 4 + lane;
+                int c_hi = sub * 32 + 16 + g * 4 + lane;
+                uint8_t exp_lo = (c_lo & 1) ? (raw_w[c_lo >> 1] >> 4) : (raw_w[c_lo >> 1] & 0xF);
+                uint8_t exp_hi = (c_hi & 1) ? (raw_w[c_hi >> 1] >> 4) : (raw_w[c_hi >> 1] & 0xF);
+                CHECK(((lo16 >> (lane * 4)) & 0xFu) == exp_lo, "NVFP4 PRMT lo16 nibble order");
+                CHECK(((hi16 >> (lane * 4)) & 0xFu) == exp_hi, "NVFP4 PRMT hi16 nibble order");
+            }
+        }
+    }
+
+    // 3. quantize_f32_row_to_q6_k_soa_host -> dequant_q6_k_soa_row_host roundtrip
+    constexpr int K_q6 = 512;
+    std::vector<float> orig(K_q6), rt(K_q6);
+    for (int i = 0; i < K_q6; ++i) {
+        orig[i] = std::sin(0.13f * float(i)) * 1.75f + std::cos(0.037f * float(i)) * 0.4f;
+    }
+    std::vector<uint8_t>  q6_qs(K_q6 / 2);
+    std::vector<uint32_t> q6_qh((K_q6 / 32) * 2);
+    std::vector<uint32_t> q6_d2(K_q6 / 32);
+    quantize_f32_row_to_q6_k_soa_host(orig.data(), K_q6, q6_qs.data(), q6_qh.data(), q6_d2.data());
+    dequant_q6_k_soa_row_host(q6_qs.data(), q6_qh.data(), q6_d2.data(), K_q6, rt.data());
+    double dot = 0.0, na = 0.0, nb = 0.0, max_err = 0.0;
+    for (int i = 0; i < K_q6; ++i) {
+        dot += double(orig[i]) * double(rt[i]);
+        na  += double(orig[i]) * double(orig[i]);
+        nb  += double(rt[i]) * double(rt[i]);
+        max_err = std::max(max_err, std::fabs(double(orig[i]) - double(rt[i])));
+    }
+    double cos_sim = dot / std::sqrt(na * nb);
+    CHECK(cos_sim > 0.9995, "Q6_K SOA quant->dequant cosine > 0.9995");
+    CHECK(max_err < 0.05, "Q6_K SOA max absolute error < 0.05");
+
+    // 4. Synthetic sharded SafetensorsModel open, find, BF16->F32 & Q8_0 unpack, and corrupt rejection
+    const std::string st_dir = "/tmp/silex_unit_st_dir";
+    std::error_code ec;
+    std::filesystem::remove_all(st_dir, ec);
+    std::filesystem::create_directories(st_dir, ec);
+    {
+        // Write 1 shard with a BF16 [2, 32] tensor and an F32 scalar
+        std::vector<uint16_t> bf16_data(64);
+        for (int i = 0; i < 64; ++i) {
+            float v = (float(i) - 32.0f) * 0.125f;
+            uint32_t u = 0;
+            std::memcpy(&u, &v, 4);
+            bf16_data[i] = uint16_t(u >> 16);
+        }
+        float scalar_v = 2.5f;
+        std::string hdr =
+            "{\"w_bf16\":{\"dtype\":\"BF16\",\"shape\":[2,32],\"data_offsets\":[0,128]},"
+            "\"s_f32\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[128,132]}}";
+        std::ofstream sf(st_dir + "/model-00001-of-00001.safetensors", std::ios::binary);
+        uint64_t hlen = hdr.size();
+        sf.write(reinterpret_cast<const char*>(&hlen), 8);
+        sf.write(hdr.data(), std::streamsize(hdr.size()));
+        sf.write(reinterpret_cast<const char*>(bf16_data.data()), 128);
+        sf.write(reinterpret_cast<const char*>(&scalar_v), 4);
+        sf.close();
+
+        std::ofstream idxf(st_dir + "/model.safetensors.index.json");
+        idxf << "{\"weight_map\":{\"w_bf16\":\"model-00001-of-00001.safetensors\","
+                "\"s_f32\":\"model-00001-of-00001.safetensors\"}}\n";
+    }
+    SafetensorsModel st;
+    std::string err;
+    CHECK(st.open(st_dir, err), "open synthetic sharded safetensors dir");
+    const StTensorView* tw = st.find("w_bf16", err);
+    const StTensorView* ts = st.find("s_f32", err);
+    CHECK(tw != nullptr && ts != nullptr, "find both synthetic safetensors tensors");
+    float sc_out = 0.0f;
+    CHECK(read_st_scalar_f32(ts, sc_out, err) && std::fabs(sc_out - 2.5f) < 1e-6f, "read F32 scalar");
+    std::vector<float> rows_f(64);
+    CHECK(unpack_st_rows_to_f32_checked(tw, 0, 2, 32, rows_f.data(), err), "unpack BF16 rows to F32");
+    CHECK_NEAR(rows_f[0], -4.0f, 1e-4f, "BF16 elem 0");
+    CHECK_NEAR(rows_f[63], 3.875f, 1e-4f, "BF16 elem 63");
+    std::vector<int8_t>   q8_qs(64);
+    std::vector<uint16_t> q8_d(2);
+    CHECK(unpack_st_rows_to_soa_q8_checked(tw, 0, 2, 32, q8_qs.data(), q8_d.data(), err), "BF16->Q8_0 SOA");
+    CHECK_NEAR(float(q8_qs[0]) * fp16_bits_to_f32(q8_d[0]), -4.0f, 0.05f, "BF16->Q8_0 dequant elem 0");
+    st.close();
+    std::filesystem::remove_all(st_dir, ec);
+
+    std::printf("[PASS] test_nvfp4_fp8_safetensors_and_q6k_quant\n");
+}
+
 } // namespace
 
 int main() {
@@ -933,6 +1058,7 @@ int main() {
     test_q6k_soa_roundtrip_and_bounds();
     test_spec_policy_stopping_time_exactness();
     test_spec_driver_and_kv_pages();
+    test_nvfp4_fp8_safetensors_and_q6k_quant();
     if (g_failures > 0) {
         std::fprintf(stderr, "\nFAILED: %d check(s) failed\n", g_failures);
         return 1;

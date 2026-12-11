@@ -7,6 +7,7 @@ Supports:
   2. Optional Strata-extracted tokenizer directory (`vocab.json`, `merges.txt`,
      `token_type.json`, `tokenizer.json`) when `STRATA_TERMINAL_DIR` is set.
 """
+import inspect
 import json
 import os
 import sys
@@ -73,8 +74,11 @@ def load_qwen4_tokenizer(tok_path: str):
         tokens[v] = k
     merges = (tok_dir / "merges.txt").read_text(encoding="utf-8").splitlines()
     types = json.loads((tok_dir / "token_type.json").read_text(encoding="utf-8"))
+    kwargs = {}
+    if "normalizer" in inspect.signature(ST.Tokenizer.__init__).parameters:
+        kwargs["normalizer"] = tcfg.get("normalizer")
     tok = ST.Tokenizer(
         tokens, merges, types, tcfg.get("pre") or "qwen35",
-        tcfg.get("special_ids") or None, normalizer=tcfg.get("normalizer"),
+        tcfg.get("special_ids") or None, **kwargs,
     )
     return tok, vmap

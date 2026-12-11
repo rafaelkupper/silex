@@ -7,7 +7,9 @@
 #include "kernels_q4_1_tc.cuh"
 #include "kv_cache.cuh"
 #include "quant_host.hpp"
+#include "quant_nvfp4.cuh"
 #include "quant_soa.cuh"
+#include "safetensors.hpp"
 #include "sampler.hpp"
 #include "spec_driver.hpp"
 #include "spec_policy.hpp"
@@ -73,11 +75,13 @@ struct Layer1GPU {
     const float* idx_q_norm  = nullptr; // [128]
     const float* idx_k_norm  = nullptr; // [128]
 
-    // Full EP=1 4-bit MoE (ALL 256 experts on 1 GPU in PRMT + HW16 SOA!)
+    // Full EP=1 4-bit MoE (ALL 256 experts on 1 GPU: IQ4_XS+Q4_K GGUF or native NVFP4!)
     const float*  ffn_gate_inp    = nullptr; // [256, 2048] F32 (fallback for T > 8)
     MatQ8_0       ffn_gate_inp_q8;           // [256, 2048] Q8_0 SOA (dp4a router for T=1,4,6,8!)
-    MatIQ4_XS_SOA moe_gate_up_iq4;            // [256 * 1024, 2048] PRMT SOA (interleaved gate/up)
-    MatQ4_K_SOA   moe_down_q4k;               // [256 * 2048, 512]  HW16 SOA
+    MatIQ4_XS_SOA moe_gate_up_iq4;           // [256 * 1024, 2048] PRMT SOA (interleaved gate/up)
+    MatQ4_K_SOA   moe_down_q4k;              // [256 * 2048, 512]  HW16 SOA
+    MatNVFP4_SOA  moe_gate_up_nvfp4;         // [256 * 1024, 2048] Native NVFP4 PRMT SOA
+    MatNVFP4_SOA  moe_down_nvfp4;            // [256 * 2048, 512]  Native NVFP4 PRMT SOA
 
     // Shared expert
     MatQ8_0      ffn_gate_up_shexp;     // [1024, 2048]
@@ -94,11 +98,14 @@ struct Qwen4Model1GPU {
     GgufFile trunk_gguf;
     GgufFile ple_gguf;
     GgufFile cvec_gguf;
+    SafetensorsModel trunk_st;
+    Fp8PleTable      fp8_ple;
 
     // Host-resident embeddings (0 MiB VRAM)
     const uint8_t*   h_token_embd_raw  = nullptr;
     GgmlType         token_embd_type   = GgmlType::Q8_0;
     const BlockQ8_0* h_ple_table       = nullptr;
+    bool             is_nvfp4_moe      = false;
 
     uint64_t ple_mult[3] = {23703573157769ULL, 20109073645365ULL, 8052911324071ULL};
     uint64_t ple_head_offset[16] = {
@@ -130,6 +137,8 @@ struct Qwen4Model1GPU {
 
     bool load(const std::string& trunk_path, const std::string& ple_path,
               const std::string& cvec_path, float cvec_alpha, int gpu_id, std::string& err);
+    bool load_safetensors(const std::string& st_path, const std::string& ple_path,
+                          const std::string& cvec_path, float cvec_alpha, int gpu_id, std::string& err);
     void destroy();
 
     void lookup_token_embd(int32_t tok, float* out_f32) const;

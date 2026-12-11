@@ -5,7 +5,9 @@
 #include "kernels_q4_1_tc.cuh"
 #include "kernels_q8.cuh"
 #include "model_common.hpp"
+#include "quant_nvfp4.cuh"
 #include "quant_soa.cuh"
+#include "safetensors.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -185,13 +187,24 @@ struct ArenaBuilder {
         MatQ4_1_MMA* target;
         std::function<void(float* f32_dst)> fill_f32_fn;
     };
+    struct Nvfp4SoaEntry {
+        size_t rows;
+        size_t cols;
+        size_t n_s2;
+        size_t qs_offset;
+        size_t ds_offset;
+        size_t s2_offset;
+        MatNVFP4_SOA* target;
+        std::function<void(uint8_t* qs_dst, uint16_t* ds_dst, float* s2_dst)> fill_fn;
+    };
 
-    std::vector<RawEntry>    raw_entries;
-    std::vector<Q8SoaEntry>  q8_entries;
-    std::vector<Iq4SoaEntry> iq4_entries;
-    std::vector<Q4kSoaEntry> q4k_entries;
-    std::vector<Q6kSoaEntry> q6k_entries;
-    std::vector<Q41MmaEntry> q41_entries;
+    std::vector<RawEntry>      raw_entries;
+    std::vector<Q8SoaEntry>    q8_entries;
+    std::vector<Iq4SoaEntry>   iq4_entries;
+    std::vector<Q4kSoaEntry>   q4k_entries;
+    std::vector<Q6kSoaEntry>   q6k_entries;
+    std::vector<Q41MmaEntry>   q41_entries;
+    std::vector<Nvfp4SoaEntry> nvfp4_entries;
     size_t total = 0;
 
     static size_t align256(size_t x) { return (x + 255ULL) & ~size_t(255); }
@@ -274,6 +287,48 @@ struct ArenaBuilder {
     void add_q41_tensor(const GgufTensor* t, size_t start_row, size_t rows, size_t cols, MatQ4_1_MMA* target) {
         add_q41_custom(rows, cols, target, [=](float* dst_f32) {
             dequant_gguf_rows_to_f32_fatal(t, start_row, rows, int(cols), dst_f32);
+        });
+    }
+
+    void add_nvfp4_custom(size_t rows, size_t cols, size_t n_s2, MatNVFP4_SOA* target,
+                          std::function<void(uint8_t* qs_dst, uint16_t* ds_dst, float* s2_dst)> fill_fn) {
+        const size_t qs_bytes = rows * (cols / 2);
+        const size_t ds_bytes = rows * (cols / 32) * sizeof(uint16_t);
+        const size_t s2_bytes = n_s2 * sizeof(float);
+        const size_t qs_off = align256(total); total = qs_off + qs_bytes;
+        const size_t ds_off = align256(total); total = ds_off + ds_bytes;
+        const size_t s2_off = align256(total); total = s2_off + s2_bytes;
+        nvfp4_entries.push_back({rows, cols, n_s2, qs_off, ds_off, s2_off, target, std::move(fill_fn)});
+    }
+
+    void add_st_q8_tensor(const StTensorView* t, size_t start_row, size_t rows, size_t cols,
+                          MatQ8_0* target, float fp8_scale = 1.0f) {
+        add_q8_custom(rows, cols, target, [=](int8_t* qs, uint16_t* d) {
+            std::string e;
+            if (!unpack_st_rows_to_soa_q8_checked(t, start_row, rows, int(cols), qs, d, e, fp8_scale)) {
+                std::fprintf(stderr, "[silex] FATAL safetensors Q8 unpack: %s\n", e.c_str());
+                std::abort();
+            }
+        });
+    }
+
+    void add_hc_up_transposed_st(const StTensorView* t_up, MatQ8_0* dst_q8, float fp8_scale = 1.0f) {
+        add_q8_custom(8192, 256, dst_q8, [t_up, fp8_scale](int8_t* qs, uint16_t* d) {
+            std::vector<int8_t>   tmp_q(8192 * 256);
+            std::vector<uint16_t> tmp_d(8192 * 8);
+            std::string e;
+            if (!unpack_st_rows_to_soa_q8_checked(t_up, 0, 8192, 256, tmp_q.data(), tmp_d.data(), e, fp8_scale)) {
+                std::fprintf(stderr, "[silex] FATAL safetensors HC_up unpack: %s\n", e.c_str());
+                std::abort();
+            }
+            for (int dim = 0; dim < 2048; ++dim) {
+                for (int c = 0; c < 4; ++c) {
+                    const size_t sr = size_t(c) * 2048 + dim;
+                    const size_t dr = size_t(dim) * 4 + c;
+                    std::memcpy(qs + dr * 256, tmp_q.data() + sr * 256, 256);
+                    std::memcpy(d  + dr * 8,   tmp_d.data() + sr * 8,   8 * sizeof(uint16_t));
+                }
+            }
         });
     }
 
@@ -441,6 +496,24 @@ struct ArenaBuilder {
             e.target->qs   = reinterpret_cast<const uint8_t*>(base + e.qs_offset);
             e.target->qh   = reinterpret_cast<const uint2*>(base + e.qh_offset);
             e.target->d2   = reinterpret_cast<const half2*>(base + e.d2_offset);
+            e.target->rows = int(e.rows);
+            e.target->cols = int(e.cols);
+        }
+
+        std::vector<float> tmp_s2;
+        for (const auto& e : nvfp4_entries) {
+            const size_t qs_bytes = e.rows * (e.cols / 2);
+            const size_t ds_elems = e.rows * (e.cols / 32);
+            if (tmp_q4.size() < qs_bytes) tmp_q4.resize(qs_bytes);
+            if (tmp_dl.size() < ds_elems) tmp_dl.resize(ds_elems);
+            if (tmp_s2.size() < e.n_s2)   tmp_s2.resize(e.n_s2);
+            e.fill_fn(tmp_q4.data(), tmp_dl.data(), tmp_s2.data());
+            Q4_CUDA_CHECK(cudaMemcpy(base + e.qs_offset, tmp_q4.data(), qs_bytes, cudaMemcpyHostToDevice));
+            Q4_CUDA_CHECK(cudaMemcpy(base + e.ds_offset, tmp_dl.data(), ds_elems * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            Q4_CUDA_CHECK(cudaMemcpy(base + e.s2_offset, tmp_s2.data(), e.n_s2 * sizeof(float), cudaMemcpyHostToDevice));
+            e.target->qs   = reinterpret_cast<const uint8_t*>(base + e.qs_offset);
+            e.target->ds   = reinterpret_cast<const uint16_t*>(base + e.ds_offset);
+            e.target->s2   = reinterpret_cast<const float*>(base + e.s2_offset);
             e.target->rows = int(e.rows);
             e.target->cols = int(e.cols);
         }

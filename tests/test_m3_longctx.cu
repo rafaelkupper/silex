@@ -64,8 +64,8 @@ static int run_sparse_parity(int argc, char** argv, int mode = 0) {
         return 3;
     }
 
-    const bool is_q8 = (trunk.find("Q8_0") != std::string::npos);
-    const char* qlabel = is_q8 ? "Q8_0" : "UD-IQ4_XS";
+    const bool is_q8 = !model.is_q4_moe && !model.is_nvfp4_moe;
+    const char* qlabel = model.is_nvfp4_moe ? "NVFP4" : (model.is_q4_moe ? "UD-IQ4_XS" : "Q8_0");
     const bool strict_det = is_q8 || !q4::silex_moe_hw16();
     const int chunk_sz = q4::silex_f32_allreduce() ? (q4::kMaxPrefillT / 2) : q4::kMaxPrefillT;
     const char* pf_label = q4::silex_f32_allreduce() ? "TC_prefill(1024)" : "TC_prefill(2048)";

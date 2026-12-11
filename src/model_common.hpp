@@ -2,6 +2,7 @@
 
 #include "gguf.hpp"
 #include "quant_host.hpp"
+#include "safetensors.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -385,6 +386,53 @@ inline void lookup_ple_embd_host(
             dequant_q8_0_row(h_ple_table + row * head_blocks, head_blocks, out_f32 + h_i * ple_head_dim);
         }
     }
+}
+
+// Range-checked host PLE lookup from native FP8 (F8_E4M3) sharded safetensors table
+inline void lookup_ple_embd_fp8_host(
+    const Fp8PleTable& fp8_ple,
+    const uint64_t ple_mult[3],
+    const uint64_t ple_head_vocab[16],
+    const uint64_t ple_head_offset[16],
+    int32_t tok_cur,
+    int32_t tok_prev1,
+    int32_t tok_prev2,
+    int vocab_size,
+    int32_t ple_eos_id,
+    int ple_head_dim,
+    float* out_f32
+) {
+    if (!fp8_ple.valid) {
+        std::memset(out_f32, 0, size_t(16) * size_t(ple_head_dim) * sizeof(float));
+        return;
+    }
+    auto sanitize = [&](int32_t t) -> int32_t {
+        return (t < 0 || t >= vocab_size) ? ple_eos_id : t;
+    };
+    int64_t ctx[3];
+    ctx[0] = sanitize(tok_cur);
+    bool cut = (tok_prev1 < 0 || tok_prev1 >= vocab_size || tok_prev1 == ple_eos_id);
+    ctx[1] = cut ? ple_eos_id : tok_prev1;
+    cut = cut || (tok_prev2 < 0 || tok_prev2 >= vocab_size || tok_prev2 == ple_eos_id);
+    ctx[2] = cut ? ple_eos_id : tok_prev2;
+
+    for (int n = 2; n <= 3; ++n) {
+        uint64_t mixed = uint64_t(ctx[0]) * ple_mult[0];
+        for (int j = 1; j < n; ++j) {
+            mixed ^= uint64_t(ctx[j]) * ple_mult[j];
+        }
+        const int base = (n - 2) * 8;
+        for (int g = 0; g < 8; ++g) {
+            const int h_i = base + g;
+            const uint64_t row = (mixed % ple_head_vocab[h_i]) + ple_head_offset[h_i];
+            fp8_ple.lookup_row(row, out_f32 + h_i * ple_head_dim);
+        }
+    }
+}
+
+// HF GDN V-head [16 k_heads, 2 v_per_k] -> GGUF/Silex [2, 16] permutation
+inline constexpr int hf_v_head_for_gguf_v(int gv) {
+    return (gv < 16) ? (gv * 2) : ((gv - 16) * 2 + 1);
 }
 
 inline bool allow_unverified_vram() {

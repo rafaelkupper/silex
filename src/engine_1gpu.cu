@@ -3,6 +3,7 @@
 #include "kernels_tc.cuh"
 #include "model_arena.cuh"
 #include "model_common.hpp"
+#include "model_safetensors.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -50,6 +51,9 @@ bool Qwen4Model1GPU::load(
     const std::string& trunk_path, const std::string& ple_path,
     const std::string& cvec_path, float cvec_alpha, int gpu_id, std::string& err
 ) {
+    if (SafetensorsModel::is_safetensors_path(trunk_path)) {
+        return load_safetensors(trunk_path, ple_path, cvec_path, cvec_alpha, gpu_id, err);
+    }
     auto t0 = std::chrono::steady_clock::now();
     dev_id = gpu_id;
     if (!trunk_gguf.open(trunk_path, err)) return false;
@@ -396,8 +400,340 @@ void Qwen4Model1GPU::destroy() {
     for (void* p : quarantined_slabs) cudaFree(p);
     quarantined_slabs.clear();
     trunk_gguf.close();
+    trunk_st.close();
+    fp8_ple = {};
     ple_gguf.close();
     cvec_gguf.close();
+}
+
+bool Qwen4Model1GPU::load_safetensors(
+    const std::string& st_path, const std::string& ple_path,
+    const std::string& cvec_path, float cvec_alpha, int gpu_id, std::string& err
+) {
+    auto t0 = std::chrono::steady_clock::now();
+    dev_id = gpu_id;
+    if (!trunk_st.open(st_path, err)) return false;
+
+    const bool use_gguf_ple = (!ple_path.empty() && !SafetensorsModel::is_safetensors_path(ple_path));
+    const GgufTensor* t_ple_gguf = nullptr;
+    if (use_gguf_ple) {
+        if (!ple_gguf.open(ple_path, err)) return false;
+        t_ple_gguf = require_gguf_tensor(ple_gguf, "per_layer_token_embd.weight", err, Qwen4Config::kPleHeadDim);
+        if (!t_ple_gguf) return false;
+        if (t_ple_gguf->type != GgmlType::Q8_0) {
+            err = "per_layer_token_embd.weight must be Q8_0";
+            return false;
+        }
+        const uint64_t ple_total_rows = ple_head_offset[15] + ple_head_vocab[15];
+        if (!check_gguf_tensor_bytes(t_ple_gguf, ple_total_rows * (Qwen4Config::kPleHeadDim / 32) * sizeof(BlockQ8_0), err)) {
+            return false;
+        }
+        h_ple_table = reinterpret_cast<const BlockQ8_0*>(t_ple_gguf->data);
+        ::madvise(const_cast<uint8_t*>(t_ple_gguf->data), t_ple_gguf->nbytes, MADV_WILLNEED);
+    } else {
+        h_ple_table = nullptr;
+        if (!st_load_fp8_ple_table(trunk_st, fp8_ple, err)) return false;
+    }
+
+    has_cvec = false;
+    cvec_scale = cvec_alpha;
+    if (!cvec_path.empty()) {
+        if (!cvec_gguf.open(cvec_path, err)) return false;
+        has_cvec = true;
+    }
+
+    const StTensorView *t_embd = nullptr, *t_out = nullptr, *t_oh_d = nullptr, *t_oh_u = nullptr;
+    if (!st_require(trunk_st, "model.language_model.embed_tokens.weight", t_embd, err)) return false;
+    if (!st_require(trunk_st, "lm_head.weight", t_out, err)) return false;
+    if (!st_require(trunk_st, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", t_oh_d, err)) return false;
+    if (!st_require(trunk_st, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", t_oh_u, err)) return false;
+
+    h_token_embd_raw = t_embd->data;
+    token_embd_type  = (t_embd->dtype == StDtype::BF16) ? GgmlType::BF16
+                     : (t_embd->dtype == StDtype::F16)  ? GgmlType::F16
+                     : GgmlType::F32;
+    ::madvise(const_cast<uint8_t*>(t_embd->data), t_embd->nbytes, MADV_WILLNEED);
+
+    quarantine_bad_vram(dev_id, quarantined_slabs);
+    ArenaBuilder ab;
+
+    const bool no_q6k_lm = []() {
+        const char* e = std::getenv("SILEX_NO_Q6K");
+        return (e && *e && std::atoi(e) != 0);
+    }();
+    is_nvfp4_moe   = true;
+    is_q6k_lm      = !no_q6k_lm;
+    is_q6k_hc      = false;
+    dense_q41_mask = silex_dense_q41_mask(/*is_q4_moe=*/true);
+
+    if (!st_add_f32_vec(ab, trunk_st, "model.language_model.hyper_connection_mixer.hc_norm.weight",
+                        8192, &out_hc_norm, err, 1.0f)) return false;
+    ab.add_st_q8_tensor(t_oh_d, 0, 256, 8192, &out_hc_down);
+    ab.add_hc_up_transposed_st(t_oh_u, &out_hc_up_t);
+    if (is_q6k_lm) {
+        st_add_q6k_rows_mt(ab, t_out, 0, Qwen4Config::kVocab, 2048, &lm_head_q6k);
+    } else {
+        st_add_q8_rows_mt(ab, t_out, 0, Qwen4Config::kVocab, 2048, &lm_head_full);
+    }
+
+    for (int il = 0; il < Qwen4Config::kLayers; ++il) {
+        const std::string lp = "model.language_model.layers." + std::to_string(il) + ".";
+        auto& lw = layers[il];
+
+        auto add_hc = [&](const std::string& hcp, const float** norm_d, MatQ8_0* down_d, MatQ8_0* up_d) -> bool {
+            if (!st_add_f32_vec(ab, trunk_st, lp + hcp + ".hc_norm.weight", 8192, norm_d, err, 1.0f)) return false;
+            const StTensorView *td = nullptr, *ti = nullptr, *tu = nullptr;
+            if (!st_require(trunk_st, lp + hcp + ".input_mix_weight_down.weight", td, err)) return false;
+            if (!st_require(trunk_st, lp + hcp + ".block_inject_weight.weight", ti, err)) return false;
+            if (!st_require(trunk_st, lp + hcp + ".input_mix_weight_up.weight", tu, err)) return false;
+            ab.add_q8_custom(260, 8192, down_d, [td, ti](int8_t* qs, uint16_t* d) {
+                std::string e;
+                if (!unpack_st_rows_to_soa_q8_checked(td, 0, 256, 8192, qs, d, e) ||
+                    !unpack_st_rows_to_soa_q8_checked(ti, 0, 4,   8192, qs + 256ULL * 8192, d + 256ULL * 256, e)) {
+                    std::abort();
+                }
+            });
+            ab.add_hc_up_transposed_st(tu, up_d);
+            return true;
+        };
+        if (!add_hc("attn_hyper_connection", &lw.hc_attn_norm, &lw.hc_attn_down_inj, &lw.hc_attn_up_t)) return false;
+        if (!add_hc("mlp_hyper_connection",  &lw.hc_ffn_norm,  &lw.hc_ffn_down_inj,  &lw.hc_ffn_up_t))  return false;
+
+        if (il == Qwen4Config::kPleLayer) {
+            const StTensorView *tpk = nullptr, *tpv = nullptr;
+            if (!st_require(trunk_st, lp + "ple.key_proj.weight",   tpk, err)) return false;
+            if (!st_require(trunk_st, lp + "ple.value_proj.weight", tpv, err)) return false;
+            ab.add_q8_custom(10240, 2048, &lw.ple_key_val, [tpk, tpv](int8_t* qs, uint16_t* d) {
+                std::string e;
+                if (!unpack_st_rows_to_soa_q8_checked(tpk, 0, 8192, 2048, qs,                 d,                e) ||
+                    !unpack_st_rows_to_soa_q8_checked(tpv, 0, 2048, 2048, qs + 8192ULL * 2048, d + 8192ULL * 64, e)) {
+                    std::abort();
+                }
+            });
+            if (!st_add_f32_vec(ab, trunk_st, lp + "ple.norm_key.weight",   8192, &lw.ple_norm_key,   err, 1.0f)) return false;
+            if (!st_add_f32_vec(ab, trunk_st, lp + "ple.norm_query.weight", 8192, &lw.ple_norm_query, err, 1.0f)) return false;
+            if (!st_add_f32_vec(ab, trunk_st, lp + "ple.norm_conv.weight",  8192, &lw.ple_norm_conv,  err, 1.0f)) return false;
+            if (!st_add_f16_mat(ab, trunk_st, lp + "ple.conv1d.weight",     8192ULL * 4, &lw.ple_conv1d, err)) return false;
+        }
+
+        if (!Qwen4Config::is_qsa(il)) {
+            const StTensorView *tqkv = nullptr, *tz = nullptr, *ta = nullptr, *tb = nullptr;
+            const StTensorView *talog = nullptr, *tdt = nullptr, *tconv = nullptr, *tso = nullptr;
+            if (!st_require(trunk_st, lp + "linear_attn.in_proj_qkv.weight", tqkv,  err)) return false;
+            if (!st_require(trunk_st, lp + "linear_attn.in_proj_z.weight",   tz,    err)) return false;
+            if (!st_require(trunk_st, lp + "linear_attn.in_proj_a.weight",   ta,    err)) return false;
+            if (!st_require(trunk_st, lp + "linear_attn.in_proj_b.weight",   tb,    err)) return false;
+            if (!st_require(trunk_st, lp + "linear_attn.A_log",              talog, err)) return false;
+            if (!st_require(trunk_st, lp + "linear_attn.dt_bias",            tdt,   err)) return false;
+            if (!st_require(trunk_st, lp + "linear_attn.conv1d.weight",      tconv, err)) return false;
+            if (!st_require(trunk_st, lp + "linear_attn.out_proj.weight",    tso,   err)) return false;
+
+            auto fill_gdn_in_f32 = [tqkv, tz, ta, tb](float* dst) {
+                std::string e;
+                size_t dr = 0;
+                auto cp = [&](const StTensorView* t, size_t sr, size_t cnt) {
+                    if (!unpack_st_rows_to_f32_checked(t, sr, cnt, 2048, dst + dr * 2048, e)) { std::abort(); }
+                    dr += cnt;
+                };
+                cp(tqkv, 0, 4096); // Q[2048] + K[2048]
+                for (int gv = 0; gv < 32; ++gv) cp(tqkv, 4096 + size_t(hf_v_head_for_gguf_v(gv)) * 128, 128);
+                for (int gv = 0; gv < 32; ++gv) cp(tz,   size_t(hf_v_head_for_gguf_v(gv)) * 128, 128);
+                for (int gv = 0; gv < 32; ++gv) cp(ta,   size_t(hf_v_head_for_gguf_v(gv)), 1);
+                for (int gv = 0; gv < 32; ++gv) cp(tb,   size_t(hf_v_head_for_gguf_v(gv)), 1);
+            };
+            if (dense_q41_mask & 1) {
+                ab.add_q41_custom(12352, 2048, &lw.gdn_in_proj_q41, fill_gdn_in_f32);
+            } else {
+                ab.add_q8_custom(12352, 2048, &lw.gdn_in_proj, [fill_gdn_in_f32](int8_t* qs, uint16_t* d) {
+                    std::vector<float> f32(12352ULL * 2048);
+                    fill_gdn_in_f32(f32.data());
+                    for (size_t row = 0; row < 12352; ++row)
+                        quantize_f32_row_to_q8_soa(f32.data() + row * 2048, 2048, qs + row * 2048, d + row * 64);
+                });
+            }
+
+            std::vector<float> alog_f(32), dt_f(32);
+            if (!read_st_1d_f32(talog, 32, alog_f.data(), err) ||
+                !read_st_1d_f32(tdt,   32, dt_f.data(),   err)) return false;
+            {
+                std::vector<uint8_t> ba(32 * sizeof(float)), bd(32 * sizeof(float));
+                float* oa = reinterpret_cast<float*>(ba.data());
+                float* od = reinterpret_cast<float*>(bd.data());
+                for (int gv = 0; gv < 32; ++gv) {
+                    const int hv = hf_v_head_for_gguf_v(gv);
+                    oa[gv] = -std::exp(alog_f[size_t(hv)]);
+                    od[gv] = dt_f[size_t(hv)];
+                }
+                ab.add_owned(std::move(ba), &lw.ssm_a);
+                ab.add_owned(std::move(bd), &lw.ssm_dt);
+            }
+            {
+                std::vector<float> cf(8192ULL * 4);
+                if (!read_st_1d_f32(tconv, 8192ULL * 4, cf.data(), err)) return false;
+                std::vector<uint8_t> buf(8192ULL * 4 * sizeof(float));
+                float* out = reinterpret_cast<float*>(buf.data());
+                std::memcpy(out, cf.data(), 4096ULL * 4 * sizeof(float));
+                for (int gv = 0; gv < 32; ++gv) {
+                    const int hv = hf_v_head_for_gguf_v(gv);
+                    std::memcpy(out + (4096 + size_t(gv) * 128) * 4,
+                                cf.data() + (4096 + size_t(hv) * 128) * 4,
+                                128 * 4 * sizeof(float));
+                }
+                ab.add_owned(std::move(buf), &lw.ssm_conv);
+            }
+            if (!st_add_f32_vec(ab, trunk_st, lp + "linear_attn.norm.weight", 128, &lw.ssm_norm, err, 0.0f)) return false;
+
+            auto fill_ssm_out_f32 = [tso](float* dst) {
+                std::string e;
+                std::vector<float> tmp(2048ULL * 4096);
+                if (!unpack_st_rows_to_f32_checked(tso, 0, 2048, 4096, tmp.data(), e)) { std::abort(); }
+                for (size_t row = 0; row < 2048; ++row) {
+                    const float* rf = tmp.data() + row * 4096;
+                    float* df = dst + row * 4096;
+                    for (int gv = 0; gv < 32; ++gv) {
+                        const int hv = hf_v_head_for_gguf_v(gv);
+                        std::memcpy(df + size_t(gv) * 128, rf + size_t(hv) * 128, 128 * sizeof(float));
+                    }
+                }
+            };
+            if (dense_q41_mask & 2) {
+                ab.add_q41_custom(2048, 4096, &lw.ssm_out_q41, fill_ssm_out_f32);
+            } else {
+                ab.add_q8_custom(2048, 4096, &lw.ssm_out, [fill_ssm_out_f32](int8_t* qs, uint16_t* d) {
+                    std::vector<float> f32(2048ULL * 4096);
+                    fill_ssm_out_f32(f32.data());
+                    for (size_t row = 0; row < 2048; ++row)
+                        quantize_f32_row_to_q8_soa(f32.data() + row * 4096, 4096, qs + row * 4096, d + row * 128);
+                });
+            }
+        } else {
+            const StTensorView *tq = nullptr, *tk = nullptr, *tv = nullptr, *tiqk = nullptr, *to = nullptr;
+            if (!st_require(trunk_st, lp + "self_attn.q_proj.weight", tq, err)) return false;
+            if (!st_require(trunk_st, lp + "self_attn.k_proj.weight", tk, err)) return false;
+            if (!st_require(trunk_st, lp + "self_attn.v_proj.weight", tv, err)) return false;
+            if (!st_require(trunk_st, lp + "self_attn.indexer.index_qk_proj.weight", tiqk, err)) return false;
+            if (!st_require(trunk_st, lp + "self_attn.o_proj.weight", to, err)) return false;
+
+            if (dense_q41_mask & 4) {
+                ab.add_q41_custom(9856, 2048, &lw.qsa_qkv_idx_proj_q41, [tq, tk, tv, tiqk](float* dst) {
+                    std::string e;
+                    if (!unpack_st_rows_to_f32_checked(tq,   0, 8192, 2048, dst,                  e) ||
+                        !unpack_st_rows_to_f32_checked(tk,   0, 512,  2048, dst + 8192ULL * 2048, e) ||
+                        !unpack_st_rows_to_f32_checked(tv,   0, 512,  2048, dst + 8704ULL * 2048, e) ||
+                        !unpack_st_rows_to_f32_checked(tiqk, 0, 640,  2048, dst + 9216ULL * 2048, e)) { std::abort(); }
+                });
+            } else {
+                ab.add_q8_custom(9856, 2048, &lw.qsa_qkv_idx_proj, [tq, tk, tv, tiqk](int8_t* qs, uint16_t* d) {
+                    std::string e;
+                    if (!unpack_st_rows_to_soa_q8_checked(tq,   0, 8192, 2048, qs,                  d,                e) ||
+                        !unpack_st_rows_to_soa_q8_checked(tk,   0, 512,  2048, qs + 8192ULL * 2048, d + 8192ULL * 64, e) ||
+                        !unpack_st_rows_to_soa_q8_checked(tv,   0, 512,  2048, qs + 8704ULL * 2048, d + 8704ULL * 64, e) ||
+                        !unpack_st_rows_to_soa_q8_checked(tiqk, 0, 640,  2048, qs + 9216ULL * 2048, d + 9216ULL * 64, e)) { std::abort(); }
+                });
+            }
+            if (!st_add_f32_vec(ab, trunk_st, lp + "self_attn.q_norm.weight", 256, &lw.attn_q_norm, err, 1.0f)) return false;
+            if (!st_add_f32_vec(ab, trunk_st, lp + "self_attn.k_norm.weight", 256, &lw.attn_k_norm, err, 1.0f)) return false;
+            if (dense_q41_mask & 8) {
+                ab.add_q41_custom(2048, 4096, &lw.attn_output_q41, [to](float* dst) {
+                    std::string e;
+                    if (!unpack_st_rows_to_f32_checked(to, 0, 2048, 4096, dst, e)) { std::abort(); }
+                });
+            } else {
+                ab.add_st_q8_tensor(to, 0, 2048, 4096, &lw.attn_output);
+            }
+            if (!st_add_f32_vec(ab, trunk_st, lp + "self_attn.indexer.q_layernorm.weight", 128, &lw.idx_q_norm, err, 1.0f)) return false;
+            if (!st_add_f32_vec(ab, trunk_st, lp + "self_attn.indexer.k_layernorm.weight", 128, &lw.idx_k_norm, err, 1.0f)) return false;
+        }
+
+        const StTensorView* tgi = nullptr;
+        if (!st_require(trunk_st, lp + "mlp.gate.weight", tgi, err)) return false;
+        if (!st_add_f32_vec(ab, trunk_st, lp + "mlp.gate.weight", 256ULL * 2048, &lw.ffn_gate_inp, err, 0.0f)) return false;
+        ab.add_st_q8_tensor(tgi, 0, 256, 2048, &lw.ffn_gate_inp_q8);
+
+        std::vector<StExpertPtrs> exps;
+        if (!st_resolve_layer_experts(trunk_st, il, 0, 256, exps, err)) return false;
+        st_add_nvfp4_experts(ab, std::move(exps), &lw.moe_gate_up_nvfp4, &lw.moe_down_nvfp4);
+
+        const StTensorView *tsg = nullptr, *tsu = nullptr, *tsd = nullptr;
+        if (!st_require(trunk_st, lp + "mlp.shared_expert.gate_proj.weight", tsg, err)) return false;
+        if (!st_require(trunk_st, lp + "mlp.shared_expert.up_proj.weight",   tsu, err)) return false;
+        if (!st_require(trunk_st, lp + "mlp.shared_expert.down_proj.weight", tsd, err)) return false;
+        if (dense_q41_mask & 16) {
+            ab.add_q41_custom(1024, 2048, &lw.ffn_gate_up_shexp_q41, [tsg, tsu](float* dst) {
+                std::string e;
+                std::vector<float> gf(512ULL * 2048), uf(512ULL * 2048);
+                if (!unpack_st_rows_to_f32_checked(tsg, 0, 512, 2048, gf.data(), e) ||
+                    !unpack_st_rows_to_f32_checked(tsu, 0, 512, 2048, uf.data(), e)) { std::abort(); }
+                for (size_t row = 0; row < 512; ++row) {
+                    std::memcpy(dst + (row * 2 + 0) * 2048, gf.data() + row * 2048, 2048 * sizeof(float));
+                    std::memcpy(dst + (row * 2 + 1) * 2048, uf.data() + row * 2048, 2048 * sizeof(float));
+                }
+            });
+        } else {
+            ab.add_q8_custom(1024, 2048, &lw.ffn_gate_up_shexp, [tsg, tsu](int8_t* qs, uint16_t* d) {
+                std::string e;
+                std::vector<int8_t>   gq(512ULL * 2048), uq(512ULL * 2048);
+                std::vector<uint16_t> gd(512ULL * 64),   ud(512ULL * 64);
+                if (!unpack_st_rows_to_soa_q8_checked(tsg, 0, 512, 2048, gq.data(), gd.data(), e) ||
+                    !unpack_st_rows_to_soa_q8_checked(tsu, 0, 512, 2048, uq.data(), ud.data(), e)) { std::abort(); }
+                for (size_t row = 0; row < 512; ++row) {
+                    std::memcpy(qs + (row * 2 + 0) * 2048, gq.data() + row * 2048, 2048);
+                    std::memcpy(d  + (row * 2 + 0) * 64,   gd.data() + row * 64,   64 * sizeof(uint16_t));
+                    std::memcpy(qs + (row * 2 + 1) * 2048, uq.data() + row * 2048, 2048);
+                    std::memcpy(d  + (row * 2 + 1) * 64,   ud.data() + row * 64,   64 * sizeof(uint16_t));
+                }
+            });
+        }
+        ab.add_st_q8_tensor(tsd, 0, 2048, 512, &lw.ffn_down_shexp);
+        if (!st_add_f32_vec(ab, trunk_st, lp + "mlp.shared_expert_gate.weight", 2048, &lw.ffn_gate_inp_shexp, err, 0.0f)) return false;
+
+        if (has_cvec && il >= 1 && il <= 39) {
+            const GgufTensor* tc = cvec_gguf.find("direction." + std::to_string(il));
+            if (tc) ab.add_raw(tc->data, tc->nbytes, &lw.cvec_dir);
+        }
+    }
+
+    bool ok_up = false;
+    std::string up_err;
+    std::thread th_up([&] { ok_up = ab.upload(dev_id, &vram_arena, &vram_bytes, up_err); });
+    std::thread pf_emb([&] { prefault_host_mmap_mt(t_embd->data, t_embd->nbytes, 1); });
+    std::thread pf_ple([&] {
+        if (t_ple_gguf) prefault_host_mmap_mt(t_ple_gguf->data, t_ple_gguf->nbytes, 4);
+    });
+    th_up.join();
+    pf_emb.join();
+    pf_ple.join();
+    if (!ok_up) {
+        err = up_err;
+        destroy();
+        return false;
+    }
+
+    for (int il = 0; il < Qwen4Config::kLayers; ++il) {
+        if (!Qwen4Config::is_qsa(il)) continue;
+        auto& lw = layers[il];
+        if (dense_q41_mask & 4) {
+            lw.qsa_qkv_proj_q41 = lw.qsa_qkv_idx_proj_q41;
+            lw.qsa_qkv_proj_q41.rows = 9216;
+            lw.idx_qk_proj_q41.w_pair = lw.qsa_qkv_idx_proj_q41.w_pair + size_t(9216 / 16) * (2048 / 64) * 32;
+            lw.idx_qk_proj_q41.dm     = lw.qsa_qkv_idx_proj_q41.dm     + size_t(9216 / 16) * (2048 / 32) * 16;
+            lw.idx_qk_proj_q41.rows   = 640;
+            lw.idx_qk_proj_q41.cols   = 2048;
+        } else {
+            lw.qsa_qkv_proj = lw.qsa_qkv_idx_proj;
+            lw.idx_qk_proj.qs = lw.qsa_qkv_idx_proj.qs + 9216ULL * 2048;
+            lw.idx_qk_proj.d  = lw.qsa_qkv_idx_proj.d  + 9216ULL * 64;
+        }
+    }
+
+    size_t free_b = 0, total_b = 0;
+    Q4_CUDA_CHECK(cudaSetDevice(dev_id));
+    Q4_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("[silex-1gpu] Loaded NVFP4+FP8 EP=1/TP=1 on GPU%d (dense_q41=0x%x, q6k_lm=%d, ple=%s) in %.2f s | weights=%.2f GiB, free=%.2f GiB\n",
+                dev_id, dense_q41_mask, is_q6k_lm ? 1 : 0, use_gguf_ple ? "Q8_0" : "FP8", sec,
+                vram_bytes / 1073741824.0, free_b / 1073741824.0);
+    return true;
 }
 
 void Qwen4Model1GPU::lookup_token_embd(int32_t tok, float* out_f32) const {
@@ -409,9 +745,15 @@ void Qwen4Model1GPU::lookup_token_embd(int32_t tok, float* out_f32) const {
 
 // EXACT Qwen4 PLE n-gram XOR + EOS-cut hash (shared with model.cu via model_common.hpp!)
 void Qwen4Model1GPU::lookup_ple_embd(int32_t tok_cur, int32_t tok_prev1, int32_t tok_prev2, float* out_f32) const {
-    lookup_ple_embd_host(h_ple_table, ple_mult, ple_head_vocab, ple_head_offset,
-                         tok_cur, tok_prev1, tok_prev2,
-                         Qwen4Config::kVocab, Qwen4Config::kPleEosId, Qwen4Config::kPleHeadDim, out_f32);
+    if (fp8_ple.valid) {
+        lookup_ple_embd_fp8_host(fp8_ple, ple_mult, ple_head_vocab, ple_head_offset,
+                                 tok_cur, tok_prev1, tok_prev2,
+                                 Qwen4Config::kVocab, Qwen4Config::kPleEosId, Qwen4Config::kPleHeadDim, out_f32);
+    } else {
+        lookup_ple_embd_host(h_ple_table, ple_mult, ple_head_vocab, ple_head_offset,
+                             tok_cur, tok_prev1, tok_prev2,
+                             Qwen4Config::kVocab, Qwen4Config::kPleEosId, Qwen4Config::kPleHeadDim, out_f32);
+    }
 }
 
 // =============================================================================
@@ -1023,12 +1365,21 @@ void Qwen4Engine1GPU::record_batch(
             }
             k_moe_router_topk8_batch<<<1, 32, 0, stream_>>>(
                 b_moe_logits_, b_moe_top_e_, b_moe_top_w_, b_moe_n_loc_, 0, 256);
-            k_moe_gate_up_quant_iq4_xs_prmt_t1<<<dim3(16, 8), 256, 0, stream_>>>(
-                lw.moe_gate_up_iq4, b_cur_qs_, b_cur_d_, b_moe_top_e_, b_moe_n_loc_,
-                b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_);
-            k_moe_down_reduce_q4_k_hw16_t1<<<2048 / 16, 256, 0, stream_>>>(
-                lw.moe_down_q4k, b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_,
-                b_moe_top_e_, b_moe_top_w_, b_moe_n_loc_, b_moe_out_f_);
+            if (model_->is_nvfp4_moe) {
+                k_moe_gate_up_quant_nvfp4_prmt_t1<<<dim3(16, 8), 256, 0, stream_>>>(
+                    lw.moe_gate_up_nvfp4, b_cur_qs_, b_cur_d_, b_moe_top_e_, b_moe_n_loc_,
+                    b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_);
+                k_moe_down_reduce_nvfp4_prmt_t1<<<2048 / 16, 256, 0, stream_>>>(
+                    lw.moe_down_nvfp4, b_moe_pair_qs_, b_moe_pair_d_,
+                    b_moe_top_e_, b_moe_top_w_, b_moe_n_loc_, b_moe_out_f_);
+            } else {
+                k_moe_gate_up_quant_iq4_xs_prmt_t1<<<dim3(16, 8), 256, 0, stream_>>>(
+                    lw.moe_gate_up_iq4, b_cur_qs_, b_cur_d_, b_moe_top_e_, b_moe_n_loc_,
+                    b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_);
+                k_moe_down_reduce_q4_k_hw16_t1<<<2048 / 16, 256, 0, stream_>>>(
+                    lw.moe_down_q4k, b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_,
+                    b_moe_top_e_, b_moe_top_w_, b_moe_n_loc_, b_moe_out_f_);
+            }
         } else {
             const bool use_atomic = (T >= 2 && T <= 8);
             float* pw_buf  = use_atomic ? b_moe_pair_hid_ : nullptr;
@@ -1076,18 +1427,56 @@ void Qwen4Engine1GPU::record_batch(
             }
             if (use_tc) {
                 const int max_tiles = std::min(512, 256 + (T * 8 + 63) / 64);
-                k_moe_prefill_tc_gate_up_iq4_xs<<<dim3(512 / 32, max_tiles), 256, 0, stream_>>>(
-                    lw.moe_gate_up_iq4, b_cur_qs_, b_cur_d_,
-                    b_moe_tile_e_, b_moe_tile_p0_, b_moe_tile_nt_, b_moe_n_tiles_,
-                    b_moe_pair_tok_, b_moe_pair_hid_);
-                k_quant_moe_pairs_to_q8<<<T * 8, 128, 0, stream_>>>(
-                    b_moe_pair_hid_, b_moe_uniq_off_, b_moe_n_uniq_,
-                    b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_);
-                k_moe_prefill_tc_down_q4_k<<<dim3(2048 / 64, max_tiles), 256, 0, stream_>>>(
-                    lw.moe_down_q4k, b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_,
-                    b_moe_tile_e_, b_moe_tile_p0_, b_moe_tile_nt_, b_moe_n_tiles_, b_moe_pair_out_);
+                if (model_->is_nvfp4_moe) {
+                    k_moe_prefill_tc_gate_up_nvfp4<<<dim3(512 / 32, max_tiles), 256, 0, stream_>>>(
+                        lw.moe_gate_up_nvfp4, b_cur_qs_, b_cur_d_,
+                        b_moe_tile_e_, b_moe_tile_p0_, b_moe_tile_nt_, b_moe_n_tiles_,
+                        b_moe_pair_tok_, b_moe_pair_hid_);
+                    k_quant_moe_pairs_to_q8<<<T * 8, 128, 0, stream_>>>(
+                        b_moe_pair_hid_, b_moe_uniq_off_, b_moe_n_uniq_,
+                        b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_);
+                    k_moe_prefill_tc_down_nvfp4<<<dim3(2048 / 64, max_tiles), 256, 0, stream_>>>(
+                        lw.moe_down_nvfp4, b_moe_pair_qs_, b_moe_pair_d_,
+                        b_moe_tile_e_, b_moe_tile_p0_, b_moe_tile_nt_, b_moe_n_tiles_, b_moe_pair_out_);
+                } else {
+                    k_moe_prefill_tc_gate_up_iq4_xs<<<dim3(512 / 32, max_tiles), 256, 0, stream_>>>(
+                        lw.moe_gate_up_iq4, b_cur_qs_, b_cur_d_,
+                        b_moe_tile_e_, b_moe_tile_p0_, b_moe_tile_nt_, b_moe_n_tiles_,
+                        b_moe_pair_tok_, b_moe_pair_hid_);
+                    k_quant_moe_pairs_to_q8<<<T * 8, 128, 0, stream_>>>(
+                        b_moe_pair_hid_, b_moe_uniq_off_, b_moe_n_uniq_,
+                        b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_);
+                    k_moe_prefill_tc_down_q4_k<<<dim3(2048 / 64, max_tiles), 256, 0, stream_>>>(
+                        lw.moe_down_q4k, b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_,
+                        b_moe_tile_e_, b_moe_tile_p0_, b_moe_tile_nt_, b_moe_n_tiles_, b_moe_pair_out_);
+                }
                 k_moe_reduce_det_batch<<<dim3(2048 / 256, T), 256, 0, stream_>>>(
                     b_moe_pair_out_, b_moe_s2p_, b_moe_top_w_, b_moe_n_loc_, b_moe_out_f_);
+            } else if (model_->is_nvfp4_moe) {
+                const bool use_moe_hw16 = silex_moe_hw16();
+                if (use_moe_hw16 && T <= 8) {
+                    k_moe_batch_gate_up_quant_nvfp4_hw16<<<dim3(16, max_u), 512, 0, stream_>>>(
+                        lw.moe_gate_up_nvfp4, b_cur_qs_, b_cur_d_,
+                        b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_,
+                        b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_);
+                } else {
+                    k_moe_batch_gate_up_quant_nvfp4_prmt<<<dim3(16, max_u), 256, 0, stream_>>>(
+                        lw.moe_gate_up_nvfp4, b_cur_qs_, b_cur_d_,
+                        b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_,
+                        b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_);
+                }
+                if (use_atomic) {
+                    k_moe_batch_down_nvfp4_prmt_atomic<<<dim3(128, std::min(48, max_u)), 256, 0, stream_>>>(
+                        lw.moe_down_nvfp4, b_moe_pair_qs_, b_moe_pair_d_,
+                        b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_,
+                        b_moe_pair_tok_, pw_buf, b_moe_out_f_);
+                } else {
+                    k_moe_batch_down_nvfp4_prmt<<<dim3(128, max_u), 256, 0, stream_>>>(
+                        lw.moe_down_nvfp4, b_moe_pair_qs_, b_moe_pair_d_,
+                        b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_out_);
+                    k_moe_reduce_det_batch<<<dim3(2048 / 256, T), 256, 0, stream_>>>(
+                        b_moe_pair_out_, b_moe_s2p_, b_moe_top_w_, b_moe_n_loc_, b_moe_out_f_);
+                }
             } else {
                 const bool use_moe_hw16 = silex_moe_hw16();
                 if (use_moe_hw16 && T <= 8) {
@@ -1923,21 +2312,39 @@ void Qwen4Engine1GPU::record_ragged(int B, bool need_sampling_stats, float inv_t
                 b_moe_top_e_, b_moe_n_loc_, B, 256,
                 b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_, b_moe_s2p_);
         }
-        const bool use_moe_hw16 = silex_moe_hw16();
-        if (use_moe_hw16 && B <= 8) {
-            k_moe_batch_gate_up_quant_iq4_xs_hw16<<<dim3(16, max_u), 512, 0, stream_>>>(
-                lw.moe_gate_up_iq4, b_cur_qs_, b_cur_d_,
-                b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_,
-                b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_);
+        if (model_->is_nvfp4_moe) {
+            const bool use_moe_hw16 = silex_moe_hw16();
+            if (use_moe_hw16 && B <= 8) {
+                k_moe_batch_gate_up_quant_nvfp4_hw16<<<dim3(16, max_u), 512, 0, stream_>>>(
+                    lw.moe_gate_up_nvfp4, b_cur_qs_, b_cur_d_,
+                    b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_,
+                    b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_);
+            } else {
+                k_moe_batch_gate_up_quant_nvfp4_prmt<<<dim3(16, max_u), 256, 0, stream_>>>(
+                    lw.moe_gate_up_nvfp4, b_cur_qs_, b_cur_d_,
+                    b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_,
+                    b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_);
+            }
+            k_moe_batch_down_nvfp4_prmt<<<dim3(128, max_u), 256, 0, stream_>>>(
+                lw.moe_down_nvfp4, b_moe_pair_qs_, b_moe_pair_d_,
+                b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_out_);
         } else {
-            k_moe_batch_gate_up_quant_iq4_xs_prmt<<<dim3(16, max_u), 256, 0, stream_>>>(
-                lw.moe_gate_up_iq4, b_cur_qs_, b_cur_d_,
-                b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_,
-                b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_);
+            const bool use_moe_hw16 = silex_moe_hw16();
+            if (use_moe_hw16 && B <= 8) {
+                k_moe_batch_gate_up_quant_iq4_xs_hw16<<<dim3(16, max_u), 512, 0, stream_>>>(
+                    lw.moe_gate_up_iq4, b_cur_qs_, b_cur_d_,
+                    b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_,
+                    b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_);
+            } else {
+                k_moe_batch_gate_up_quant_iq4_xs_prmt<<<dim3(16, max_u), 256, 0, stream_>>>(
+                    lw.moe_gate_up_iq4, b_cur_qs_, b_cur_d_,
+                    b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_,
+                    b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_);
+            }
+            k_moe_batch_down_q4_k_hw16<<<dim3(128, max_u), 256, 0, stream_>>>(
+                lw.moe_down_q4k, b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_,
+                b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_out_);
         }
-        k_moe_batch_down_q4_k_hw16<<<dim3(128, max_u), 256, 0, stream_>>>(
-            lw.moe_down_q4k, b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_,
-            b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_out_);
         k_moe_reduce_det_batch<<<dim3(2048 / 256, B), 256, 0, stream_>>>(
             b_moe_pair_out_, b_moe_s2p_, b_moe_top_w_, b_moe_n_loc_, b_moe_out_f_);
 

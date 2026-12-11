@@ -1,6 +1,7 @@
 #include "model.hpp"
 #include "model_arena.cuh"
 #include "model_common.hpp"
+#include "model_safetensors.cuh"
 #include "comm_pcie.cuh"
 
 #include <algorithm>
@@ -36,6 +37,9 @@ bool Qwen4Model::load(const std::string& trunk_path,
                       float cvec_alpha,
                       std::string& err,
                       int exp_gpu0) {
+    if (SafetensorsModel::is_safetensors_path(trunk_path)) {
+        return load_safetensors(trunk_path, ple_path, cvec_path, cvec_alpha, err, exp_gpu0);
+    }
     auto t0 = std::chrono::steady_clock::now();
     if (!trunk_gguf.open(trunk_path, err)) return false;
     if (!ple_gguf.open(ple_path, err)) return false;
@@ -611,8 +615,460 @@ void Qwen4Model::destroy() {
         gpu[r].quarantined_slabs.clear();
     }
     trunk_gguf.close();
+    trunk_st.close();
+    fp8_ple = {};
     ple_gguf.close();
     cvec_gguf.close();
+}
+
+bool Qwen4Model::load_safetensors(const std::string& st_path,
+                                  const std::string& ple_path,
+                                  const std::string& cvec_path,
+                                  float cvec_alpha,
+                                  std::string& err,
+                                  int exp_gpu0) {
+    auto t0 = std::chrono::steady_clock::now();
+    if (!trunk_st.open(st_path, err)) return false;
+
+    const bool use_gguf_ple = (!ple_path.empty() && !SafetensorsModel::is_safetensors_path(ple_path));
+    const GgufTensor* t_ple_gguf = nullptr;
+    if (use_gguf_ple) {
+        if (!ple_gguf.open(ple_path, err)) return false;
+        t_ple_gguf = require_gguf_tensor(ple_gguf, "per_layer_token_embd.weight", err, Qwen4Config::kPleHeadDim);
+        if (!t_ple_gguf) return false;
+        if (t_ple_gguf->type != GgmlType::Q8_0) {
+            err = "per_layer_token_embd.weight must be Q8_0";
+            return false;
+        }
+        const uint64_t ple_total_rows = ple_head_offset[15] + ple_head_vocab[15];
+        if (!check_gguf_tensor_bytes(t_ple_gguf, ple_total_rows * (Qwen4Config::kPleHeadDim / 32) * sizeof(BlockQ8_0), err)) {
+            return false;
+        }
+        h_ple_table = reinterpret_cast<const BlockQ8_0*>(t_ple_gguf->data);
+        ::madvise(const_cast<uint8_t*>(t_ple_gguf->data), t_ple_gguf->nbytes, MADV_WILLNEED);
+    } else {
+        h_ple_table = nullptr;
+        if (!st_load_fp8_ple_table(trunk_st, fp8_ple, err)) return false;
+    }
+
+    has_cvec = false;
+    cvec_scale = cvec_alpha;
+    if (!cvec_path.empty()) {
+        if (!cvec_gguf.open(cvec_path, err)) return false;
+        has_cvec = true;
+    }
+
+    const StTensorView *t_embd = nullptr, *t_out = nullptr, *t_oh_d = nullptr, *t_oh_u = nullptr;
+    if (!st_require(trunk_st, "model.language_model.embed_tokens.weight", t_embd, err)) return false;
+    if (!st_require(trunk_st, "lm_head.weight", t_out, err)) return false;
+    if (!st_require(trunk_st, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", t_oh_d, err)) return false;
+    if (!st_require(trunk_st, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", t_oh_u, err)) return false;
+
+    h_token_embd     = nullptr;
+    h_token_embd_raw = t_embd->data;
+    token_embd_type  = (t_embd->dtype == StDtype::BF16) ? GgmlType::BF16
+                     : (t_embd->dtype == StDtype::F16)  ? GgmlType::F16
+                     : GgmlType::F32;
+    ::madvise(const_cast<uint8_t*>(t_embd->data), t_embd->nbytes, MADV_WILLNEED);
+
+    is_q4_moe      = true;
+    is_nvfp4_moe   = true;
+    is_q6k_lm      = false;
+    is_q6k_hc      = false;
+    dense_q41_mask = silex_dense_q41_mask(/*is_q4_moe=*/true);
+
+    // Step 1: Probe & quarantine bad physical VRAM slabs on both GPUs in parallel
+    {
+        std::thread q0([&] { gpu[0].clean_vram_bytes = quarantine_bad_vram(0, gpu[0].quarantined_slabs); });
+        std::thread q1([&] { gpu[1].clean_vram_bytes = quarantine_bad_vram(1, gpu[1].quarantined_slabs); });
+        q0.join();
+        q1.join();
+    }
+
+    // Step 2: Dynamic EP=2 shared-expert replication (NVFP4 expert across 40L = 70.78 MB!)
+    // Always anchor the nominal split at 128/128 (matching GGUF is_q4_moe) so asymmetric VRAM
+    // is handled cleanly by extra0/extra1 replication and ep_sh_lo/ep_sh_hi stay within [0..256].
+    (void)exp_gpu0;
+    const int n_exp0 = 128;
+    const int n_exp1 = Qwen4Config::kExperts - n_exp0;
+    int extra0 = 0, extra1 = 0;
+    {
+        double reserve_gb = 13.5;
+        if (const char* er = std::getenv("SILEX_EP_RESERVE_GB"); er && *er) {
+            double v = std::atof(er);
+            if (v >= 11.5 && v <= 20.0) reserve_gb = v;
+        }
+        const double kBasePlusReserveBytes = reserve_gb * 1024.0 * 1024.0 * 1024.0;
+        constexpr double kNvfp4ExpBytesAll40 = 40.0 * (1024.0 * 1152.0 + 2048.0 * 288.0); // 70.78 MB/exp
+        int env_sh = -1;
+        if (const char* e = std::getenv("SILEX_EP_SHARED"); e && *e) env_sh = std::atoi(e);
+        if (env_sh != 0) {
+            int max_e0 = std::max(0, int(std::floor((double(gpu[0].clean_vram_bytes) - kBasePlusReserveBytes) / kNvfp4ExpBytesAll40)));
+            int max_e1 = std::max(0, int(std::floor((double(gpu[1].clean_vram_bytes) - kBasePlusReserveBytes) / kNvfp4ExpBytesAll40)));
+            max_e0 = std::min(n_exp1, (max_e0 / 4) * 4);
+            max_e1 = std::min(n_exp0, (max_e1 / 4) * 4);
+            if (env_sh > 0) {
+                int half_req = env_sh / 2;
+                extra0 = std::min(max_e0, half_req);
+                extra1 = std::min(max_e1, env_sh - extra0);
+            } else {
+                extra0 = max_e0;
+                extra1 = max_e1;
+            }
+        }
+    }
+    const int ep_sh_lo = std::max(0, n_exp0 - extra1);
+    const int ep_sh_hi = std::min(Qwen4Config::kExperts, n_exp0 + extra0);
+
+    const bool no_q6k_lm = []() {
+        const char* e = std::getenv("SILEX_NO_Q6K");
+        return (e && *e && std::atoi(e) != 0);
+    }();
+    is_q6k_lm = !no_q6k_lm;
+
+    // Step 3: Build per-GPU arenas from safetensors
+    ArenaBuilder ab[2];
+    for (int r = 0; r < 2; ++r) {
+        gpu[r].dev_id = r;
+        gpu[r].exp_own_base  = (r == 0) ? 0 : n_exp0;
+        gpu[r].exp_own_count = (r == 0) ? n_exp0 : n_exp1;
+        gpu[r].exp_base      = (r == 0) ? 0 : ep_sh_lo;
+        gpu[r].exp_count     = (r == 0) ? ep_sh_hi : (Qwen4Config::kExperts - ep_sh_lo);
+        gpu[r].ep_sh_lo      = ep_sh_lo;
+        gpu[r].ep_sh_hi      = ep_sh_hi;
+        gpu[r].lm_rows       = Qwen4Config::kVocab / 2;
+        gpu[r].lm_row_offset = r * gpu[r].lm_rows;
+
+        if (!st_add_f32_vec(ab[r], trunk_st, "model.language_model.hyper_connection_mixer.hc_norm.weight",
+                            8192, &gpu[r].out_hc_norm, err, 1.0f)) return false;
+        ab[r].add_st_q8_tensor(t_oh_d, 0, 256, 8192, &gpu[r].out_hc_down);
+        ab[r].add_hc_up_transposed_st(t_oh_u, &gpu[r].out_hc_up_t);
+        if (is_q6k_lm) {
+            st_add_q6k_rows_mt(ab[r], t_out, size_t(gpu[r].lm_row_offset), size_t(gpu[r].lm_rows), 2048, &gpu[r].lm_head_q6k);
+        } else {
+            st_add_q8_rows_mt(ab[r], t_out, size_t(gpu[r].lm_row_offset), size_t(gpu[r].lm_rows), 2048, &gpu[r].lm_head_local);
+        }
+
+        for (int il = 0; il < Qwen4Config::kLayers; ++il) {
+            const std::string lp = "model.language_model.layers." + std::to_string(il) + ".";
+            auto& lw = gpu[r].layers[il];
+
+            auto add_hc = [&](const std::string& hcp, const float** norm_dst, MatQ8_0* down_inj_dst, MatQ8_0* up_t_dst) -> bool {
+                if (!st_add_f32_vec(ab[r], trunk_st, lp + hcp + ".hc_norm.weight", 8192, norm_dst, err, 1.0f)) return false;
+                const StTensorView *td = nullptr, *ti = nullptr, *tu = nullptr;
+                if (!st_require(trunk_st, lp + hcp + ".input_mix_weight_down.weight", td, err)) return false;
+                if (!st_require(trunk_st, lp + hcp + ".block_inject_weight.weight", ti, err)) return false;
+                if (!st_require(trunk_st, lp + hcp + ".input_mix_weight_up.weight", tu, err)) return false;
+                ab[r].add_q8_custom(260, 8192, down_inj_dst, [td, ti](int8_t* qs, uint16_t* d) {
+                    std::string e;
+                    if (!unpack_st_rows_to_soa_q8_checked(td, 0, 256, 8192, qs, d, e) ||
+                        !unpack_st_rows_to_soa_q8_checked(ti, 0, 4,   8192, qs + 256ULL * 8192, d + 256ULL * 256, e)) {
+                        std::fprintf(stderr, "[silex] FATAL HC unpack: %s\n", e.c_str()); std::abort();
+                    }
+                });
+                ab[r].add_hc_up_transposed_st(tu, up_t_dst);
+                return true;
+            };
+            if (!add_hc("attn_hyper_connection", &lw.hc_attn_norm, &lw.hc_attn_down_inj, &lw.hc_attn_up_t)) return false;
+            if (!add_hc("mlp_hyper_connection",  &lw.hc_ffn_norm,  &lw.hc_ffn_down_inj,  &lw.hc_ffn_up_t))  return false;
+
+            if (!Qwen4Config::is_qsa(il)) {
+                const StTensorView *t_qkv = nullptr, *t_z = nullptr, *t_a = nullptr, *t_b = nullptr;
+                const StTensorView *t_alog = nullptr, *t_dt = nullptr, *t_conv = nullptr, *t_sout = nullptr;
+                if (!st_require(trunk_st, lp + "linear_attn.in_proj_qkv.weight", t_qkv, err)) return false;
+                if (!st_require(trunk_st, lp + "linear_attn.in_proj_z.weight",   t_z,   err)) return false;
+                if (!st_require(trunk_st, lp + "linear_attn.in_proj_a.weight",   t_a,   err)) return false;
+                if (!st_require(trunk_st, lp + "linear_attn.in_proj_b.weight",   t_b,   err)) return false;
+                if (!st_require(trunk_st, lp + "linear_attn.A_log",              t_alog,err)) return false;
+                if (!st_require(trunk_st, lp + "linear_attn.dt_bias",            t_dt,  err)) return false;
+                if (!st_require(trunk_st, lp + "linear_attn.conv1d.weight",      t_conv,err)) return false;
+                if (!st_require(trunk_st, lp + "linear_attn.out_proj.weight",    t_sout,err)) return false;
+
+                // GDN V-head permutation: GPU r owns k_heads [r*8..r*8+7] and HF V-heads {2*(r*8+j), 2*(r*8+j)+1}!
+                auto fill_gdn_in_f32 = [r, t_qkv, t_z, t_a, t_b](float* dst) {
+                    std::string e;
+                    size_t dr = 0;
+                    auto cp = [&](const StTensorView* t, size_t sr, size_t cnt) {
+                        if (!unpack_st_rows_to_f32_checked(t, sr, cnt, 2048, dst + dr * 2048, e)) {
+                            std::fprintf(stderr, "[silex] FATAL GDN in unpack: %s\n", e.c_str()); std::abort();
+                        }
+                        dr += cnt;
+                    };
+                    cp(t_qkv, size_t(r) * 1024, 1024);        // Q[8 heads]
+                    cp(t_qkv, 2048 + size_t(r) * 1024, 1024); // K[8 heads]
+                    for (int pass = 0; pass < 2; ++pass) {
+                        for (int j = 0; j < 8; ++j) {
+                            const int hv = 2 * (r * 8 + j) + pass;
+                            cp(t_qkv, 4096 + size_t(hv) * 128, 128);
+                        }
+                    }
+                    for (int pass = 0; pass < 2; ++pass) {
+                        for (int j = 0; j < 8; ++j) {
+                            const int hv = 2 * (r * 8 + j) + pass;
+                            cp(t_z, size_t(hv) * 128, 128);
+                        }
+                    }
+                    for (int pass = 0; pass < 2; ++pass)
+                        for (int j = 0; j < 8; ++j) cp(t_a, size_t(2 * (r * 8 + j) + pass), 1);
+                    for (int pass = 0; pass < 2; ++pass)
+                        for (int j = 0; j < 8; ++j) cp(t_b, size_t(2 * (r * 8 + j) + pass), 1);
+                };
+                if (dense_q41_mask & 1) {
+                    ab[r].add_q41_custom(Qwen4Config::kGdnLocalInProj, 2048, &lw.gdn_in_proj_q41, fill_gdn_in_f32);
+                } else {
+                    ab[r].add_q8_custom(Qwen4Config::kGdnLocalInProj, 2048, &lw.gdn_in_proj,
+                        [fill_gdn_in_f32](int8_t* qs, uint16_t* d) {
+                            std::vector<float> f32(size_t(Qwen4Config::kGdnLocalInProj) * 2048);
+                            fill_gdn_in_f32(f32.data());
+                            for (size_t row = 0; row < Qwen4Config::kGdnLocalInProj; ++row) {
+                                quantize_f32_row_to_q8_soa(f32.data() + row * 2048, 2048, qs + row * 2048, d + row * 64);
+                            }
+                        });
+                }
+
+                // A_log -> -exp(A_log) and dt_bias, sliced to local 16 V-heads
+                std::vector<float> alog_f(32), dt_f(32);
+                if (!read_st_1d_f32(t_alog, 32, alog_f.data(), err) ||
+                    !read_st_1d_f32(t_dt,   32, dt_f.data(),   err)) return false;
+                {
+                    std::vector<uint8_t> ba(16 * sizeof(float)), bd(16 * sizeof(float));
+                    float* oa = reinterpret_cast<float*>(ba.data());
+                    float* od = reinterpret_cast<float*>(bd.data());
+                    for (int pass = 0; pass < 2; ++pass) {
+                        for (int j = 0; j < 8; ++j) {
+                            const int hv = 2 * (r * 8 + j) + pass;
+                            oa[pass * 8 + j] = -std::exp(alog_f[size_t(hv)]);
+                            od[pass * 8 + j] = dt_f[size_t(hv)];
+                        }
+                    }
+                    ab[r].add_owned(std::move(ba), &lw.ssm_a_local);
+                    ab[r].add_owned(std::move(bd), &lw.ssm_dt_local);
+                }
+
+                // conv1d [8192, 1, 4] -> local [4096, 4] with V-head permutation
+                {
+                    std::vector<float> cf(8192ULL * 4);
+                    if (!read_st_1d_f32(t_conv, 8192ULL * 4, cf.data(), err)) return false;
+                    std::vector<uint8_t> buf(4096ULL * 4 * sizeof(float));
+                    float* out = reinterpret_cast<float*>(buf.data());
+                    std::memcpy(out + 0 * 4,    cf.data() + (size_t(r) * 1024) * 4,        1024 * 4 * sizeof(float));
+                    std::memcpy(out + 1024 * 4, cf.data() + (2048 + size_t(r) * 1024) * 4, 1024 * 4 * sizeof(float));
+                    size_t dst_c = 2048;
+                    for (int pass = 0; pass < 2; ++pass) {
+                        for (int j = 0; j < 8; ++j) {
+                            const int hv = 2 * (r * 8 + j) + pass;
+                            std::memcpy(out + dst_c * 4, cf.data() + (4096 + size_t(hv) * 128) * 4, 128 * 4 * sizeof(float));
+                            dst_c += 128;
+                        }
+                    }
+                    ab[r].add_owned(std::move(buf), &lw.ssm_conv1d_local);
+                }
+
+                // linear_attn.norm.weight has NO +1 offset!
+                if (!st_add_f32_vec(ab[r], trunk_st, lp + "linear_attn.norm.weight", 128, &lw.ssm_norm, err, 0.0f)) return false;
+
+                // out_proj [2048, 4096] -> column-slice local 16 V-heads
+                auto fill_ssm_out_f32 = [r, t_sout](float* dst) {
+                    std::string e;
+                    std::vector<float> tmp(2048ULL * 4096);
+                    if (!unpack_st_rows_to_f32_checked(t_sout, 0, 2048, 4096, tmp.data(), e)) {
+                        std::fprintf(stderr, "[silex] FATAL ssm_out unpack: %s\n", e.c_str()); std::abort();
+                    }
+                    for (size_t row = 0; row < 2048; ++row) {
+                        const float* rf = tmp.data() + row * 4096;
+                        float* df = dst + row * 2048;
+                        for (int pass = 0; pass < 2; ++pass) {
+                            for (int j = 0; j < 8; ++j) {
+                                const int hv = 2 * (r * 8 + j) + pass;
+                                std::memcpy(df + (pass * 8 + j) * 128, rf + size_t(hv) * 128, 128 * sizeof(float));
+                            }
+                        }
+                    }
+                };
+                if (dense_q41_mask & 2) {
+                    ab[r].add_q41_custom(2048, 2048, &lw.ssm_out_local_q41, fill_ssm_out_f32);
+                } else {
+                    ab[r].add_q8_custom(2048, 2048, &lw.ssm_out_local, [fill_ssm_out_f32](int8_t* qs, uint16_t* d) {
+                        std::vector<float> f32(2048ULL * 2048);
+                        fill_ssm_out_f32(f32.data());
+                        for (size_t row = 0; row < 2048; ++row) {
+                            quantize_f32_row_to_q8_soa(f32.data() + row * 2048, 2048, qs + row * 2048, d + row * 64);
+                        }
+                    });
+                }
+            } else {
+                const StTensorView *t_q = nullptr, *t_k = nullptr, *t_v = nullptr, *t_iqk = nullptr, *t_o = nullptr;
+                if (!st_require(trunk_st, lp + "self_attn.q_proj.weight", t_q, err)) return false;
+                if (!st_require(trunk_st, lp + "self_attn.k_proj.weight", t_k, err)) return false;
+                if (!st_require(trunk_st, lp + "self_attn.v_proj.weight", t_v, err)) return false;
+                if (!st_require(trunk_st, lp + "self_attn.indexer.index_qk_proj.weight", t_iqk, err)) return false;
+                if (!st_require(trunk_st, lp + "self_attn.o_proj.weight", t_o, err)) return false;
+
+                if (dense_q41_mask & 4) {
+                    ab[r].add_q41_custom(Qwen4Config::kQsaLocalQKVIdx, 2048, &lw.qsa_qkv_idx_proj_q41,
+                        [r, t_q, t_k, t_v, t_iqk](float* dst) {
+                            std::string e;
+                            if (!unpack_st_rows_to_f32_checked(t_q,   size_t(r) * 4096, 4096, 2048, dst + 0,               e) ||
+                                !unpack_st_rows_to_f32_checked(t_k,   size_t(r) * 256,  256,  2048, dst + 4096ULL * 2048,  e) ||
+                                !unpack_st_rows_to_f32_checked(t_v,   size_t(r) * 256,  256,  2048, dst + 4352ULL * 2048,  e) ||
+                                !unpack_st_rows_to_f32_checked(t_iqk, 0,                640,  2048, dst + 4608ULL * 2048,  e)) {
+                                std::fprintf(stderr, "[silex] FATAL QSA QKV unpack: %s\n", e.c_str()); std::abort();
+                            }
+                        });
+                } else {
+                    ab[r].add_q8_custom(Qwen4Config::kQsaLocalQKVIdx, 2048, &lw.qsa_qkv_idx_proj,
+                        [r, t_q, t_k, t_v, t_iqk](int8_t* qs, uint16_t* d) {
+                            std::string e;
+                            if (!unpack_st_rows_to_soa_q8_checked(t_q,   size_t(r) * 4096, 4096, 2048, qs + 0,              d + 0,            e) ||
+                                !unpack_st_rows_to_soa_q8_checked(t_k,   size_t(r) * 256,  256,  2048, qs + 4096ULL * 2048, d + 4096ULL * 64, e) ||
+                                !unpack_st_rows_to_soa_q8_checked(t_v,   size_t(r) * 256,  256,  2048, qs + 4352ULL * 2048, d + 4352ULL * 64, e) ||
+                                !unpack_st_rows_to_soa_q8_checked(t_iqk, 0,                640,  2048, qs + 4608ULL * 2048, d + 4608ULL * 64, e)) {
+                                std::fprintf(stderr, "[silex] FATAL QSA QKV Q8 unpack: %s\n", e.c_str()); std::abort();
+                            }
+                        });
+                }
+                if (!st_add_f32_vec(ab[r], trunk_st, lp + "self_attn.q_norm.weight", 256, &lw.attn_q_norm, err, 1.0f)) return false;
+                if (!st_add_f32_vec(ab[r], trunk_st, lp + "self_attn.k_norm.weight", 256, &lw.attn_k_norm, err, 1.0f)) return false;
+
+                if (dense_q41_mask & 8) {
+                    ab[r].add_q41_custom(2048, 2048, &lw.attn_output_local_q41, [r, t_o](float* dst) {
+                        std::string e;
+                        std::vector<float> tmp(2048ULL * 4096);
+                        if (!unpack_st_rows_to_f32_checked(t_o, 0, 2048, 4096, tmp.data(), e)) { std::abort(); }
+                        for (size_t row = 0; row < 2048; ++row)
+                            std::memcpy(dst + row * 2048, tmp.data() + row * 4096 + size_t(r) * 2048, 2048 * sizeof(float));
+                    });
+                } else {
+                    ab[r].add_q8_custom(2048, 2048, &lw.attn_output_local, [r, t_o](int8_t* qs, uint16_t* d) {
+                        std::string e;
+                        std::vector<int8_t>   tmp_q(2048ULL * 4096);
+                        std::vector<uint16_t> tmp_d(2048ULL * 128);
+                        if (!unpack_st_rows_to_soa_q8_checked(t_o, 0, 2048, 4096, tmp_q.data(), tmp_d.data(), e)) { std::abort(); }
+                        for (size_t row = 0; row < 2048; ++row) {
+                            std::memcpy(qs + row * 2048, tmp_q.data() + row * 4096 + size_t(r) * 2048, 2048);
+                            std::memcpy(d  + row * 64,   tmp_d.data() + row * 128  + size_t(r) * 64,   64 * sizeof(uint16_t));
+                        }
+                    });
+                }
+                if (!st_add_f32_vec(ab[r], trunk_st, lp + "self_attn.indexer.q_layernorm.weight", 128, &lw.idx_q_norm, err, 1.0f)) return false;
+                if (!st_add_f32_vec(ab[r], trunk_st, lp + "self_attn.indexer.k_layernorm.weight", 128, &lw.idx_k_norm, err, 1.0f)) return false;
+            }
+
+            if (il == Qwen4Config::kPleLayer) {
+                const StTensorView *t_pk = nullptr, *t_pv = nullptr;
+                if (!st_require(trunk_st, lp + "ple.key_proj.weight",   t_pk, err)) return false;
+                if (!st_require(trunk_st, lp + "ple.value_proj.weight", t_pv, err)) return false;
+                ab[r].add_q8_custom(10240, 2048, &lw.ple_key_val, [t_pk, t_pv](int8_t* qs, uint16_t* d) {
+                    std::string e;
+                    if (!unpack_st_rows_to_soa_q8_checked(t_pk, 0, 8192, 2048, qs,                 d,                e) ||
+                        !unpack_st_rows_to_soa_q8_checked(t_pv, 0, 2048, 2048, qs + 8192ULL * 2048, d + 8192ULL * 64, e)) {
+                        std::abort();
+                    }
+                });
+                if (!st_add_f32_vec(ab[r], trunk_st, lp + "ple.norm_key.weight",   8192, &lw.ple_norm_key,   err, 1.0f)) return false;
+                if (!st_add_f32_vec(ab[r], trunk_st, lp + "ple.norm_query.weight", 8192, &lw.ple_norm_query, err, 1.0f)) return false;
+                if (!st_add_f32_vec(ab[r], trunk_st, lp + "ple.norm_conv.weight",  8192, &lw.ple_norm_conv,  err, 1.0f)) return false;
+                if (!st_add_f16_mat(ab[r], trunk_st, lp + "ple.conv1d.weight",     8192ULL * 4, &lw.ple_conv1d, err)) return false;
+            }
+
+            // Router + Shared expert
+            const StTensorView* t_gi = nullptr;
+            if (!st_require(trunk_st, lp + "mlp.gate.weight", t_gi, err)) return false;
+            if (!st_add_f32_vec(ab[r], trunk_st, lp + "mlp.gate.weight", 256ULL * 2048, &lw.ffn_gate_inp, err, 0.0f)) return false;
+            ab[r].add_st_q8_tensor(t_gi, 0, 256, 2048, &lw.ffn_gate_inp_q8);
+            if (!st_add_f32_vec(ab[r], trunk_st, lp + "mlp.shared_expert_gate.weight", 2048, &lw.ffn_gate_inp_shexp, err, 0.0f)) return false;
+            {
+                const StTensorView *t_sg = nullptr, *t_su = nullptr, *t_sd = nullptr;
+                if (!st_require(trunk_st, lp + "mlp.shared_expert.gate_proj.weight", t_sg, err)) return false;
+                if (!st_require(trunk_st, lp + "mlp.shared_expert.up_proj.weight",   t_su, err)) return false;
+                if (!st_require(trunk_st, lp + "mlp.shared_expert.down_proj.weight", t_sd, err)) return false;
+                if (dense_q41_mask & 16) {
+                    ab[r].add_q41_custom(1024, 2048, &lw.ffn_gate_up_shexp_q41, [t_sg, t_su](float* dst) {
+                        std::string e;
+                        std::vector<float> gf(512ULL * 2048), uf(512ULL * 2048);
+                        if (!unpack_st_rows_to_f32_checked(t_sg, 0, 512, 2048, gf.data(), e) ||
+                            !unpack_st_rows_to_f32_checked(t_su, 0, 512, 2048, uf.data(), e)) { std::abort(); }
+                        for (size_t row = 0; row < 512; ++row) {
+                            std::memcpy(dst + (row * 2 + 0) * 2048, gf.data() + row * 2048, 2048 * sizeof(float));
+                            std::memcpy(dst + (row * 2 + 1) * 2048, uf.data() + row * 2048, 2048 * sizeof(float));
+                        }
+                    });
+                } else {
+                    ab[r].add_q8_custom(1024, 2048, &lw.ffn_gate_up_shexp, [t_sg, t_su](int8_t* qs, uint16_t* d) {
+                        std::string e;
+                        std::vector<int8_t>   gq(512ULL * 2048), uq(512ULL * 2048);
+                        std::vector<uint16_t> gd(512ULL * 64),   ud(512ULL * 64);
+                        if (!unpack_st_rows_to_soa_q8_checked(t_sg, 0, 512, 2048, gq.data(), gd.data(), e) ||
+                            !unpack_st_rows_to_soa_q8_checked(t_su, 0, 512, 2048, uq.data(), ud.data(), e)) { std::abort(); }
+                        for (size_t row = 0; row < 512; ++row) {
+                            std::memcpy(qs + (row * 2 + 0) * 2048, gq.data() + row * 2048, 2048);
+                            std::memcpy(d  + (row * 2 + 0) * 64,   gd.data() + row * 64,   64 * sizeof(uint16_t));
+                            std::memcpy(qs + (row * 2 + 1) * 2048, uq.data() + row * 2048, 2048);
+                            std::memcpy(d  + (row * 2 + 1) * 64,   ud.data() + row * 64,   64 * sizeof(uint16_t));
+                        }
+                    });
+                }
+                ab[r].add_st_q8_tensor(t_sd, 0, 2048, 512, &lw.ffn_down_shexp);
+            }
+
+            // Routed NVFP4 experts
+            std::vector<StExpertPtrs> exps;
+            if (!st_resolve_layer_experts(trunk_st, il, gpu[r].exp_base, gpu[r].exp_count, exps, err)) return false;
+            st_add_nvfp4_experts(ab[r], std::move(exps), &lw.ffn_gate_up_exps_nvfp4, &lw.ffn_down_exps_nvfp4);
+
+            if (has_cvec && il >= 1 && il <= 39) {
+                const GgufTensor* tc = cvec_gguf.find("direction." + std::to_string(il));
+                if (tc) ab[r].add_raw(tc->data, tc->nbytes, &lw.cvec_dir);
+            }
+        }
+    }
+
+    // Step 4: Parallel upload to GPU 0 and GPU 1 + host embd/PLE prefault
+    bool ok0 = false, ok1 = false;
+    std::string err0, err1;
+    std::thread th0([&] { ok0 = ab[0].upload(0, &gpu[0].vram_arena, &gpu[0].vram_bytes, err0); });
+    std::thread th1([&] { ok1 = ab[1].upload(1, &gpu[1].vram_arena, &gpu[1].vram_bytes, err1); });
+    std::thread pf_emb([&] { prefault_host_mmap_mt(t_embd->data, t_embd->nbytes, 1); });
+    std::thread pf_ple([&] {
+        if (t_ple_gguf) prefault_host_mmap_mt(t_ple_gguf->data, t_ple_gguf->nbytes, 4);
+    });
+    th0.join();
+    th1.join();
+    pf_emb.join();
+    pf_ple.join();
+    if (!ok0 || !ok1) {
+        err = !ok0 ? err0 : err1;
+        destroy();
+        return false;
+    }
+
+    for (int r = 0; r < 2; ++r) {
+        for (int il = 0; il < Qwen4Config::kLayers; ++il) {
+            if (!Qwen4Config::is_qsa(il)) continue;
+            auto& lw = gpu[r].layers[il];
+            if (dense_q41_mask & 4) {
+                lw.qsa_qkv_proj_q41 = lw.qsa_qkv_idx_proj_q41;
+                lw.qsa_qkv_proj_q41.rows = 4608;
+                lw.idx_qk_proj_q41.w_pair = lw.qsa_qkv_idx_proj_q41.w_pair + size_t(4608 / 16) * (2048 / 64) * 32;
+                lw.idx_qk_proj_q41.dm     = lw.qsa_qkv_idx_proj_q41.dm     + size_t(4608 / 16) * (2048 / 32) * 16;
+                lw.idx_qk_proj_q41.rows   = 640;
+                lw.idx_qk_proj_q41.cols   = 2048;
+            } else {
+                lw.qsa_qkv_proj = lw.qsa_qkv_idx_proj;
+                lw.idx_qk_proj.qs = lw.qsa_qkv_idx_proj.qs + 4608ULL * 2048;
+                lw.idx_qk_proj.d  = lw.qsa_qkv_idx_proj.d  + 4608ULL * 64;
+            }
+        }
+    }
+
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("[silex] Loaded NVFP4+FP8 SOA TP=2/EP=2 (dense_q41=0x%x, q6k_lm=%d, ple=%s, %d/%d experts, %d shared [%d..%d)) in %.2f s | "
+                "GPU0=%.2f/%.2f GiB clean, GPU1=%.2f/%.2f GiB clean\n",
+                dense_q41_mask, is_q6k_lm ? 1 : 0, use_gguf_ple ? "Q8_0" : "FP8",
+                gpu[0].exp_count, gpu[1].exp_count, std::max(0, ep_sh_hi - ep_sh_lo), ep_sh_lo, ep_sh_hi, sec,
+                gpu[0].vram_bytes / 1073741824.0, gpu[0].clean_vram_bytes / 1073741824.0,
+                gpu[1].vram_bytes / 1073741824.0, gpu[1].clean_vram_bytes / 1073741824.0);
+    return true;
 }
 
 void Qwen4Model::lookup_token_embd(int32_t tok, float* out_f32) const {
@@ -623,9 +1079,15 @@ void Qwen4Model::lookup_token_embd(int32_t tok, float* out_f32) const {
 }
 
 void Qwen4Model::lookup_ple_embd(int32_t tok_cur, int32_t tok_prev1, int32_t tok_prev2, float* out_f32) const {
-    lookup_ple_embd_host(h_ple_table, ple_mult, ple_head_vocab, ple_head_offset,
-                         tok_cur, tok_prev1, tok_prev2,
-                         Qwen4Config::kVocab, Qwen4Config::kPleEosId, Qwen4Config::kPleHeadDim, out_f32);
+    if (fp8_ple.valid) {
+        lookup_ple_embd_fp8_host(fp8_ple, ple_mult, ple_head_vocab, ple_head_offset,
+                                 tok_cur, tok_prev1, tok_prev2,
+                                 Qwen4Config::kVocab, Qwen4Config::kPleEosId, Qwen4Config::kPleHeadDim, out_f32);
+    } else {
+        lookup_ple_embd_host(h_ple_table, ple_mult, ple_head_vocab, ple_head_offset,
+                             tok_cur, tok_prev1, tok_prev2,
+                             Qwen4Config::kVocab, Qwen4Config::kPleEosId, Qwen4Config::kPleHeadDim, out_f32);
+    }
 }
 
 } // namespace q4

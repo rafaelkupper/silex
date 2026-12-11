@@ -1052,8 +1052,8 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
 def main():
     ap = argparse.ArgumentParser(description="Silex OpenAI HTTP/SSE server for Qwen4-35B-A3B")
     ap.add_argument("--daemon", default="./build/silex-daemon")
-    ap.add_argument("--trunk", required=True, help="Path to 40-layer trunk GGUF (UD-IQ4_XS or Q8_0)")
-    ap.add_argument("--ple", required=True, help="Path to PLE table GGUF (per_layer_token_embd.weight)")
+    ap.add_argument("--trunk", required=True, help="Path to 40-layer trunk GGUF (UD-IQ4_XS/Q8_0) or NVFP4+FP8 safetensors dir")
+    ap.add_argument("--ple", default="-", help="Path to PLE table GGUF (optional for NVFP4+FP8 safetensors dirs with native FP8 PLE)")
     ap.add_argument("--tokenizer", default=os.environ.get("SILEX_TOKENIZER", ""),
                     help="Path to Hugging Face tokenizer.json or tokenizer directory (or SILEX_TOKENIZER env)")
     ap.add_argument("--dflash2", default="-", help="Optional DFlash2 .pack drafter path")

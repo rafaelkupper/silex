@@ -607,7 +607,14 @@ void Qwen4Engine::record_step_rank(int r, bool include_lm_head) {
             s.moe_logits, s.moe_local_e, s.moe_local_w, s.moe_n_local,
             gm.exp_base, gm.exp_count, gm.exp_own_base, gm.exp_own_count);
 
-        if (model_->is_q4_moe) {
+        if (model_->is_nvfp4_moe) {
+            k_moe_gate_up_quant_nvfp4_prmt_t1<<<dim3(16, 8), 256, 0, s.comp_s>>>(
+                lw.ffn_gate_up_exps_nvfp4, s.cur_qs, s.cur_d, s.moe_local_e, s.moe_n_local,
+                s.moe_hid_qs, s.moe_hid_d, s.moe_hid_s);
+            k_moe_down_reduce_nvfp4_prmt_t1<<<2048 / 16, 256, 0, s.comp_s>>>(
+                lw.ffn_down_exps_nvfp4, s.moe_hid_qs, s.moe_hid_d,
+                s.moe_local_e, s.moe_local_w, s.moe_n_local, s.moe_partial_f);
+        } else if (model_->is_q4_moe) {
             k_moe_gate_up_quant_iq4_xs_prmt_t1<<<dim3(16, 8), 256, 0, s.comp_s>>>(
                 lw.ffn_gate_up_exps_iq4, s.cur_qs, s.cur_d, s.moe_local_e, s.moe_n_local,
                 s.moe_hid_qs, s.moe_hid_d, s.moe_hid_s);
@@ -1251,7 +1258,47 @@ void Qwen4Engine::record_batch_rank(
         }
 
         const int max_tiles = std::min(512, gm.exp_count + (T * 8 + 63) / 64);
-        if (model_->is_q4_moe) {
+        if (model_->is_nvfp4_moe) {
+            if (use_tc) {
+                k_moe_prefill_tc_gate_up_nvfp4<<<dim3(512 / 32, max_tiles), 256, 0, s.comp_s>>>(
+                    lw.ffn_gate_up_exps_nvfp4, s.b_cur_qs, s.b_cur_d,
+                    s.b_moe_tile_e, s.b_moe_tile_p0, s.b_moe_tile_nt, s.b_moe_n_tiles,
+                    s.b_moe_pair_tok, s.b_moe_pair_hid);
+                k_quant_moe_pairs_to_q8<<<T * 8, 128, 0, s.comp_s>>>(
+                    s.b_moe_pair_hid, s.b_moe_uniq_off, s.b_moe_n_uniq,
+                    s.b_moe_pair_qs, s.b_moe_pair_d, s.b_moe_pair_s);
+                k_moe_prefill_tc_down_nvfp4<<<dim3(2048 / 64, max_tiles), 256, 0, s.comp_s>>>(
+                    lw.ffn_down_exps_nvfp4, s.b_moe_pair_qs, s.b_moe_pair_d,
+                    s.b_moe_tile_e, s.b_moe_tile_p0, s.b_moe_tile_nt, s.b_moe_n_tiles, s.b_moe_pair_out);
+                k_moe_reduce_det_batch<<<dim3(2048 / 256, T), 256, 0, s.comp_s>>>(
+                    s.b_moe_pair_out, s.b_moe_slot2pair, s.b_moe_local_w, s.b_moe_n_local, s.b_moe_partial_f);
+            } else {
+                const bool use_moe_hw16 = silex_moe_hw16();
+                if (use_moe_hw16 && T <= 8) {
+                    k_moe_batch_gate_up_quant_nvfp4_hw16<<<dim3(16, max_u), 512, 0, s.comp_s>>>(
+                        lw.ffn_gate_up_exps_nvfp4, s.b_cur_qs, s.b_cur_d,
+                        s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_tok,
+                        s.b_moe_pair_qs, s.b_moe_pair_d, s.b_moe_pair_s);
+                } else {
+                    k_moe_batch_gate_up_quant_nvfp4_prmt<<<dim3(16, max_u), 256, 0, s.comp_s>>>(
+                        lw.ffn_gate_up_exps_nvfp4, s.b_cur_qs, s.b_cur_d,
+                        s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_tok,
+                        s.b_moe_pair_qs, s.b_moe_pair_d, s.b_moe_pair_s);
+                }
+                if (use_q4_atomic) {
+                    k_moe_batch_down_nvfp4_prmt_atomic<<<dim3(128, std::min(16, max_u)), 256, 0, s.comp_s>>>(
+                        lw.ffn_down_exps_nvfp4, s.b_moe_pair_qs, s.b_moe_pair_d,
+                        s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq,
+                        s.b_moe_pair_tok, q4_pw, s.b_moe_partial_f);
+                } else {
+                    k_moe_batch_down_nvfp4_prmt<<<dim3(128, max_u), 256, 0, s.comp_s>>>(
+                        lw.ffn_down_exps_nvfp4, s.b_moe_pair_qs, s.b_moe_pair_d,
+                        s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_out);
+                    k_moe_reduce_det_batch<<<dim3(2048 / 256, T), 256, 0, s.comp_s>>>(
+                        s.b_moe_pair_out, s.b_moe_slot2pair, s.b_moe_local_w, s.b_moe_n_local, s.b_moe_partial_f);
+                }
+            }
+        } else if (model_->is_q4_moe) {
             if (use_tc) {
                 // 64B-coalesced SM86 INT8 Tensor-Core MoE Prefill (parallel 64-tok tiles, 256 threads!)
                 k_moe_prefill_tc_gate_up_iq4_xs<<<dim3(512 / 32, max_tiles), 256, 0, s.comp_s>>>(
@@ -2340,7 +2387,23 @@ void Qwen4Engine::record_ragged_rank(int r, int B, bool need_sampling_stats, flo
                 s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_tok, s.b_moe_slot2pair);
         }
 
-        if (model_->is_q4_moe) {
+        if (model_->is_nvfp4_moe) {
+            const bool use_moe_hw16 = silex_moe_hw16();
+            if (use_moe_hw16 && B <= 8) {
+                k_moe_batch_gate_up_quant_nvfp4_hw16<<<dim3(16, max_u), 512, 0, s.comp_s>>>(
+                    lw.ffn_gate_up_exps_nvfp4, s.b_cur_qs, s.b_cur_d,
+                    s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_tok,
+                    s.b_moe_pair_qs, s.b_moe_pair_d, s.b_moe_pair_s);
+            } else {
+                k_moe_batch_gate_up_quant_nvfp4_prmt<<<dim3(16, max_u), 256, 0, s.comp_s>>>(
+                    lw.ffn_gate_up_exps_nvfp4, s.b_cur_qs, s.b_cur_d,
+                    s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_tok,
+                    s.b_moe_pair_qs, s.b_moe_pair_d, s.b_moe_pair_s);
+            }
+            k_moe_batch_down_nvfp4_prmt<<<dim3(128, max_u), 256, 0, s.comp_s>>>(
+                lw.ffn_down_exps_nvfp4, s.b_moe_pair_qs, s.b_moe_pair_d,
+                s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_out);
+        } else if (model_->is_q4_moe) {
             const bool use_moe_hw16 = silex_moe_hw16();
             if (use_moe_hw16 && B <= 8) {
                 k_moe_batch_gate_up_quant_iq4_xs_hw16<<<dim3(16, max_u), 512, 0, s.comp_s>>>(

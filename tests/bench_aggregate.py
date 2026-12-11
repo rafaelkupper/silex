@@ -226,6 +226,7 @@ def main():
 
     concs = [int(x.strip()) for x in args.concurrencies.split(",") if x.strip()]
     summary = {}
+    failed = False
     for c in concs:
         wait_cool(args.cool_below)
         # Warmup to capture the CUDA Graph for this exact concurrency level B
@@ -254,13 +255,15 @@ def main():
         }
         summary[f"B{c}"] = {"mean": mean, "best": best, "runs": runs}
         if any(r["ok"] < c for r in runs):
-            sys.exit(1)
+            failed = True
 
     if args.json_out:
         payload_out = {"_meta": collect_provenance(args.url, args.model, args.seed), **summary}
         with open(args.json_out, "w") as f:
             json.dump(payload_out, f, indent=2)
     print("\nSUMMARY (mean):", json.dumps({k: v["mean"] for k, v in summary.items()}, indent=2), flush=True)
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

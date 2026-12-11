@@ -52,8 +52,9 @@ int main(int argc, char** argv) {
             }
         }
     }
-    if (trunk_path.empty() || ple_path.empty()) {
-        std::fprintf(stderr, "Usage: %s --trunk <iq4xs.gguf> --ple <ple.gguf> [--gpu-id 0] [--max-slots 16] [options]\n", argv[0]);
+    if (ple_path == "-") ple_path.clear();
+    if (trunk_path.empty() || (ple_path.empty() && !SafetensorsModel::is_safetensors_path(trunk_path))) {
+        std::fprintf(stderr, "Usage: %s --trunk <iq4xs.gguf|nvfp4_dir> [--ple <ple.gguf>] [--gpu-id 0] [--max-slots 16] [options]\n", argv[0]);
         return 1;
     }
 
@@ -95,9 +96,9 @@ int main(int argc, char** argv) {
     rcfg.q6k_hc         = (model.layers[0].hc_attn_up_q6k.qs != nullptr);
     rcfg.dense_q41_mask = model.dense_q41_mask;
     const std::string prov = format_daemon_provenance_json(rcfg);
-    std::printf("READY {\"gpus\":1,\"gpu_id\":%d,\"quant\":\"UD-IQ4_XS\",\"max_seq\":%d,\"max_slots\":%d,"
+    std::printf("READY {\"gpus\":1,\"gpu_id\":%d,\"quant\":\"%s\",\"max_seq\":%d,\"max_slots\":%d,"
                 "\"dflash2\":%s,\"loop\":false,\"cvec\":%s,\"free_mib\":%.1f,%s}\n",
-                gpu_id, max_seq, engine.max_slots(),
+                gpu_id, model.is_nvfp4_moe ? "NVFP4" : "UD-IQ4_XS", max_seq, engine.max_slots(),
                 df2_ok ? "true" : "false", model.has_cvec ? "true" : "false",
                 fb / 1048576.0, prov.c_str());
     std::fflush(stdout);

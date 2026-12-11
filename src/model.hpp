@@ -3,7 +3,9 @@
 #include "gguf.hpp"
 #include "kernels_q4_1_tc.cuh"
 #include "kernels_q8.cuh"
+#include "quant_nvfp4.cuh"
 #include "quant_soa.cuh"
+#include "safetensors.hpp"
 #include <cuda_fp16.h>
 #include <cstdint>
 #include <string>
@@ -110,8 +112,10 @@ struct LayerWeightsGPU {
     // Asymmetric EP=2 Sharded Routed Experts ([exp_base, exp_base + exp_count))
     MatQ8_0       ffn_gate_up_exps_local;       // Q8_0 SOA [exp_count * 1024, 2048] (row 2*r=gate, 2*r+1=up)
     MatQ8_0       ffn_down_exps_local;          // Q8_0 SOA [exp_count * 2048, 512]
-    MatIQ4_XS_SOA ffn_gate_up_exps_iq4;         // IQ4_XS PRMT SOA [exp_count * 1024, 2048] (when is_q4_moe)
-    MatQ4_K_SOA   ffn_down_exps_q4k;            // Q4_K HW16 SOA [exp_count * 2048, 512] (when is_q4_moe)
+    MatIQ4_XS_SOA ffn_gate_up_exps_iq4;         // IQ4_XS PRMT SOA [exp_count * 1024, 2048] (when is_q4_moe && !is_nvfp4_moe)
+    MatQ4_K_SOA   ffn_down_exps_q4k;            // Q4_K HW16 SOA [exp_count * 2048, 512] (when is_q4_moe && !is_nvfp4_moe)
+    MatNVFP4_SOA  ffn_gate_up_exps_nvfp4;       // Native NVFP4 PRMT SOA [exp_count * 1024, 2048] (when is_nvfp4_moe)
+    MatNVFP4_SOA  ffn_down_exps_nvfp4;          // Native NVFP4 PRMT SOA [exp_count * 2048, 512]  (when is_nvfp4_moe)
 
     // Optional control vector direction (F32 [2048], layers 1..39)
     const float* cvec_dir = nullptr;
@@ -153,13 +157,16 @@ struct Qwen4Model {
     GgufFile trunk_gguf;
     GgufFile ple_gguf;
     GgufFile cvec_gguf;
+    SafetensorsModel trunk_st;
+    Fp8PleTable      fp8_ple;
 
     // Host-resident tables (0 MiB VRAM!)
     const BlockQ8_0* h_token_embd     = nullptr; // [248320, 2048] (when Q8_0)
-    const uint8_t*   h_token_embd_raw = nullptr; // raw pointer for Q8_0 or Q5_K
+    const uint8_t*   h_token_embd_raw = nullptr; // raw pointer for Q8_0, Q5_K, or BF16
     GgmlType         token_embd_type  = GgmlType::Q8_0;
-    const BlockQ8_0* h_ple_table      = nullptr; // [160003584, 128]
-    bool             is_q4_moe        = false;   // true when MoE experts are native IQ4_XS + Q4_K!
+    const BlockQ8_0* h_ple_table      = nullptr; // [160003584, 128] (GGUF Q8_0 PLE)
+    bool             is_q4_moe        = false;   // true when MoE experts are 4-bit (UD-IQ4_XS or NVFP4)
+    bool             is_nvfp4_moe     = false;   // true when MoE experts are native NVFP4 (safetensors)
     bool             is_q6k_lm        = false;   // true when output.weight is native Q6_K SOA!
     bool             is_q6k_hc        = false;   // true when hc_*_up.weight is native Q6_K SOA!
     int              dense_q41_mask   = 0;       // SILEX_DENSE_Q41 bitmask (0=off, 1..31=Q4_1 dense TC)
@@ -187,6 +194,12 @@ struct Qwen4Model {
               float cvec_alpha,
               std::string& err,
               int exp_gpu0 = 0);
+    bool load_safetensors(const std::string& st_path,
+                          const std::string& ple_path,
+                          const std::string& cvec_path,
+                          float cvec_alpha,
+                          std::string& err,
+                          int exp_gpu0 = 0);
     void destroy();
 
     void lookup_token_embd(int32_t tok, float* out_f32) const;

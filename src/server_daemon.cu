@@ -51,8 +51,9 @@ int main(int argc, char** argv) {
         else if (a == "--max-seq") max_seq = std::atoi(next().c_str());
         else if (a == "--max-slots") max_slots = std::atoi(next().c_str());
     }
-    if (trunk_path.empty() || ple_path.empty()) {
-        std::fprintf(stderr, "Usage: %s --trunk <gguf> --ple <gguf> [options]\n", argv[0]);
+    if (ple_path == "-") ple_path.clear();
+    if (trunk_path.empty() || (ple_path.empty() && !SafetensorsModel::is_safetensors_path(trunk_path))) {
+        std::fprintf(stderr, "Usage: %s --trunk <gguf|nvfp4_dir> [--ple <gguf>] [options]\n", argv[0]);
         return 1;
     }
 
@@ -107,7 +108,7 @@ int main(int argc, char** argv) {
     std::printf(
         "READY {\"gpus\":2,\"quant\":\"%s\",\"max_seq\":%d,\"max_slots\":%d,\"dflash2\":%s,\"loop\":%s,\"cvec\":%s,"
         "\"free_mib_gpu0\":%.1f,\"free_mib_gpu1\":%.1f,%s}\n",
-        model.is_q4_moe ? "UD-IQ4_XS" : "Q8_0",
+        model.is_nvfp4_moe ? "NVFP4" : (model.is_q4_moe ? "UD-IQ4_XS" : "Q8_0"),
         max_seq, engine.max_slots(),
         df2_ok ? "true" : "false",
         loop_ok ? "true" : "false",

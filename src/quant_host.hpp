@@ -344,6 +344,57 @@ inline void pack_q6_k_row_soa_host(
     }
 }
 
+// Pure-host FP32 -> SM86 MatQ6_K_SOA quantizer (per-16 independent FP16 scale, signed 6-bit [-31, 31]).
+// Matches dequant_q6_k_soa_row_host & GPU k_gemm_q6_k_soa_exact bit layout identically (28 B / 32 weights).
+inline void quantize_f32_row_to_q6_k_soa_host(
+    const float* src,
+    int K,
+    uint8_t* dst_qs,
+    uint32_t* dst_qh_pair,
+    uint32_t* dst_d2
+) {
+    const int nb32 = K / 32;
+    for (int ib = 0; ib < nb32; ++ib) {
+        const float* x = src + ib * 32;
+        int8_t q[32];
+        float scales[2];
+        for (int h = 0; h < 2; ++h) {
+            const float* xh = x + h * 16;
+            float amax = 0.0f;
+            for (int j = 0; j < 16; ++j) amax = std::max(amax, std::fabs(xh[j]));
+            scales[h] = amax * (1.0f / 31.0f);
+            const float inv = (amax > 0.0f) ? (31.0f / amax) : 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                int v = int(std::lrintf(xh[j] * inv));
+                q[h * 16 + j] = int8_t(std::clamp(v, -31, 31));
+            }
+        }
+        const uint16_t u0 = f32_to_fp16_bits_host(scales[0]);
+        const uint16_t u1 = f32_to_fp16_bits_host(scales[1]);
+        dst_d2[ib] = uint32_t(u0) | (uint32_t(u1) << 16);
+
+        uint8_t* dq = dst_qs + ib * 16;
+        for (int j = 0; j < 16; ++j) {
+            dq[j] = uint8_t((uint8_t(q[j]) & 0xF) | ((uint8_t(q[j + 16]) & 0xF) << 4));
+        }
+        uint32_t qhx = 0, qhy = 0;
+        for (int byte = 0; byte < 4; ++byte) {
+            uint32_t mx = (((uint8_t(q[byte +  0]) >> 4) & 3u) << 4)
+                        | (((uint8_t(q[byte +  4]) >> 4) & 3u) << 6)
+                        | (((uint8_t(q[byte +  8]) >> 4) & 3u) << 0)
+                        | (((uint8_t(q[byte + 12]) >> 4) & 3u) << 2);
+            uint32_t my = (((uint8_t(q[byte + 16]) >> 4) & 3u) << 4)
+                        | (((uint8_t(q[byte + 20]) >> 4) & 3u) << 6)
+                        | (((uint8_t(q[byte + 24]) >> 4) & 3u) << 0)
+                        | (((uint8_t(q[byte + 28]) >> 4) & 3u) << 2);
+            qhx |= (mx << (byte * 8));
+            qhy |= (my << (byte * 8));
+        }
+        dst_qh_pair[ib * 2 + 0] = qhx;
+        dst_qh_pair[ib * 2 + 1] = qhy;
+    }
+}
+
 // Host reference unpacker mirroring the GPU k_gemm_q6_k_soa_exact bit unpack + q6_sext4.
 inline void dequant_q6_k_soa_row_host(
     const uint8_t* src_qs,

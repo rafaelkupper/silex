@@ -248,11 +248,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "Engine init FAILED\n");
             return 1;
         }
+        const char* qlabel = model.is_nvfp4_moe ? "NVFP4" : "UD-IQ4_XS";
         const bool strict_det = !silex_moe_hw16();
         int rc = 0;
         if (bisect_layers) {
             rc = run_layer_bisect(
-                engine, "1gpu", "UD-IQ4_XS", Qwen4Engine1GPU::kMaxChunkT, sp_prompts[0].tokens,
+                engine, "1gpu", qlabel, Qwen4Engine1GPU::kMaxChunkT, sp_prompts[0].tokens,
                 [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
                     return engine.prefill_tokens(toks, n, nullptr, 0, out_logits);
                 },
@@ -261,7 +262,7 @@ int main(int argc, char** argv) {
                 });
         } else if (kl_sweep) {
             rc = run_longctx_kl_sweep(
-                engine, "1gpu", "UD-IQ4_XS", Qwen4Engine1GPU::kMaxChunkT, sp_prompts,
+                engine, "1gpu", qlabel, Qwen4Engine1GPU::kMaxChunkT, sp_prompts,
                 [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
                     return engine.prefill_tokens(toks, n, nullptr, 0, out_logits);
                 },
@@ -270,7 +271,7 @@ int main(int argc, char** argv) {
                 });
         } else if (verify_vs_step) {
             rc = run_verify_vs_step_longctx(
-                engine, "1gpu", "UD-IQ4_XS", sp_prompts,
+                engine, "1gpu", qlabel, sp_prompts,
                 [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
                     return engine.prefill_tokens(toks, n, nullptr, 0, out_logits);
                 },
@@ -279,7 +280,7 @@ int main(int argc, char** argv) {
                 });
         } else if (length_scan) {
             rc = run_length_scan(
-                engine, "1gpu", "UD-IQ4_XS", Qwen4Engine1GPU::kMaxChunkT, sp_prompts,
+                engine, "1gpu", qlabel, Qwen4Engine1GPU::kMaxChunkT, sp_prompts,
                 [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
                     return engine.prefill_tokens(toks, n, nullptr, 0, out_logits);
                 },
@@ -297,7 +298,7 @@ int main(int argc, char** argv) {
                 });
         } else {
             rc = run_sparse_parity_suite(
-                engine, "1gpu", "UD-IQ4_XS", "chunk64_prefill", gpu_id, Qwen4Engine1GPU::kMaxChunkT, strict_det, sp_prompts,
+                engine, "1gpu", qlabel, "chunk64_prefill", gpu_id, Qwen4Engine1GPU::kMaxChunkT, strict_det, sp_prompts,
                 [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
                     return engine.prefill_tokens(toks, n, nullptr, 0, out_logits);
                 },
