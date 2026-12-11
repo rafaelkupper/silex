@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels_batch.cuh"
+#include "kernels_q4_1_tc.cuh"
 #include "model.hpp"
 #include "sampler.hpp"
 #include <cstdint>
@@ -35,6 +36,14 @@ struct DFlash2LayerGPU {
     MatQ4_0      mlp_conv_kp_q4;
     MatQ4_0      mlp_gate_up_q4;
     MatQ4_0      mlp_down_q4;
+
+    // Opt-in Q4_1 MMA-packed TC weights (populated when SILEX_DF2_Q41=1|2)
+    MatQ4_1_MMA  qkv_proj_q41;
+    MatQ4_1_MMA  o_proj_q41;
+    MatQ4_1_MMA  attn_conv_kp_q41;
+    MatQ4_1_MMA  mlp_conv_kp_q41;
+    MatQ4_1_MMA  mlp_gate_up_q41;
+    MatQ4_1_MMA  mlp_down_q41;
 };
 
 class DFlash2Drafter {
@@ -124,10 +133,15 @@ private:
     const uint8_t*  h_succ_cb_raw_ = nullptr;
     bool            is_q4_0_       = false;
     bool            cb_is_q4_0_    = false;
+    int             q41_mode_      = 0;    // 0=off(Q8), 1=full Q4_1 TC body, 2=Q4_1 TC MLP + Q8 attn
+    bool            lm_q41_        = false;// SILEX_DF2_LM_Q41=1: compact Q4_1 TC draft LM-head slice!
+    MatQ4_1_MMA     lm_head_q41_;
+    int             lm_head_q41_rows_ = 0;
 
     // GPU 0 weight arena (~262 MB Q8_0 or ~144 MB Q4_0)
     uint8_t* vram_arena_ = nullptr;
     size_t   vram_bytes_ = 0;
+    uint8_t* q41_arena_  = nullptr;
 
     MatQ8_0      fc_;
     MatQ4_0      fc_q4_;

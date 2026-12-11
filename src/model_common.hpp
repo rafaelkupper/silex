@@ -140,6 +140,69 @@ inline bool unpack_gguf_rows_to_soa_q8_checked(
     return true;
 }
 
+// Bitmask for MSE-optimal Q4_1 MMA-packed dense projections:
+//   bit 0 (1): gdn_in_proj  | bit 1 (2): ssm_out   | bit 2 (4): qsa_qkv_idx
+//   bit 3 (8): attn_output  | bit 4 (16): ffn_shexp_gu
+// Defaults to 21 (0x15: gdn_in + qsa_qkv_idx + shexp_gu, keeping ssm_out/attn_out Q8_0)
+// on UD-IQ4_XS (44/48 Top-1 & 0.0984 Mean KL vs Q8_0 42/48 & 0.1005), and 0 on pure Q8_0.
+inline int silex_dense_q41_mask(bool is_q4_moe = false) {
+    const char* e = std::getenv("SILEX_DENSE_Q41");
+    if (e && *e) return std::atoi(e);
+    return is_q4_moe ? 21 : 0;
+}
+
+inline void dequant_gguf_rows_to_f32_fatal(
+    const GgufTensor* t,
+    size_t start_row,
+    size_t n_rows,
+    int cols,
+    float* dst_f32
+) {
+    const size_t nb32  = size_t(cols / 32);
+    const size_t nb256 = size_t(cols / 256);
+    for (size_t r = 0; r < n_rows; ++r) {
+        const size_t gr = start_row + r;
+        float* out = dst_f32 + r * size_t(cols);
+        switch (t->type) {
+            case GgmlType::F32:
+                std::memcpy(out, reinterpret_cast<const float*>(t->data) + gr * size_t(cols), size_t(cols) * sizeof(float));
+                break;
+            case GgmlType::F16: {
+                const uint16_t* s = reinterpret_cast<const uint16_t*>(t->data) + gr * size_t(cols);
+                for (int i = 0; i < cols; ++i) out[i] = fp16_bits_to_f32(s[i]);
+                break;
+            }
+            case GgmlType::BF16: {
+                const uint16_t* s = reinterpret_cast<const uint16_t*>(t->data) + gr * size_t(cols);
+                for (int i = 0; i < cols; ++i) {
+                    uint32_t u = uint32_t(s[i]) << 16;
+                    std::memcpy(&out[i], &u, 4);
+                }
+                break;
+            }
+            case GgmlType::Q8_0:
+                dequant_q8_0_row(reinterpret_cast<const BlockQ8_0*>(t->data) + gr * nb32, int(nb32), out);
+                break;
+            case GgmlType::Q4_K:
+                dequant_q4_k_row(reinterpret_cast<const BlockQ4_K*>(t->data) + gr * nb256, out, cols);
+                break;
+            case GgmlType::Q5_K:
+                dequant_q5_k_row(reinterpret_cast<const BlockQ5_K*>(t->data) + gr * nb256, out, cols);
+                break;
+            case GgmlType::Q6_K:
+                dequant_q6_k_row(reinterpret_cast<const BlockQ6_K*>(t->data) + gr * nb256, out, cols);
+                break;
+            case GgmlType::IQ4_XS:
+                dequant_iq4_xs_row(reinterpret_cast<const BlockIQ4_XS*>(t->data) + gr * nb256, out, cols);
+                break;
+            default:
+                std::fprintf(stderr, "[silex] FATAL unhandled GgmlType=%u in dequant_gguf_rows_to_f32_fatal\n",
+                             unsigned(t->type));
+                std::abort();
+        }
+    }
+}
+
 // Strict bounds + type check for direct Q6_K SOA packing (prevents OOB reads on corrupt GGUF).
 inline bool check_gguf_q6k_rows(
     const GgufTensor* t,

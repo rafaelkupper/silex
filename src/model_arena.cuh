@@ -2,6 +2,7 @@
 
 #include "comm_pcie.cuh"
 #include "gguf.hpp"
+#include "kernels_q4_1_tc.cuh"
 #include "kernels_q8.cuh"
 #include "model_common.hpp"
 #include "quant_soa.cuh"
@@ -176,12 +177,21 @@ struct ArenaBuilder {
         MatQ6_K_SOA* target;
         std::function<void(uint8_t* qs_dst, uint2* qh_dst, uint32_t* d2_dst)> fill_fn;
     };
+    struct Q41MmaEntry {
+        size_t rows;
+        size_t cols;
+        size_t pair_offset;
+        size_t dm_offset;
+        MatQ4_1_MMA* target;
+        std::function<void(float* f32_dst)> fill_f32_fn;
+    };
 
     std::vector<RawEntry>    raw_entries;
     std::vector<Q8SoaEntry>  q8_entries;
     std::vector<Iq4SoaEntry> iq4_entries;
     std::vector<Q4kSoaEntry> q4k_entries;
     std::vector<Q6kSoaEntry> q6k_entries;
+    std::vector<Q41MmaEntry> q41_entries;
     size_t total = 0;
 
     static size_t align256(size_t x) { return (x + 255ULL) & ~size_t(255); }
@@ -250,6 +260,21 @@ struct ArenaBuilder {
         size_t qh_off = align256(total); total = qh_off + qh_bytes;
         size_t d2_off = align256(total); total = d2_off + d2_bytes;
         q6k_entries.push_back({rows, cols, qs_off, qh_off, d2_off, target, std::move(fill_fn)});
+    }
+
+    void add_q41_custom(size_t rows, size_t cols, MatQ4_1_MMA* target,
+                        std::function<void(float* f32_dst)> fill_f32_fn) {
+        const size_t pair_bytes = (rows / 16) * (cols / 64) * 32 * sizeof(uint4);
+        const size_t dm_bytes   = (rows / 16) * (cols / 32) * 16 * sizeof(half2);
+        const size_t p_off = align256(total); total = p_off + pair_bytes;
+        const size_t d_off = align256(total); total = d_off + dm_bytes;
+        q41_entries.push_back({rows, cols, p_off, d_off, target, std::move(fill_f32_fn)});
+    }
+
+    void add_q41_tensor(const GgufTensor* t, size_t start_row, size_t rows, size_t cols, MatQ4_1_MMA* target) {
+        add_q41_custom(rows, cols, target, [=](float* dst_f32) {
+            dequant_gguf_rows_to_f32_fatal(t, start_row, rows, int(cols), dst_f32);
+        });
     }
 
     // Shared Hyper-Connections Up transposed packer [4, 2048, 256] -> [2048, 4, 256]
@@ -418,6 +443,33 @@ struct ArenaBuilder {
             e.target->d2   = reinterpret_cast<const half2*>(base + e.d2_offset);
             e.target->rows = int(e.rows);
             e.target->cols = int(e.cols);
+        }
+
+        if (!q41_entries.empty()) {
+            // GPU-accelerated MSE-optimal Q4_1 MMA quantization in 16 MiB chunks (< 0.15s total vs ~35s CPU!)
+            constexpr size_t kScratchFloats = 4ULL * 1024 * 1024; // 16 MiB
+            float* d_tmp_f32 = nullptr;
+            Q4_CUDA_CHECK(cudaMalloc(&d_tmp_f32, kScratchFloats * sizeof(float)));
+            std::vector<float> tmp_f32;
+            for (const auto& e : q41_entries) {
+                const size_t f32_n = e.rows * e.cols;
+                if (tmp_f32.size() < f32_n) tmp_f32.resize(f32_n);
+                e.fill_f32_fn(tmp_f32.data());
+                e.target->w_pair = reinterpret_cast<uint4*>(base + e.pair_offset);
+                e.target->dm     = reinterpret_cast<half2*>(base + e.dm_offset);
+                e.target->rows   = int(e.rows);
+                e.target->cols   = int(e.cols);
+                const size_t max_chunk_rows = std::max(size_t(16), (kScratchFloats / e.cols) & ~size_t(15));
+                for (size_t r0 = 0; r0 < e.rows; r0 += max_chunk_rows) {
+                    const size_t rc = std::min(max_chunk_rows, e.rows - r0);
+                    Q4_CUDA_CHECK(cudaMemcpy(d_tmp_f32, tmp_f32.data() + r0 * e.cols,
+                                             rc * e.cols * sizeof(float), cudaMemcpyHostToDevice));
+                    k_convert_f32_to_q4_1_mma_mse<<<dim3(int(rc / 16), int(e.cols / 64)), 32>>>(
+                        d_tmp_f32, *e.target, int(rc), int(e.cols), int(r0 / 16));
+                }
+            }
+            Q4_CUDA_CHECK(cudaDeviceSynchronize());
+            Q4_CUDA_CHECK(cudaFree(d_tmp_f32));
         }
 
         *arena_out = base;

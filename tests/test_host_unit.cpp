@@ -697,8 +697,8 @@ void test_spec_policy_stopping_time_exactness() {
     //    deterministic-seed isolation, AND stale-arm exploration
     SpecDraftPolicy pol_full(/*single_gpu=*/false, /*is_q4_moe=*/true, /*df2_vocab=*/0);
     SpecDraftPolicy pol_slice(/*single_gpu=*/false, /*is_q4_moe=*/true, /*df2_vocab=*/65536);
-    CHECK_NEAR(pol_full.static_dr_ms(), 1.70f, 1e-4f, "full-vocab default static_dr_ms is 1.70ms");
-    CHECK_NEAR(pol_slice.static_dr_ms(), 1.15f, 1e-4f, "sliced-vocab (65536) static_dr_ms is 1.15ms");
+    CHECK_NEAR(pol_full.static_dr_ms(), 1.35f, 1e-4f, "full-vocab default static_dr_ms is 1.35ms");
+    CHECK_NEAR(pol_slice.static_dr_ms(), 0.90f, 1e-4f, "sliced-vocab (65536) static_dr_ms is 0.90ms");
 
     SpecDraftPolicy pol2(/*single_gpu=*/false, /*is_q4_moe=*/true);
     float p_mid[7] = {0.85f, 0.75f, 0.70f, 0.65f, 0.60f, 0.55f, 0.50f};

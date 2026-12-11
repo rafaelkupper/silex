@@ -92,6 +92,7 @@ bool Qwen4Model::load(const std::string& trunk_path,
         }();
         // L2-resident [8192,256] hc_up runs -0.25 ms/step faster in Q8_0 DP4A; keep native Q6_K opt-in via SILEX_Q6K_HC=1.
         is_q6k_hc = (env_q6k_hc && t0_hcu && t0_hcu->type == GgmlType::Q6_K);
+        dense_q41_mask = silex_dense_q41_mask(is_q4_moe);
     }
 
     // Advise OS kernel to asynchronously prefault host-resident token_embd & PLE table into RAM
@@ -129,8 +130,15 @@ bool Qwen4Model::load(const std::string& trunk_path,
 
     int extra0 = 0, extra1 = 0;
     if (is_q4_moe) {
-        // Reserve 10.80 GiB base weights + 5.20 GiB for 128K-256K KV, 8-slot SSM, scratch, DFlash2 & headroom
-        constexpr double kBasePlusReserveBytes = 16.0 * 1024.0 * 1024.0 * 1024.0;
+        // Reserve base weights + headroom for 64K-128K KV, SSM, scratch & DFlash2
+        // (default 13.5 GiB -> ~212/256 shared experts on 2x3090 with >3.5 GiB clean headroom;
+        // set SILEX_EP_RESERVE_GB=16.0 for 256K KV or 12.5 for 224 shared experts).
+        double reserve_gb = 13.5;
+        if (const char* er = std::getenv("SILEX_EP_RESERVE_GB"); er && *er) {
+            double v = std::atof(er);
+            if (v >= 11.5 && v <= 20.0) reserve_gb = v;
+        }
+        const double kBasePlusReserveBytes = reserve_gb * 1024.0 * 1024.0 * 1024.0;
         constexpr double kQ4ExpBytesAll40 = 40.0 * (1024.0 * 1152.0 + 2048.0 * 320.0); // 73.40 MB/exp
         int env_sh = -1;
         if (const char* e = std::getenv("SILEX_EP_SHARED"); e && *e) env_sh = std::atoi(e);
@@ -240,26 +248,46 @@ bool Qwen4Model::load(const std::string& trunk_path,
                     !check_gguf_tensor_bytes(t_norm, 128ULL * sizeof(float), err)) return false;
 
                 // Fused gdn_in_proj [6176, 2048] (Q[1024] + K[1024] + V[2048] + Z[2048] + alpha[16] + beta[16])
-                // Supports Q8_0 or Q5_K!
-                ab[r].add_q8_custom(Qwen4Config::kGdnLocalInProj, 2048, &lw.gdn_in_proj,
-                    [r, t_qkv, t_gate, t_alpha, t_beta](int8_t* qs, uint16_t* d) {
-                        constexpr size_t B = 64;
-                        size_t dst_row = 0;
-                        auto copy_rows = [&](const GgufTensor* t, size_t start_row, size_t count) {
-                            unpack_gguf_rows_to_soa_q8(t, start_row, count, 2048, qs + dst_row * 2048, d + dst_row * B);
-                            dst_row += count;
-                        };
-                        copy_rows(t_qkv,  size_t(r) * 1024, 1024);
-                        copy_rows(t_qkv,  2048 + size_t(r) * 1024, 1024);
-                        copy_rows(t_qkv,  4096 + size_t(r) * 1024, 1024);
-                        copy_rows(t_qkv,  4096 + 2048 + size_t(r) * 1024, 1024);
-                        copy_rows(t_gate, size_t(r) * 1024, 1024);
-                        copy_rows(t_gate, 2048 + size_t(r) * 1024, 1024);
-                        copy_rows(t_alpha, size_t(r) * 8, 8);
-                        copy_rows(t_alpha, 16 + size_t(r) * 8, 8);
-                        copy_rows(t_beta,  size_t(r) * 8, 8);
-                        copy_rows(t_beta,  16 + size_t(r) * 8, 8);
-                    });
+                if (dense_q41_mask & 1) {
+                    ab[r].add_q41_custom(Qwen4Config::kGdnLocalInProj, 2048, &lw.gdn_in_proj_q41,
+                        [r, t_qkv, t_gate, t_alpha, t_beta](float* dst) {
+                            size_t dst_row = 0;
+                            auto copy_f = [&](const GgufTensor* t, size_t sr, size_t cnt) {
+                                dequant_gguf_rows_to_f32_fatal(t, sr, cnt, 2048, dst + dst_row * 2048);
+                                dst_row += cnt;
+                            };
+                            copy_f(t_qkv,  size_t(r) * 1024, 1024);
+                            copy_f(t_qkv,  2048 + size_t(r) * 1024, 1024);
+                            copy_f(t_qkv,  4096 + size_t(r) * 1024, 1024);
+                            copy_f(t_qkv,  4096 + 2048 + size_t(r) * 1024, 1024);
+                            copy_f(t_gate, size_t(r) * 1024, 1024);
+                            copy_f(t_gate, 2048 + size_t(r) * 1024, 1024);
+                            copy_f(t_alpha, size_t(r) * 8, 8);
+                            copy_f(t_alpha, 16 + size_t(r) * 8, 8);
+                            copy_f(t_beta,  size_t(r) * 8, 8);
+                            copy_f(t_beta,  16 + size_t(r) * 8, 8);
+                        });
+                } else {
+                    ab[r].add_q8_custom(Qwen4Config::kGdnLocalInProj, 2048, &lw.gdn_in_proj,
+                        [r, t_qkv, t_gate, t_alpha, t_beta](int8_t* qs, uint16_t* d) {
+                            constexpr size_t B = 64;
+                            size_t dst_row = 0;
+                            auto copy_rows = [&](const GgufTensor* t, size_t start_row, size_t count) {
+                                unpack_gguf_rows_to_soa_q8(t, start_row, count, 2048, qs + dst_row * 2048, d + dst_row * B);
+                                dst_row += count;
+                            };
+                            copy_rows(t_qkv,  size_t(r) * 1024, 1024);
+                            copy_rows(t_qkv,  2048 + size_t(r) * 1024, 1024);
+                            copy_rows(t_qkv,  4096 + size_t(r) * 1024, 1024);
+                            copy_rows(t_qkv,  4096 + 2048 + size_t(r) * 1024, 1024);
+                            copy_rows(t_gate, size_t(r) * 1024, 1024);
+                            copy_rows(t_gate, 2048 + size_t(r) * 1024, 1024);
+                            copy_rows(t_alpha, size_t(r) * 8, 8);
+                            copy_rows(t_alpha, 16 + size_t(r) * 8, 8);
+                            copy_rows(t_beta,  size_t(r) * 8, 8);
+                            copy_rows(t_beta,  16 + size_t(r) * 8, 8);
+                        });
+                }
 
                 // Slice ssm_a[32] and ssm_dt[32] -> 16 floats each
                 auto slice_v16 = [&](const float* src, const float** dst) {
@@ -286,21 +314,34 @@ bool Qwen4Model::load(const std::string& trunk_path,
 
                 ab[r].add_raw(t_norm->data, t_norm->nbytes, &lw.ssm_norm);
 
-                // Column-slice ssm_out [2048, 4096] -> [2048, 2048] (supports Q8_0 or Q5_K/Q6_K!)
-                ab[r].add_q8_custom(2048, 2048, &lw.ssm_out_local,
-                    [r, t_sout](int8_t* qs, uint16_t* d) {
-                        std::vector<int8_t>  tmp_q(2048ULL * 4096);
-                        std::vector<uint16_t> tmp_d(2048ULL * 128);
-                        unpack_gguf_rows_to_soa_q8(t_sout, 0, 2048, 4096, tmp_q.data(), tmp_d.data());
-                        for (size_t row = 0; row < 2048; ++row) {
-                            const int8_t*   rq = tmp_q.data() + row * 4096;
-                            const uint16_t* rd = tmp_d.data() + row * 128;
-                            std::memcpy(qs + row * 2048 + 0,    rq + size_t(r) * 1024,        1024);
-                            std::memcpy(qs + row * 2048 + 1024, rq + 2048 + size_t(r) * 1024, 1024);
-                            std::memcpy(d  + row * 64 + 0,      rd + size_t(r) * 32,          32 * sizeof(uint16_t));
-                            std::memcpy(d  + row * 64 + 32,     rd + 64 + size_t(r) * 32,     32 * sizeof(uint16_t));
-                        }
-                    });
+                // Column-slice ssm_out [2048, 4096] -> [2048, 2048]
+                if (dense_q41_mask & 2) {
+                    ab[r].add_q41_custom(2048, 2048, &lw.ssm_out_local_q41,
+                        [r, t_sout](float* dst) {
+                            std::vector<float> tmp(2048ULL * 4096);
+                            dequant_gguf_rows_to_f32_fatal(t_sout, 0, 2048, 4096, tmp.data());
+                            for (size_t row = 0; row < 2048; ++row) {
+                                const float* rf = tmp.data() + row * 4096;
+                                std::memcpy(dst + row * 2048 + 0,    rf + size_t(r) * 1024,        1024 * sizeof(float));
+                                std::memcpy(dst + row * 2048 + 1024, rf + 2048 + size_t(r) * 1024, 1024 * sizeof(float));
+                            }
+                        });
+                } else {
+                    ab[r].add_q8_custom(2048, 2048, &lw.ssm_out_local,
+                        [r, t_sout](int8_t* qs, uint16_t* d) {
+                            std::vector<int8_t>  tmp_q(2048ULL * 4096);
+                            std::vector<uint16_t> tmp_d(2048ULL * 128);
+                            unpack_gguf_rows_to_soa_q8(t_sout, 0, 2048, 4096, tmp_q.data(), tmp_d.data());
+                            for (size_t row = 0; row < 2048; ++row) {
+                                const int8_t*   rq = tmp_q.data() + row * 4096;
+                                const uint16_t* rd = tmp_d.data() + row * 128;
+                                std::memcpy(qs + row * 2048 + 0,    rq + size_t(r) * 1024,        1024);
+                                std::memcpy(qs + row * 2048 + 1024, rq + 2048 + size_t(r) * 1024, 1024);
+                                std::memcpy(d  + row * 64 + 0,      rd + size_t(r) * 32,          32 * sizeof(uint16_t));
+                                std::memcpy(d  + row * 64 + 32,     rd + 64 + size_t(r) * 32,     32 * sizeof(uint16_t));
+                            }
+                        });
+                }
             } else {
                 // Head-Parallel TP=2 QSA:
                 // GPU 0 owns Q heads 0..7 + KV head 0; GPU 1 owns Q heads 8..15 + KV head 1!
@@ -324,30 +365,52 @@ bool Qwen4Model::load(const std::string& trunk_path,
                     !check_gguf_tensor_bytes(t_ikn, 128ULL * sizeof(float), err)) return false;
 
                 // Fused qsa_qkv_idx_proj [5248, 2048] (Q+gate[4096] + K[256] + V[256] + idx_Q[512] + idx_K[128])
-                ab[r].add_q8_custom(Qwen4Config::kQsaLocalQKVIdx, 2048, &lw.qsa_qkv_idx_proj,
-                    [r, t_q, t_k, t_v, t_iq, t_ik](int8_t* qs, uint16_t* d) {
-                        constexpr size_t B = 64;
-                        unpack_gguf_rows_to_soa_q8(t_q,  size_t(r) * 4096, 4096, 2048, qs + 0,               d + 0);
-                        unpack_gguf_rows_to_soa_q8(t_k,  size_t(r) * 256,  256,  2048, qs + 4096ULL * 2048,  d + 4096ULL * B);
-                        unpack_gguf_rows_to_soa_q8(t_v,  size_t(r) * 256,  256,  2048, qs + 4352ULL * 2048,  d + 4352ULL * B);
-                        unpack_gguf_rows_to_soa_q8(t_iq, 0,                512,  2048, qs + 4608ULL * 2048,  d + 4608ULL * B);
-                        unpack_gguf_rows_to_soa_q8(t_ik, 0,                128,  2048, qs + 5120ULL * 2048,  d + 5120ULL * B);
-                    });
+                if (dense_q41_mask & 4) {
+                    ab[r].add_q41_custom(Qwen4Config::kQsaLocalQKVIdx, 2048, &lw.qsa_qkv_idx_proj_q41,
+                        [r, t_q, t_k, t_v, t_iq, t_ik](float* dst) {
+                            dequant_gguf_rows_to_f32_fatal(t_q,  size_t(r) * 4096, 4096, 2048, dst + 0);
+                            dequant_gguf_rows_to_f32_fatal(t_k,  size_t(r) * 256,  256,  2048, dst + 4096ULL * 2048);
+                            dequant_gguf_rows_to_f32_fatal(t_v,  size_t(r) * 256,  256,  2048, dst + 4352ULL * 2048);
+                            dequant_gguf_rows_to_f32_fatal(t_iq, 0,                512,  2048, dst + 4608ULL * 2048);
+                            dequant_gguf_rows_to_f32_fatal(t_ik, 0,                128,  2048, dst + 5120ULL * 2048);
+                        });
+                } else {
+                    ab[r].add_q8_custom(Qwen4Config::kQsaLocalQKVIdx, 2048, &lw.qsa_qkv_idx_proj,
+                        [r, t_q, t_k, t_v, t_iq, t_ik](int8_t* qs, uint16_t* d) {
+                            constexpr size_t B = 64;
+                            unpack_gguf_rows_to_soa_q8(t_q,  size_t(r) * 4096, 4096, 2048, qs + 0,               d + 0);
+                            unpack_gguf_rows_to_soa_q8(t_k,  size_t(r) * 256,  256,  2048, qs + 4096ULL * 2048,  d + 4096ULL * B);
+                            unpack_gguf_rows_to_soa_q8(t_v,  size_t(r) * 256,  256,  2048, qs + 4352ULL * 2048,  d + 4352ULL * B);
+                            unpack_gguf_rows_to_soa_q8(t_iq, 0,                512,  2048, qs + 4608ULL * 2048,  d + 4608ULL * B);
+                            unpack_gguf_rows_to_soa_q8(t_ik, 0,                128,  2048, qs + 5120ULL * 2048,  d + 5120ULL * B);
+                        });
+                }
 
                 ab[r].add_raw(t_qn->data, t_qn->nbytes, &lw.attn_q_norm);
                 ab[r].add_raw(t_kn->data, t_kn->nbytes, &lw.attn_k_norm);
 
                 // Column-slice attn_output [2048, 4096] -> [2048, 2048]
-                ab[r].add_q8_custom(2048, 2048, &lw.attn_output_local,
-                    [r, t_aout](int8_t* qs, uint16_t* d) {
-                        std::vector<int8_t>  tmp_q(2048ULL * 4096);
-                        std::vector<uint16_t> tmp_d(2048ULL * 128);
-                        unpack_gguf_rows_to_soa_q8(t_aout, 0, 2048, 4096, tmp_q.data(), tmp_d.data());
-                        for (size_t row = 0; row < 2048; ++row) {
-                            std::memcpy(qs + row * 2048, tmp_q.data() + row * 4096 + size_t(r) * 2048, 2048);
-                            std::memcpy(d  + row * 64,   tmp_d.data() + row * 128  + size_t(r) * 64,   64 * sizeof(uint16_t));
-                        }
-                    });
+                if (dense_q41_mask & 8) {
+                    ab[r].add_q41_custom(2048, 2048, &lw.attn_output_local_q41,
+                        [r, t_aout](float* dst) {
+                            std::vector<float> tmp(2048ULL * 4096);
+                            dequant_gguf_rows_to_f32_fatal(t_aout, 0, 2048, 4096, tmp.data());
+                            for (size_t row = 0; row < 2048; ++row) {
+                                std::memcpy(dst + row * 2048, tmp.data() + row * 4096 + size_t(r) * 2048, 2048 * sizeof(float));
+                            }
+                        });
+                } else {
+                    ab[r].add_q8_custom(2048, 2048, &lw.attn_output_local,
+                        [r, t_aout](int8_t* qs, uint16_t* d) {
+                            std::vector<int8_t>  tmp_q(2048ULL * 4096);
+                            std::vector<uint16_t> tmp_d(2048ULL * 128);
+                            unpack_gguf_rows_to_soa_q8(t_aout, 0, 2048, 4096, tmp_q.data(), tmp_d.data());
+                            for (size_t row = 0; row < 2048; ++row) {
+                                std::memcpy(qs + row * 2048, tmp_q.data() + row * 4096 + size_t(r) * 2048, 2048);
+                                std::memcpy(d  + row * 64,   tmp_d.data() + row * 128  + size_t(r) * 64,   64 * sizeof(uint16_t));
+                            }
+                        });
+                }
                 ab[r].add_raw(t_iqn->data, t_iqn->nbytes, &lw.idx_q_norm);
                 ab[r].add_raw(t_ikn->data, t_ikn->nbytes, &lw.idx_k_norm);
             }
@@ -380,19 +443,32 @@ bool Qwen4Model::load(const std::string& trunk_path,
                 const GgufTensor* t_su = req(trunk_gguf, p + "ffn_up_shexp.weight");
                 const GgufTensor* t_sd = req(trunk_gguf, p + "ffn_down_shexp.weight");
                 if (!t_sg || !t_su || !t_sd) return false;
-                ab[r].add_q8_custom(1024, 2048, &lw.ffn_gate_up_shexp,
-                    [t_sg, t_su](int8_t* qs, uint16_t* d) {
-                        std::vector<int8_t>  gq(512ULL * 2048), uq(512ULL * 2048);
-                        std::vector<uint16_t> gd(512ULL * 64),  ud(512ULL * 64);
-                        unpack_gguf_rows_to_soa_q8(t_sg, 0, 512, 2048, gq.data(), gd.data());
-                        unpack_gguf_rows_to_soa_q8(t_su, 0, 512, 2048, uq.data(), ud.data());
-                        for (size_t row = 0; row < 512; ++row) {
-                            std::memcpy(qs + (row * 2 + 0) * 2048, gq.data() + row * 2048, 2048);
-                            std::memcpy(d  + (row * 2 + 0) * 64,   gd.data() + row * 64,   64 * sizeof(uint16_t));
-                            std::memcpy(qs + (row * 2 + 1) * 2048, uq.data() + row * 2048, 2048);
-                            std::memcpy(d  + (row * 2 + 1) * 64,   ud.data() + row * 64,   64 * sizeof(uint16_t));
-                        }
-                    });
+                if (dense_q41_mask & 16) {
+                    ab[r].add_q41_custom(1024, 2048, &lw.ffn_gate_up_shexp_q41,
+                        [t_sg, t_su](float* dst) {
+                            std::vector<float> gf(512ULL * 2048), uf(512ULL * 2048);
+                            dequant_gguf_rows_to_f32_fatal(t_sg, 0, 512, 2048, gf.data());
+                            dequant_gguf_rows_to_f32_fatal(t_su, 0, 512, 2048, uf.data());
+                            for (size_t row = 0; row < 512; ++row) {
+                                std::memcpy(dst + (row * 2 + 0) * 2048, gf.data() + row * 2048, 2048 * sizeof(float));
+                                std::memcpy(dst + (row * 2 + 1) * 2048, uf.data() + row * 2048, 2048 * sizeof(float));
+                            }
+                        });
+                } else {
+                    ab[r].add_q8_custom(1024, 2048, &lw.ffn_gate_up_shexp,
+                        [t_sg, t_su](int8_t* qs, uint16_t* d) {
+                            std::vector<int8_t>  gq(512ULL * 2048), uq(512ULL * 2048);
+                            std::vector<uint16_t> gd(512ULL * 64),  ud(512ULL * 64);
+                            unpack_gguf_rows_to_soa_q8(t_sg, 0, 512, 2048, gq.data(), gd.data());
+                            unpack_gguf_rows_to_soa_q8(t_su, 0, 512, 2048, uq.data(), ud.data());
+                            for (size_t row = 0; row < 512; ++row) {
+                                std::memcpy(qs + (row * 2 + 0) * 2048, gq.data() + row * 2048, 2048);
+                                std::memcpy(d  + (row * 2 + 0) * 64,   gd.data() + row * 64,   64 * sizeof(uint16_t));
+                                std::memcpy(qs + (row * 2 + 1) * 2048, uq.data() + row * 2048, 2048);
+                                std::memcpy(d  + (row * 2 + 1) * 64,   ud.data() + row * 64,   64 * sizeof(uint16_t));
+                            }
+                        });
+                }
                 ab[r].add_q8_tensor(t_sd, 0, 2048, 512, &lw.ffn_down_shexp);
             }
 
@@ -498,16 +574,25 @@ bool Qwen4Model::load(const std::string& trunk_path,
         for (int il = 0; il < Qwen4Config::kLayers; ++il) {
             if (!Qwen4Config::is_qsa(il)) continue;
             auto& lw = gpu[r].layers[il];
-            lw.qsa_qkv_proj = lw.qsa_qkv_idx_proj;
-            lw.idx_qk_proj.qs = lw.qsa_qkv_idx_proj.qs + 4608ULL * 2048;
-            lw.idx_qk_proj.d  = lw.qsa_qkv_idx_proj.d  + 4608ULL * 64;
+            if (dense_q41_mask & 4) {
+                lw.qsa_qkv_proj_q41 = lw.qsa_qkv_idx_proj_q41;
+                lw.qsa_qkv_proj_q41.rows = 4608;
+                lw.idx_qk_proj_q41.w_pair = lw.qsa_qkv_idx_proj_q41.w_pair + size_t(4608 / 16) * (2048 / 64) * 32;
+                lw.idx_qk_proj_q41.dm     = lw.qsa_qkv_idx_proj_q41.dm     + size_t(4608 / 16) * (2048 / 32) * 16;
+                lw.idx_qk_proj_q41.rows   = 640;
+                lw.idx_qk_proj_q41.cols   = 2048;
+            } else {
+                lw.qsa_qkv_proj = lw.qsa_qkv_idx_proj;
+                lw.idx_qk_proj.qs = lw.qsa_qkv_idx_proj.qs + 4608ULL * 2048;
+                lw.idx_qk_proj.d  = lw.qsa_qkv_idx_proj.d  + 4608ULL * 64;
+            }
         }
     }
 
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("[silex] Loaded %s SOA TP=2/EP=2 (%d/%d experts, %d shared [%d..%d)) in %.2f s | "
+    std::printf("[silex] Loaded %s SOA TP=2/EP=2 (dense_q41=0x%x, %d/%d experts, %d shared [%d..%d)) in %.2f s | "
                 "GPU0=%.2f/%.2f GiB clean, GPU1=%.2f/%.2f GiB clean\n",
-                is_q4_moe ? "UD-IQ4_XS" : "Q8_0",
+                is_q4_moe ? "UD-IQ4_XS" : "Q8_0", dense_q41_mask,
                 gpu[0].exp_count, gpu[1].exp_count, std::max(0, ep_sh_hi - ep_sh_lo), ep_sh_lo, ep_sh_hi, sec,
                 gpu[0].vram_bytes / 1073741824.0, gpu[0].clean_vram_bytes / 1073741824.0,
                 gpu[1].vram_bytes / 1073741824.0, gpu[1].clean_vram_bytes / 1073741824.0);

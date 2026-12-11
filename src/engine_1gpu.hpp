@@ -4,6 +4,7 @@
 #include "gguf.hpp"
 #include "kernels_batch.cuh"
 #include "kernels_layers.cuh"
+#include "kernels_q4_1_tc.cuh"
 #include "kv_cache.cuh"
 #include "quant_host.hpp"
 #include "quant_soa.cuh"
@@ -50,19 +51,25 @@ struct Layer1GPU {
 
     // Full TP=1 GDN (30 layers: 16 K-heads, 32 V-heads)
     MatQ8_0      gdn_in_proj;      // [12352, 2048] = Q[2048]+K[2048]+V[4096]+Z[4096]+a[32]+b[32]
+    MatQ4_1_MMA  gdn_in_proj_q41;  // Optional Q4_1 MMA-packed TC [12352, 2048] (SILEX_DENSE_Q41 & 1)
     const float* ssm_a     = nullptr; // [32]
     const float* ssm_dt    = nullptr; // [32]
     const float* ssm_conv  = nullptr; // [8192, 4]
     const float* ssm_norm  = nullptr; // [128]
     MatQ8_0      ssm_out;             // [2048, 4096]
+    MatQ4_1_MMA  ssm_out_q41;         // Optional Q4_1 MMA-packed TC [2048, 4096] (SILEX_DENSE_Q41 & 2)
 
     // Full TP=1 QSA (10 layers: 16 Q-heads, 2 KV-heads + Lightning Indexer!)
     MatQ8_0      qsa_qkv_idx_proj; // [9856, 2048] = Q+Gate[8192] + K[512] + V[512] + idx_Q[512] + idx_K[128]
     MatQ8_0      qsa_qkv_proj;     // [9216, 2048] zero-copy view of qsa_qkv_idx_proj[0..9215]
+    MatQ4_1_MMA  qsa_qkv_idx_proj_q41; // Optional Q4_1 MMA-packed TC [9856, 2048] (SILEX_DENSE_Q41 & 4)
+    MatQ4_1_MMA  qsa_qkv_proj_q41;     // [9216, 2048] zero-copy view
     const float* attn_q_norm = nullptr; // [256]
     const float* attn_k_norm = nullptr; // [256]
     MatQ8_0      attn_output;      // [2048, 4096]
+    MatQ4_1_MMA  attn_output_q41;  // Optional Q4_1 MMA-packed TC [2048, 4096] (SILEX_DENSE_Q41 & 8)
     MatQ8_0      idx_qk_proj;      // [640, 2048] zero-copy view of qsa_qkv_idx_proj[9216..9855]
+    MatQ4_1_MMA  idx_qk_proj_q41;  // [640, 2048] zero-copy view of qsa_qkv_idx_proj_q41[9216..9855]
     const float* idx_q_norm  = nullptr; // [128]
     const float* idx_k_norm  = nullptr; // [128]
 
@@ -73,8 +80,9 @@ struct Layer1GPU {
     MatQ4_K_SOA   moe_down_q4k;               // [256 * 2048, 512]  HW16 SOA
 
     // Shared expert
-    MatQ8_0      ffn_gate_up_shexp;   // [1024, 2048]
-    MatQ8_0      ffn_down_shexp;      // [2048, 512]
+    MatQ8_0      ffn_gate_up_shexp;     // [1024, 2048]
+    MatQ4_1_MMA  ffn_gate_up_shexp_q41; // Optional Q4_1 MMA-packed TC [1024, 2048] (SILEX_DENSE_Q41 & 16)
+    MatQ8_0      ffn_down_shexp;        // [2048, 512]
     const float* ffn_gate_inp_shexp = nullptr; // [2048]
 
     // Optional control vector direction
@@ -117,6 +125,7 @@ struct Qwen4Model1GPU {
     MatQ6_K_SOA  lm_head_q6k;  // [248320, 2048] native Q6_K SOA (when Q6_K in GGUF)
     bool         is_q6k_lm = false;
     bool         is_q6k_hc = false;
+    int          dense_q41_mask = 0;
     Layer1GPU    layers[Qwen4Config::kLayers];
 
     bool load(const std::string& trunk_path, const std::string& ple_path,
@@ -313,6 +322,7 @@ private:
     float*   b_cur_          = nullptr;
     int8_t*  b_cur_qs_       = nullptr;
     float*   b_cur_d_        = nullptr;
+    float*   b_cur_s_        = nullptr;
     float*   b_attn_out_     = nullptr;
 
     int8_t*  b_ple_emb_qs_   = nullptr;
@@ -328,6 +338,7 @@ private:
     float*   b_gdn_rec_      = nullptr; // [64, 4096]
     int8_t*  b_attn_in_qs_   = nullptr; // [64, 4096]
     float*   b_attn_in_d_    = nullptr; // [64, 128]
+    float*   b_attn_in_s_    = nullptr; // [64, 128]
 
     float*   b_qsa_qkv_      = nullptr; // [64, 9216]
     float*   b_qsa_q_        = nullptr; // [64, 16, 256]

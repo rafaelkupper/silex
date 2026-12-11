@@ -93,6 +93,7 @@ int main(int argc, char** argv) {
     rcfg.f32_allreduce  = false;
     rcfg.q6k_lm         = (model.lm_head_q6k.qs != nullptr);
     rcfg.q6k_hc         = (model.layers[0].hc_attn_up_q6k.qs != nullptr);
+    rcfg.dense_q41_mask = model.dense_q41_mask;
     const std::string prov = format_daemon_provenance_json(rcfg);
     std::printf("READY {\"gpus\":1,\"gpu_id\":%d,\"quant\":\"UD-IQ4_XS\",\"max_seq\":%d,\"max_slots\":%d,"
                 "\"dflash2\":%s,\"loop\":false,\"cvec\":%s,\"free_mib\":%.1f,%s}\n",

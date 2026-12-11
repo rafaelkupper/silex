@@ -111,6 +111,7 @@ bool Qwen4Model1GPU::load(
     const GgufTensor* t0_hcu = trunk_gguf.find("blk.0.hc_attn_up.weight");
     is_q6k_lm = (!env_no_q6k && t_out->type == GgmlType::Q6_K);
     is_q6k_hc = (!env_no_q6k && env_q6k_hc && t0_hcu && t0_hcu->type == GgmlType::Q6_K);
+    dense_q41_mask = silex_dense_q41_mask(/*is_q4_moe=*/true);
 
     // Output HC + full LM head [248320, 2048] (native MatQ6_K_SOA when Q6_K: faster + saves ~188 MiB VRAM!)
     ab.add_raw(t_oh_n->data, t_oh_n->nbytes, &out_hc_norm);
@@ -182,17 +183,30 @@ bool Qwen4Model1GPU::load(
                 !check_gguf_tensor_bytes(tsc,  8192ULL * 4 * sizeof(float), err) ||
                 !check_gguf_tensor_bytes(tsn,  128ULL * sizeof(float), err)) return false;
 
-            ab.add_q8_custom(12352, 2048, &lw.gdn_in_proj, [tqkv, tg, ta, tb](int8_t* qs, uint16_t* d) {
-                convert_gguf_rows_to_soa_q8(tqkv, 0, 8192, 2048, qs,                   d);
-                convert_gguf_rows_to_soa_q8(tg,   0, 4096, 2048, qs + 8192ULL * 2048,  d + 8192ULL * 64);
-                convert_gguf_rows_to_soa_q8(ta,   0, 32,   2048, qs + 12288ULL * 2048, d + 12288ULL * 64);
-                convert_gguf_rows_to_soa_q8(tb,   0, 32,   2048, qs + 12320ULL * 2048, d + 12320ULL * 64);
-            });
+            if (dense_q41_mask & 1) {
+                ab.add_q41_custom(12352, 2048, &lw.gdn_in_proj_q41, [tqkv, tg, ta, tb](float* dst) {
+                    dequant_gguf_rows_to_f32_fatal(tqkv, 0, 8192, 2048, dst);
+                    dequant_gguf_rows_to_f32_fatal(tg,   0, 4096, 2048, dst + 8192ULL * 2048);
+                    dequant_gguf_rows_to_f32_fatal(ta,   0, 32,   2048, dst + 12288ULL * 2048);
+                    dequant_gguf_rows_to_f32_fatal(tb,   0, 32,   2048, dst + 12320ULL * 2048);
+                });
+            } else {
+                ab.add_q8_custom(12352, 2048, &lw.gdn_in_proj, [tqkv, tg, ta, tb](int8_t* qs, uint16_t* d) {
+                    convert_gguf_rows_to_soa_q8(tqkv, 0, 8192, 2048, qs,                   d);
+                    convert_gguf_rows_to_soa_q8(tg,   0, 4096, 2048, qs + 8192ULL * 2048,  d + 8192ULL * 64);
+                    convert_gguf_rows_to_soa_q8(ta,   0, 32,   2048, qs + 12288ULL * 2048, d + 12288ULL * 64);
+                    convert_gguf_rows_to_soa_q8(tb,   0, 32,   2048, qs + 12320ULL * 2048, d + 12320ULL * 64);
+                });
+            }
             ab.add_raw(tsa->data,  tsa->nbytes,  &lw.ssm_a);
             ab.add_raw(tsdt->data, tsdt->nbytes, &lw.ssm_dt);
             ab.add_raw(tsc->data,  tsc->nbytes,  &lw.ssm_conv);
             ab.add_raw(tsn->data,  tsn->nbytes,  &lw.ssm_norm);
-            ab.add_q8_tensor(tso, 0, 2048, 4096, &lw.ssm_out);
+            if (dense_q41_mask & 2) {
+                ab.add_q41_tensor(tso, 0, 2048, 4096, &lw.ssm_out_q41);
+            } else {
+                ab.add_q8_tensor(tso, 0, 2048, 4096, &lw.ssm_out);
+            }
         } else {
             const GgufTensor* tq  = req(trunk_gguf, p + "attn_q.weight");
             const GgufTensor* tk  = req(trunk_gguf, p + "attn_k.weight");
@@ -211,16 +225,30 @@ bool Qwen4Model1GPU::load(
             if (!t_iq || !t_ik || !t_iqn || !t_ikn) return false;
             if (!check_gguf_tensor_bytes(t_iqn, 128ULL * sizeof(float), err) ||
                 !check_gguf_tensor_bytes(t_ikn, 128ULL * sizeof(float), err)) return false;
-            ab.add_q8_custom(9856, 2048, &lw.qsa_qkv_idx_proj, [tq, tk, tv, t_iq, t_ik](int8_t* qs, uint16_t* d) {
-                convert_gguf_rows_to_soa_q8(tq,   0, 8192, 2048, qs,                  d);
-                convert_gguf_rows_to_soa_q8(tk,   0, 512,  2048, qs + 8192ULL * 2048, d + 8192ULL * 64);
-                convert_gguf_rows_to_soa_q8(tv,   0, 512,  2048, qs + 8704ULL * 2048, d + 8704ULL * 64);
-                convert_gguf_rows_to_soa_q8(t_iq, 0, 512,  2048, qs + 9216ULL * 2048, d + 9216ULL * 64);
-                convert_gguf_rows_to_soa_q8(t_ik, 0, 128,  2048, qs + 9728ULL * 2048, d + 9728ULL * 64);
-            });
+            if (dense_q41_mask & 4) {
+                ab.add_q41_custom(9856, 2048, &lw.qsa_qkv_idx_proj_q41, [tq, tk, tv, t_iq, t_ik](float* dst) {
+                    dequant_gguf_rows_to_f32_fatal(tq,   0, 8192, 2048, dst);
+                    dequant_gguf_rows_to_f32_fatal(tk,   0, 512,  2048, dst + 8192ULL * 2048);
+                    dequant_gguf_rows_to_f32_fatal(tv,   0, 512,  2048, dst + 8704ULL * 2048);
+                    dequant_gguf_rows_to_f32_fatal(t_iq, 0, 512,  2048, dst + 9216ULL * 2048);
+                    dequant_gguf_rows_to_f32_fatal(t_ik, 0, 128,  2048, dst + 9728ULL * 2048);
+                });
+            } else {
+                ab.add_q8_custom(9856, 2048, &lw.qsa_qkv_idx_proj, [tq, tk, tv, t_iq, t_ik](int8_t* qs, uint16_t* d) {
+                    convert_gguf_rows_to_soa_q8(tq,   0, 8192, 2048, qs,                  d);
+                    convert_gguf_rows_to_soa_q8(tk,   0, 512,  2048, qs + 8192ULL * 2048, d + 8192ULL * 64);
+                    convert_gguf_rows_to_soa_q8(tv,   0, 512,  2048, qs + 8704ULL * 2048, d + 8704ULL * 64);
+                    convert_gguf_rows_to_soa_q8(t_iq, 0, 512,  2048, qs + 9216ULL * 2048, d + 9216ULL * 64);
+                    convert_gguf_rows_to_soa_q8(t_ik, 0, 128,  2048, qs + 9728ULL * 2048, d + 9728ULL * 64);
+                });
+            }
             ab.add_raw(tqn->data, tqn->nbytes, &lw.attn_q_norm);
             ab.add_raw(tkn->data, tkn->nbytes, &lw.attn_k_norm);
-            ab.add_q8_tensor(to, 0, 2048, 4096, &lw.attn_output);
+            if (dense_q41_mask & 8) {
+                ab.add_q41_tensor(to, 0, 2048, 4096, &lw.attn_output_q41);
+            } else {
+                ab.add_q8_tensor(to, 0, 2048, 4096, &lw.attn_output);
+            }
             ab.add_raw(t_iqn->data, t_iqn->nbytes, &lw.idx_q_norm);
             ab.add_raw(t_ikn->data, t_ikn->nbytes, &lw.idx_k_norm);
         }
@@ -285,18 +313,30 @@ bool Qwen4Model1GPU::load(
         const GgufTensor* tsgi = req(trunk_gguf, p + "ffn_gate_inp_shexp.weight");
         if (!tsg || !tsu || !tsd || !tsgi) return false;
         if (!check_gguf_tensor_bytes(tsgi, 2048ULL * sizeof(float), err)) return false;
-        ab.add_q8_custom(1024, 2048, &lw.ffn_gate_up_shexp, [tsg, tsu](int8_t* qs, uint16_t* d) {
-            std::vector<int8_t> gq(512 * 2048), uq(512 * 2048);
-            std::vector<uint16_t> gd(512 * 64), ud(512 * 64);
-            convert_gguf_rows_to_soa_q8(tsg, 0, 512, 2048, gq.data(), gd.data());
-            convert_gguf_rows_to_soa_q8(tsu, 0, 512, 2048, uq.data(), ud.data());
-            for (int r = 0; r < 512; ++r) {
-                std::memcpy(qs + (size_t(r) * 2 + 0) * 2048, gq.data() + size_t(r) * 2048, 2048);
-                std::memcpy(d  + (size_t(r) * 2 + 0) * 64,   gd.data() + size_t(r) * 64,   64 * 2);
-                std::memcpy(qs + (size_t(r) * 2 + 1) * 2048, uq.data() + size_t(r) * 2048, 2048);
-                std::memcpy(d  + (size_t(r) * 2 + 1) * 64,   ud.data() + size_t(r) * 64,   64 * 2);
-            }
-        });
+        if (dense_q41_mask & 16) {
+            ab.add_q41_custom(1024, 2048, &lw.ffn_gate_up_shexp_q41, [tsg, tsu](float* dst) {
+                std::vector<float> gf(512ULL * 2048), uf(512ULL * 2048);
+                dequant_gguf_rows_to_f32_fatal(tsg, 0, 512, 2048, gf.data());
+                dequant_gguf_rows_to_f32_fatal(tsu, 0, 512, 2048, uf.data());
+                for (int r = 0; r < 512; ++r) {
+                    std::memcpy(dst + (size_t(r) * 2 + 0) * 2048, gf.data() + size_t(r) * 2048, 2048 * sizeof(float));
+                    std::memcpy(dst + (size_t(r) * 2 + 1) * 2048, uf.data() + size_t(r) * 2048, 2048 * sizeof(float));
+                }
+            });
+        } else {
+            ab.add_q8_custom(1024, 2048, &lw.ffn_gate_up_shexp, [tsg, tsu](int8_t* qs, uint16_t* d) {
+                std::vector<int8_t> gq(512 * 2048), uq(512 * 2048);
+                std::vector<uint16_t> gd(512 * 64), ud(512 * 64);
+                convert_gguf_rows_to_soa_q8(tsg, 0, 512, 2048, gq.data(), gd.data());
+                convert_gguf_rows_to_soa_q8(tsu, 0, 512, 2048, uq.data(), ud.data());
+                for (int r = 0; r < 512; ++r) {
+                    std::memcpy(qs + (size_t(r) * 2 + 0) * 2048, gq.data() + size_t(r) * 2048, 2048);
+                    std::memcpy(d  + (size_t(r) * 2 + 0) * 64,   gd.data() + size_t(r) * 64,   64 * 2);
+                    std::memcpy(qs + (size_t(r) * 2 + 1) * 2048, uq.data() + size_t(r) * 2048, 2048);
+                    std::memcpy(d  + (size_t(r) * 2 + 1) * 64,   ud.data() + size_t(r) * 64,   64 * 2);
+                }
+            });
+        }
         ab.add_q8_tensor(tsd, 0, 2048, 512, &lw.ffn_down_shexp);
         ab.add_raw(tsgi->data, tsgi->nbytes, &lw.ffn_gate_inp_shexp);
 
@@ -323,17 +363,26 @@ bool Qwen4Model1GPU::load(
     for (int il = 0; il < Qwen4Config::kLayers; ++il) {
         if (Qwen4Config::is_qsa(il)) {
             auto& lw = layers[il];
-            lw.qsa_qkv_proj = lw.qsa_qkv_idx_proj;
-            lw.idx_qk_proj.qs = lw.qsa_qkv_idx_proj.qs + 9216ULL * 2048;
-            lw.idx_qk_proj.d  = lw.qsa_qkv_idx_proj.d  + 9216ULL * 64;
+            if (dense_q41_mask & 4) {
+                lw.qsa_qkv_proj_q41 = lw.qsa_qkv_idx_proj_q41;
+                lw.qsa_qkv_proj_q41.rows = 9216;
+                lw.idx_qk_proj_q41.w_pair = lw.qsa_qkv_idx_proj_q41.w_pair + size_t(9216 / 16) * (2048 / 64) * 32;
+                lw.idx_qk_proj_q41.dm     = lw.qsa_qkv_idx_proj_q41.dm     + size_t(9216 / 16) * (2048 / 32) * 16;
+                lw.idx_qk_proj_q41.rows   = 640;
+                lw.idx_qk_proj_q41.cols   = 2048;
+            } else {
+                lw.qsa_qkv_proj = lw.qsa_qkv_idx_proj;
+                lw.idx_qk_proj.qs = lw.qsa_qkv_idx_proj.qs + 9216ULL * 2048;
+                lw.idx_qk_proj.d  = lw.qsa_qkv_idx_proj.d  + 9216ULL * 64;
+            }
         }
     }
 
     size_t free_b = 0, tot_b = 0;
     Q4_CUDA_CHECK(cudaMemGetInfo(&free_b, &tot_b));
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("[silex-1gpu] Loaded UD-IQ4_XS EP=1/TP=1 on GPU%d in %.2f s | weights=%.2f GiB, free=%.2f GiB | q6k_lm=%d q6k_hc=%d\n",
-                dev_id, sec, vram_bytes / 1073741824.0, free_b / 1073741824.0, int(is_q6k_lm), int(is_q6k_hc));
+    std::printf("[silex-1gpu] Loaded UD-IQ4_XS EP=1/TP=1 on GPU%d (dense_q41=0x%x) in %.2f s | weights=%.2f GiB, free=%.2f GiB | q6k_lm=%d q6k_hc=%d\n",
+                dev_id, dense_q41_mask, sec, vram_bytes / 1073741824.0, free_b / 1073741824.0, int(is_q6k_lm), int(is_q6k_hc));
     return true;
 }
 
@@ -458,6 +507,7 @@ bool Qwen4Engine1GPU::init(Qwen4Model1GPU* model, int max_seq, bool use_graphs, 
     alloc_dev(&b_cur_,       kMaxChunkT * 2048);
     alloc_dev(&b_cur_qs_,    kMaxChunkT * 2048);
     alloc_dev(&b_cur_d_,     kMaxChunkT * 64);
+    alloc_dev(&b_cur_s_,     kMaxChunkT * 64);
     alloc_dev(&b_attn_out_,  kMaxChunkT * 2048);
 
     alloc_dev(&b_ple_emb_qs_, kMaxChunkT * 2048);
@@ -476,6 +526,7 @@ bool Qwen4Engine1GPU::init(Qwen4Model1GPU* model, int max_seq, bool use_graphs, 
     alloc_dev(&b_gdn_rec_,    kMaxChunkT * 4096);
     alloc_dev(&b_attn_in_qs_, kMaxChunkT * 4096);
     alloc_dev(&b_attn_in_d_,  kMaxChunkT * 128);
+    alloc_dev(&b_attn_in_s_,  kMaxChunkT * 128);
 
     alloc_dev(&b_qsa_qkv_,       kMaxChunkT * 9856);
     alloc_dev(&b_qsa_q_,         kMaxChunkT * 4096);
@@ -575,9 +626,9 @@ void Qwen4Engine1GPU::destroy() {
     }
     cf(b_idx_qk_out_); cf(b_idx_q_qs_); cf(b_idx_q_d_); cf(b_idx_scores_); cf(b_idx_sel_blocks_);
     cf(b_res_hc_); cf(b_hc_xn_); cf(b_hc_xn_qs_); cf(b_hc_xn_d_); cf(b_hc_lo_inj_);
-    cf(b_cur_); cf(b_cur_qs_); cf(b_cur_d_); cf(b_attn_out_);
+    cf(b_cur_); cf(b_cur_qs_); cf(b_cur_d_); cf(b_cur_s_); cf(b_attn_out_);
     cf(b_ple_emb_qs_); cf(b_ple_emb_d_); cf(b_ple_kv_out_); cf(b_ple_kn_); cf(b_ple_qn_); cf(b_ple_gated_); cf(b_ple_normed_);
-    cf(b_gdn_rec_); cf(b_attn_in_qs_); cf(b_attn_in_d_);
+    cf(b_gdn_rec_); cf(b_attn_in_qs_); cf(b_attn_in_d_); cf(b_attn_in_s_);
     cf(b_qsa_qkv_); cf(b_qsa_q_); cf(b_qsa_gate_); cf(b_qsa_split_acc_); cf(b_qsa_split_m_); cf(b_qsa_split_l_);
     cf(b_moe_logits_); cf(b_moe_top_e_); cf(b_moe_top_w_); cf(b_moe_n_loc_);
     cf(b_moe_uniq_e_); cf(b_moe_uniq_off_); cf(b_moe_n_uniq_); cf(b_moe_pair_tok_); cf(b_moe_s2p_);
@@ -658,6 +709,10 @@ void Qwen4Engine1GPU::record_batch(
 
     k_init_batch_input<<<dim3(16, T), 128, 0, stream_>>>(d_pkt_, b_res_hc_, b_ple_emb_qs_, b_ple_emb_d_);
 
+    const bool use_q41 = (model_->dense_q41_mask != 0);
+    float* b_cur_s_ptr  = use_q41 ? b_cur_s_     : nullptr;
+    float* b_attn_s_ptr = use_q41 ? b_attn_in_s_ : nullptr;
+
     auto launch_q8 = [&](auto K_tag, MatQ8_0 W, const int8_t* xqs, const float* xd, float* y, int N) {
         constexpr int K = decltype(K_tag)::value;
         if (use_tc) {
@@ -669,6 +724,29 @@ void Qwen4Engine1GPU::record_batch(
             k_gemm_q8_dp4a_exact<8, K, TB><<<(N + 7) / 8, 256, 0, stream_>>>(W, xqs, xd, y, N);
         })) {
             k_gemm_q8_dp4a_t8<8, K><<<dim3((N + 7) / 8, ny), 256, 0, stream_>>>(W, xqs, xd, y, N, T);
+        }
+    };
+
+    auto launch_proj = [&](auto K_tag, MatQ8_0 W8, MatQ4_1_MMA W41,
+                           const int8_t* xqs, const float* xd, const float* xs, float* y, int N) {
+        constexpr int K = decltype(K_tag)::value;
+        if (W41.w_pair != nullptr) {
+            if (use_tc) {
+                k_gemm_q4_1_tc_prefill<K><<<dim3((N + 63) / 64, (T + 63) / 64), 128, 0, stream_>>>(W41, xqs, xd, xs, y, N, T);
+            } else if (!dispatch_tb(T, [&](auto TB_tag) {
+                constexpr int TB = decltype(TB_tag)::value;
+                if (N >= 9000) {
+                    k_gemm_q4_1_tc_splitk<4, K, TB><<<N / 16, 4 * 32, 0, stream_>>>(W41, xqs, xd, xs, y, N);
+                } else if (N >= 4096) {
+                    k_gemm_q4_1_tc_splitk<8, K, TB><<<N / 16, 8 * 32, 0, stream_>>>(W41, xqs, xd, xs, y, N);
+                } else {
+                    k_gemm_q4_1_tc_splitk<16, K, TB><<<N / 16, 16 * 32, 0, stream_>>>(W41, xqs, xd, xs, y, N);
+                }
+            })) {
+                k_gemm_q4_1_tc_any_t<8, K><<<dim3(N / 16, ny), 8 * 32, 0, stream_>>>(W41, xqs, xd, xs, y, N, T);
+            }
+        } else {
+            launch_q8(K_tag, W8, xqs, xd, y, N);
         }
     };
 
@@ -689,7 +767,7 @@ void Qwen4Engine1GPU::record_batch(
             if (w_up_q6k.qs != nullptr) {
                 k_hc_up_mix_quant_q6k_batch<<<dim3(64, (Tc + 3) / 4), 256, 0, stream_>>>(
                     w_up_q6k, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, Tc,
-                    tap_dst, tap_idx);
+                    tap_dst, tap_idx, b_cur_s_ptr);
             } else {
                 // SM86 INT8 Tensor-Core HC_Up (SiLU+Q8 -> TC GEMM [8192,256] -> mix+Q8, 4x faster @ T>=32!)
                 k_hc_lo_silu_quant_tc<<<Tc, 256, 0, stream_>>>(
@@ -697,7 +775,7 @@ void Qwen4Engine1GPU::record_batch(
                 k_gemm_q8_tc_m16n8k32<256><<<dim3(8192 / 64, (Tc + 63) / 64), 128, 0, stream_>>>(
                     w_up_t, b_shexp_mid_qs_, b_shexp_mid_d_, b_ple_kn_, 8192, Tc);
                 k_hc_mix_from_gates_quant_tc<<<dim3(64, Tc), 32, 0, stream_>>>(
-                    b_ple_kn_, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, tap_dst, tap_idx);
+                    b_ple_kn_, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, tap_dst, tap_idx, b_cur_s_ptr);
             }
         } else if (dispatch_tb(Tc, [&](auto TB_tag) {
             constexpr int TB = decltype(TB_tag)::value;
@@ -706,23 +784,23 @@ void Qwen4Engine1GPU::record_batch(
             if (w_up_q6k.qs != nullptr) {
                 k_hc_up_mix_quant_q6k_ts<TB><<<dim3(64, 1), 512, 0, stream_>>>(
                     w_up_q6k, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, TB,
-                    tap_dst, tap_idx);
+                    tap_dst, tap_idx, b_cur_s_ptr);
             } else {
                 if constexpr (TB == 1) {
                     k_hc_up_mix_quant_dp4a<<<64, 256, 0, stream_>>>(
-                        w_up_t, b_hc_lo_inj_, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_);
+                        w_up_t, b_hc_lo_inj_, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, b_cur_s_ptr);
                 } else if constexpr (TB <= 4) {
                     k_hc_up_mix_quant_ts<TB><<<64, 256, 0, stream_>>>(
-                        w_up_t, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_);
+                        w_up_t, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, b_cur_s_ptr);
                 } else if constexpr (TB == 6) {
                     k_hc_up_mix_quant_ts<3><<<dim3(64, 2), 256, 0, stream_>>>(
-                        w_up_t, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_);
+                        w_up_t, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, b_cur_s_ptr);
                 } else if constexpr (TB == 8) {
                     k_hc_up_mix_quant_ts<4><<<dim3(64, 2), 256, 0, stream_>>>(
-                        w_up_t, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_);
+                        w_up_t, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, b_cur_s_ptr);
                 } else {
                     k_hc_up_mix_quant_batch_dp4a<<<dim3(64, 1), 256, 0, stream_>>>(
-                        w_up_t, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, TB);
+                        w_up_t, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, TB, b_cur_s_ptr);
                 }
                 if (tap_dst != nullptr) {
                     k_copy_tap_cur_batch<<<dim3(2048 / 256, TB), 256, 0, stream_>>>(b_cur_, tap_dst, tap_idx);
@@ -736,7 +814,7 @@ void Qwen4Engine1GPU::record_batch(
             if (w_up_q6k.qs != nullptr) {
                 k_hc_up_mix_quant_q6k_batch<<<dim3(64, (Tc + 3) / 4), 256, 0, stream_>>>(
                     w_up_q6k, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, Tc,
-                    tap_dst, tap_idx);
+                    tap_dst, tap_idx, b_cur_s_ptr);
             } else {
                 // SM86 INT8 Tensor-Core HC_Up (SiLU+Q8 -> TC GEMM [8192,256] -> mix+Q8, 4x faster @ T>=32!)
                 k_hc_lo_silu_quant_tc<<<Tc, 256, 0, stream_>>>(
@@ -744,7 +822,7 @@ void Qwen4Engine1GPU::record_batch(
                 k_gemm_q8_tc_m16n8k32<256><<<dim3(8192 / 64, (Tc + 63) / 64), 128, 0, stream_>>>(
                     w_up_t, b_shexp_mid_qs_, b_shexp_mid_d_, b_ple_kn_, 8192, Tc);
                 k_hc_mix_from_gates_quant_tc<<<dim3(64, Tc), 32, 0, stream_>>>(
-                    b_ple_kn_, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, tap_dst, tap_idx);
+                    b_ple_kn_, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, tap_dst, tap_idx, b_cur_s_ptr);
             }
         }
     };
@@ -782,23 +860,31 @@ void Qwen4Engine1GPU::record_batch(
             const int gi = Qwen4Config::gdn_idx(il);
             float* gdn_in  = commit_immediately ? b_gdn_in_[0]  : b_gdn_in_[gi];
             float* gdn_qkv = commit_immediately ? b_gdn_qkv_[0] : b_gdn_qkv_[gi];
-            launch_q8(std::integral_constant<int, 2048>{}, lw.gdn_in_proj, b_cur_qs_, b_cur_d_, gdn_in, 12352);
+            launch_proj(std::integral_constant<int, 2048>{}, lw.gdn_in_proj, lw.gdn_in_proj_q41,
+                        b_cur_qs_, b_cur_d_, b_cur_s_ptr, gdn_in, 12352);
             k_gdn_conv1d_silu_l2_batch<1><<<dim3(64, T), 128, 0, stream_>>>(
                 gdn_in, gdn_conv_[gi], lw.ssm_conv, gdn_qkv, Qwen4Config::kRmsEps);
-            k_gdn_recurrent_batch<1><<<dim3(32, 16), dim3(32, 8), 0, stream_>>>(
-                gdn_qkv, gdn_in, lw.ssm_a, lw.ssm_dt, gdn_ssm_[gi], b_gdn_rec_, T, commit_immediately);
+            if (T > 16) {
+                k_gdn_recurrent_prefill_batch<1><<<dim3(32, 16), dim3(32, 8), 0, stream_>>>(
+                    gdn_qkv, gdn_in, lw.ssm_a, lw.ssm_dt, gdn_ssm_[gi], b_gdn_rec_, T, commit_immediately);
+            } else {
+                k_gdn_recurrent_batch<1><<<dim3(32, 16), dim3(32, 8), 0, stream_>>>(
+                    gdn_qkv, gdn_in, lw.ssm_a, lw.ssm_dt, gdn_ssm_[gi], b_gdn_rec_, T, commit_immediately);
+            }
             if (commit_immediately) {
                 k_gdn_commit_conv_hist<1><<<32, 256, 0, stream_>>>(gdn_in, gdn_conv_[gi], T);
             }
             k_gdn_norm_gated_sigmoid_quant_batch<1><<<dim3(32, T), 128, 0, stream_>>>(
-                b_gdn_rec_, lw.ssm_norm, gdn_in, b_attn_in_qs_, b_attn_in_d_, Qwen4Config::kRmsEps);
-            launch_q8(std::integral_constant<int, 4096>{}, lw.ssm_out, b_attn_in_qs_, b_attn_in_d_, b_attn_out_, 2048);
+                b_gdn_rec_, lw.ssm_norm, gdn_in, b_attn_in_qs_, b_attn_in_d_, Qwen4Config::kRmsEps, b_attn_s_ptr);
+            launch_proj(std::integral_constant<int, 4096>{}, lw.ssm_out, lw.ssm_out_q41,
+                        b_attn_in_qs_, b_attn_in_d_, b_attn_s_ptr, b_attn_out_, 2048);
         } else {
             const int qi = Qwen4Config::qsa_idx(il);
             float* idx_k_buf = commit_immediately ? b_idx_k_save_[0] : b_idx_k_save_[qi];
             if (max_seq_ > 2048 && T <= 8) {
                 // Fused QSA QKV[9216] + Indexer QK[640] = 1 GEMM + 1 Prep kernel (-20 launches across 10L!)
-                launch_q8(std::integral_constant<int, 2048>{}, lw.qsa_qkv_idx_proj, b_cur_qs_, b_cur_d_, b_qsa_qkv_, 9856);
+                launch_proj(std::integral_constant<int, 2048>{}, lw.qsa_qkv_idx_proj, lw.qsa_qkv_idx_proj_q41,
+                            b_cur_qs_, b_cur_d_, b_cur_s_ptr, b_qsa_qkv_, 9856);
                 k_qsa_prep_fused_batch<1><<<dim3(23, T), 256, 0, stream_>>>(
                     b_qsa_qkv_, lw.attn_q_norm, lw.attn_k_norm, lw.idx_q_norm, lw.idx_k_norm,
                     b_qsa_q_, b_qsa_gate_, qsa_k_qs_[qi], qsa_k_d_[qi], qsa_v_qs_[qi], qsa_v_d_[qi],
@@ -810,14 +896,15 @@ void Qwen4Engine1GPU::record_batch(
                 k_qsa_idx_select_top512<<<T, 512, 0, stream_>>>(
                     b_idx_scores_, &d_pkt_->pos, b_idx_sel_blocks_, max_idx_blocks_, 0);
             } else {
-                launch_q8(std::integral_constant<int, 2048>{}, lw.qsa_qkv_proj, b_cur_qs_, b_cur_d_, b_qsa_qkv_, 9216);
+                launch_proj(std::integral_constant<int, 2048>{}, lw.qsa_qkv_proj, lw.qsa_qkv_proj_q41,
+                            b_cur_qs_, b_cur_d_, b_cur_s_ptr, b_qsa_qkv_, 9216);
                 k_qsa_prep_qk_rope_paged_int8_batch<1><<<dim3(18, T), 256, 0, stream_>>>(
                     b_qsa_qkv_, lw.attn_q_norm, lw.attn_k_norm,
                     b_qsa_q_, b_qsa_gate_, qsa_k_qs_[qi], qsa_k_d_[qi], qsa_v_qs_[qi], qsa_v_d_[qi],
                     d_page_table_, d_pkt_, Qwen4Config::kRmsEps, Qwen4Config::kRopeBase);
                 if (max_seq_ > 2048) {
-                    launch_q8(std::integral_constant<int, 2048>{}, lw.idx_qk_proj,
-                              b_cur_qs_, b_cur_d_, b_idx_qk_out_, Qwen4Config::kQsaIdxQK);
+                    launch_proj(std::integral_constant<int, 2048>{}, lw.idx_qk_proj, lw.idx_qk_proj_q41,
+                                b_cur_qs_, b_cur_d_, b_cur_s_ptr, b_idx_qk_out_, Qwen4Config::kQsaIdxQK);
                     k_qsa_idx_prep_qk_batch<<<dim3(5, T), 128, 0, stream_>>>(
                         b_idx_qk_out_, lw.idx_q_norm, lw.idx_k_norm, b_idx_q_qs_, b_idx_q_d_,
                         idx_k_buf, &d_pkt_->pos, Qwen4Config::kRmsEps, Qwen4Config::kRopeBase);
@@ -845,28 +932,29 @@ void Qwen4Engine1GPU::record_batch(
                     d_page_table_, (max_seq_ > 2048) ? b_idx_sel_blocks_ : nullptr,
                     b_qsa_split_acc_, b_qsa_split_m_, b_qsa_split_l_, d_pkt_);
                 k_qsa_flash_reduce_gated_quant_batch<4, 1><<<dim3(16, T), 256, 0, stream_>>>(
-                    b_qsa_split_acc_, b_qsa_split_m_, b_qsa_split_l_, b_qsa_gate_, b_attn_in_qs_, b_attn_in_d_);
+                    b_qsa_split_acc_, b_qsa_split_m_, b_qsa_split_l_, b_qsa_gate_, b_attn_in_qs_, b_attn_in_d_, b_attn_s_ptr);
             } else if (T >= 4) {
                 k_qsa_flash_paged_int8_splitk_batch<16, 1><<<dim3(T * 2, 16), 256, 0, stream_>>>(
                     b_qsa_q_, qsa_k_qs_[qi], qsa_k_d_[qi], qsa_v_qs_[qi], qsa_v_d_[qi],
                     d_page_table_, (max_seq_ > 2048) ? b_idx_sel_blocks_ : nullptr,
                     b_qsa_split_acc_, b_qsa_split_m_, b_qsa_split_l_, d_pkt_);
                 k_qsa_flash_reduce_gated_quant_batch<16, 1><<<dim3(16, T), 256, 0, stream_>>>(
-                    b_qsa_split_acc_, b_qsa_split_m_, b_qsa_split_l_, b_qsa_gate_, b_attn_in_qs_, b_attn_in_d_);
+                    b_qsa_split_acc_, b_qsa_split_m_, b_qsa_split_l_, b_qsa_gate_, b_attn_in_qs_, b_attn_in_d_, b_attn_s_ptr);
             } else {
                 k_qsa_flash_paged_int8_splitk_batch<kQsaSplitK, 1><<<dim3(T * 2, kQsaSplitK), 256, 0, stream_>>>(
                     b_qsa_q_, qsa_k_qs_[qi], qsa_k_d_[qi], qsa_v_qs_[qi], qsa_v_d_[qi],
                     d_page_table_, (max_seq_ > 2048) ? b_idx_sel_blocks_ : nullptr,
                     b_qsa_split_acc_, b_qsa_split_m_, b_qsa_split_l_, d_pkt_);
                 k_qsa_flash_reduce_gated_quant_batch<kQsaSplitK, 1><<<dim3(16, T), 256, 0, stream_>>>(
-                    b_qsa_split_acc_, b_qsa_split_m_, b_qsa_split_l_, b_qsa_gate_, b_attn_in_qs_, b_attn_in_d_);
+                    b_qsa_split_acc_, b_qsa_split_m_, b_qsa_split_l_, b_qsa_gate_, b_attn_in_qs_, b_attn_in_d_, b_attn_s_ptr);
             }
             if (commit_immediately && max_seq_ > 2048 && T <= 8) {
                 k_qsa_idx_commit_kpool<<<1, 128, 0, stream_>>>(
                     idx_k_buf, idx_k_tail_[qi], idx_k_pool_qs_[qi], idx_k_pool_d_[qi],
                     d_page_table_, &d_pkt_->pos, 0, T);
             }
-            launch_q8(std::integral_constant<int, 4096>{}, lw.attn_output, b_attn_in_qs_, b_attn_in_d_, b_attn_out_, 2048);
+            launch_proj(std::integral_constant<int, 4096>{}, lw.attn_output, lw.attn_output_q41,
+                        b_attn_in_qs_, b_attn_in_d_, b_attn_s_ptr, b_attn_out_, 2048);
         }
 
         // ZERO PHB AllReduce — 4x-parallel dim3(4, T) fused attention residual + FFN RMSNorm+Quant (-0.75 ms!)
@@ -986,13 +1074,35 @@ void Qwen4Engine1GPU::record_batch(
 
         // 1x-W-Read 128x128 Shared Expert GU -> L2 mid_f32 -> 256-CTA Shared-Mem Q8_1 DP4A Down (or INT8 TC for prefill!)
         if (use_tc) {
-            k_gemm_q8_tc_m16n8k32<2048><<<dim3(1024 / 64, (T + 63) / 64), 128, 0, stream_>>>(
-                lw.ffn_gate_up_shexp, b_cur_qs_, b_cur_d_, b_qsa_qkv_, 1024, T);
+            if (lw.ffn_gate_up_shexp_q41.w_pair != nullptr) {
+                k_gemm_q4_1_tc_prefill<2048><<<dim3(1024 / 64, (T + 63) / 64), 128, 0, stream_>>>(
+                    lw.ffn_gate_up_shexp_q41, b_cur_qs_, b_cur_d_, b_cur_s_ptr, b_qsa_qkv_, 1024, T);
+            } else {
+                k_gemm_q8_tc_m16n8k32<2048><<<dim3(1024 / 64, (T + 63) / 64), 128, 0, stream_>>>(
+                    lw.ffn_gate_up_shexp, b_cur_qs_, b_cur_d_, b_qsa_qkv_, 1024, T);
+            }
             k_shexp_silu_mul_quant_and_gate_tc<<<T, 512, 0, stream_>>>(
                 b_qsa_qkv_, lw.ffn_gate_inp_shexp, b_cur_, b_shexp_mid_qs_, b_shexp_mid_d_, b_shexp_gate_s_);
             k_gemm_q8_tc_m16n8k32<512><<<dim3(2048 / 64, (T + 63) / 64), 128, 0, stream_>>>(
                 lw.ffn_down_shexp, b_shexp_mid_qs_, b_shexp_mid_d_, b_shexp_out_f_, 2048, T);
             k_shexp_apply_scalar_gate<<<T, 256, 0, stream_>>>(b_shexp_out_f_, b_shexp_gate_s_);
+        } else if (lw.ffn_gate_up_shexp_q41.w_pair != nullptr) {
+            if (!dispatch_tb(T, [&](auto TB_tag) {
+                constexpr int TB = decltype(TB_tag)::value;
+                k_gemm_q4_1_tc_splitk<16, 2048, TB><<<1024 / 16, 16 * 32, 0, stream_>>>(
+                    lw.ffn_gate_up_shexp_q41, b_cur_qs_, b_cur_d_, b_cur_s_ptr, b_qsa_qkv_, 1024);
+                k_shexp_silu_mul_f32_and_gate<<<TB, 512, 0, stream_>>>(
+                    b_qsa_qkv_, lw.ffn_gate_inp_shexp, b_cur_, b_shexp_mid_f_, b_shexp_gate_s_);
+                k_shexp_down_q8_dp4a<TB><<<256, 128, 0, stream_>>>(
+                    lw.ffn_down_shexp, b_shexp_mid_f_, b_shexp_gate_s_, b_shexp_out_f_);
+            })) {
+                k_gemm_q4_1_tc_any_t<8, 2048><<<dim3(1024 / 16, ny), 8 * 32, 0, stream_>>>(
+                    lw.ffn_gate_up_shexp_q41, b_cur_qs_, b_cur_d_, b_cur_s_ptr, b_qsa_qkv_, 1024, T);
+                k_shexp_silu_mul_quant_and_gate_tc<<<T, 512, 0, stream_>>>(
+                    b_qsa_qkv_, lw.ffn_gate_inp_shexp, b_cur_, b_shexp_mid_qs_, b_shexp_mid_d_, b_shexp_gate_s_);
+                k_shexp_batch_down_dp4a<<<dim3(2048 / 16, ny), 128, 0, stream_>>>(
+                    lw.ffn_down_shexp, b_shexp_mid_qs_, b_shexp_mid_d_, b_shexp_gate_s_, b_shexp_out_f_, T);
+            }
         } else if (!dispatch_tb(T, [&](auto TB_tag) {
             constexpr int TB = decltype(TB_tag)::value;
             k_shexp_gu_f32_exact<TB><<<128, 128, 0, stream_>>>(
@@ -1253,8 +1363,13 @@ void Qwen4Engine1GPU::commit_batch(int n_commit, bool sync) {
                 const int gi = Qwen4Config::gdn_idx(il);
                 const auto& lw = model_->layers[il];
                 k_gdn_commit_conv_hist<1><<<32, 256, 0, copy_s_>>>(b_gdn_in_[gi], gdn_conv_[gi], n_commit);
-                k_gdn_recurrent_batch<1><<<dim3(32, 16), dim3(32, 8), 0, copy_s_>>>(
-                    b_gdn_qkv_[gi], b_gdn_in_[gi], lw.ssm_a, lw.ssm_dt, gdn_ssm_[gi], nullptr, n_commit, true);
+                if (n_commit > 16) {
+                    k_gdn_recurrent_prefill_batch<1><<<dim3(32, 16), dim3(32, 8), 0, copy_s_>>>(
+                        b_gdn_qkv_[gi], b_gdn_in_[gi], lw.ssm_a, lw.ssm_dt, gdn_ssm_[gi], nullptr, n_commit, true);
+                } else {
+                    k_gdn_recurrent_batch<1><<<dim3(32, 16), dim3(32, 8), 0, copy_s_>>>(
+                        b_gdn_qkv_[gi], b_gdn_in_[gi], lw.ssm_a, lw.ssm_dt, gdn_ssm_[gi], nullptr, n_commit, true);
+                }
             } else if (max_seq_ > 2048) {
                 const int qi = Qwen4Config::qsa_idx(il);
                 k_qsa_idx_commit_kpool<<<1, 128, 0, copy_s_>>>(
@@ -1616,6 +1731,20 @@ void Qwen4Engine1GPU::record_ragged(int B, bool need_sampling_stats, float inv_t
 
     k_init_ragged_input<<<dim3(16, B), 128, 0, stream_>>>(d_rpkt_, b_res_hc_, b_ple_emb_qs_, b_ple_emb_d_);
 
+    const bool use_q41 = (model_->dense_q41_mask != 0);
+    float* b_cur_s_ptr  = use_q41 ? b_cur_s_     : nullptr;
+    float* b_attn_s_ptr = use_q41 ? b_attn_in_s_ : nullptr;
+
+    auto launch_proj_ragged = [&](auto K_tag, MatQ8_0 W8, MatQ4_1_MMA W41,
+                                  const int8_t* xqs, const float* xd, const float* xs, float* y, int N) {
+        constexpr int K = decltype(K_tag)::value;
+        if (W41.w_pair != nullptr) {
+            k_gemm_q4_1_tc_any_t<8, K><<<dim3(N / 16, ny), 8 * 32, 0, stream_>>>(W41, xqs, xd, xs, y, N, B);
+        } else {
+            k_gemm_q8_dp4a_t8<4, K><<<dim3((N + 3) / 4, ny), 128, 0, stream_>>>(W8, xqs, xd, y, N, B);
+        }
+    };
+
     bool hc_norm_ready = false;
     auto hc_mix = [&](const float* w_norm, MatQ8_0 w_down_inj, int down_rows,
                       MatQ8_0 w_up_t, MatQ6_K_SOA w_up_q6k) {
@@ -1629,20 +1758,20 @@ void Qwen4Engine1GPU::record_ragged(int B, bool need_sampling_stats, float inv_t
                 w_down_inj, b_hc_xn_qs_, b_hc_xn_d_, b_hc_lo_inj_, down_rows);
             if (w_up_q6k.qs != nullptr) {
                 k_hc_up_mix_quant_q6k_ts<4><<<dim3(64, 2), 512, 0, stream_>>>(
-                    w_up_q6k, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, 8);
+                    w_up_q6k, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, 8, nullptr, 0, b_cur_s_ptr);
             } else {
                 k_hc_up_mix_quant_ts<4><<<dim3(64, 2), 256, 0, stream_>>>(
-                    w_up_t, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_);
+                    w_up_t, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, b_cur_s_ptr);
             }
         } else {
             k_hc_down_batch_splitk4_t8<<<dim3(down_rows, ny), 128, 0, stream_>>>(
                 w_down_inj, b_hc_xn_qs_, b_hc_xn_d_, b_hc_lo_inj_, down_rows, B);
             if (w_up_q6k.qs != nullptr) {
                 k_hc_up_mix_quant_q6k_batch<<<dim3(64, (B + 3) / 4), 256, 0, stream_>>>(
-                    w_up_q6k, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, B);
+                    w_up_q6k, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, B, nullptr, 0, b_cur_s_ptr);
             } else {
                 k_hc_up_mix_quant_batch_dp4a<<<dim3(64, ny), 256, 0, stream_>>>(
-                    w_up_t, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, B);
+                    w_up_t, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, B, b_cur_s_ptr);
             }
         }
     };
@@ -1673,21 +1802,24 @@ void Qwen4Engine1GPU::record_ragged(int B, bool need_sampling_stats, float inv_t
             const int gi = Qwen4Config::gdn_idx(il);
             float* gdn_in  = b_gdn_in_[0];
             float* gdn_qkv = b_gdn_qkv_[0];
-            k_gemm_q8_dp4a_t8<4, 2048><<<dim3((12352 + 3) / 4, ny), 128, 0, stream_>>>(lw.gdn_in_proj, b_cur_qs_, b_cur_d_, gdn_in, 12352, B);
+            launch_proj_ragged(std::integral_constant<int, 2048>{}, lw.gdn_in_proj, lw.gdn_in_proj_q41,
+                               b_cur_qs_, b_cur_d_, b_cur_s_ptr, gdn_in, 12352);
             k_gdn_conv1d_silu_l2_ragged<1><<<dim3(64, B), 128, 0, stream_>>>(gdn_in, lw.ssm_conv, gdn_qkv, d_rpkt_, gi, Qwen4Config::kRmsEps);
             k_gdn_recurrent_ragged<1><<<dim3(32, 16, B), dim3(32, 8), 0, stream_>>>(gdn_qkv, gdn_in, lw.ssm_a, lw.ssm_dt, b_gdn_rec_, d_rpkt_, gi);
-            k_gdn_norm_gated_sigmoid_quant_batch<1><<<dim3(32, B), 128, 0, stream_>>>(b_gdn_rec_, lw.ssm_norm, gdn_in, b_attn_in_qs_, b_attn_in_d_, Qwen4Config::kRmsEps);
-            k_gemm_q8_dp4a_t8<4, 4096><<<dim3(2048 / 4, ny), 128, 0, stream_>>>(lw.ssm_out, b_attn_in_qs_, b_attn_in_d_, b_attn_out_, 2048, B);
+            k_gdn_norm_gated_sigmoid_quant_batch<1><<<dim3(32, B), 128, 0, stream_>>>(b_gdn_rec_, lw.ssm_norm, gdn_in, b_attn_in_qs_, b_attn_in_d_, Qwen4Config::kRmsEps, b_attn_s_ptr);
+            launch_proj_ragged(std::integral_constant<int, 4096>{}, lw.ssm_out, lw.ssm_out_q41,
+                               b_attn_in_qs_, b_attn_in_d_, b_attn_s_ptr, b_attn_out_, 2048);
         } else {
             const int qi = Qwen4Config::qsa_idx(il);
-            k_gemm_q8_dp4a_t8<4, 2048><<<dim3((9216 + 3) / 4, ny), 128, 0, stream_>>>(lw.qsa_qkv_proj, b_cur_qs_, b_cur_d_, b_qsa_qkv_, 9216, B);
+            launch_proj_ragged(std::integral_constant<int, 2048>{}, lw.qsa_qkv_proj, lw.qsa_qkv_proj_q41,
+                               b_cur_qs_, b_cur_d_, b_cur_s_ptr, b_qsa_qkv_, 9216);
             k_qsa_prep_qk_rope_paged_int8_ragged<1><<<dim3(18, B), 256, 0, stream_>>>(
                 b_qsa_qkv_, lw.attn_q_norm, lw.attn_k_norm, b_qsa_q_, b_qsa_gate_,
                 qsa_k_qs_[qi], qsa_k_d_[qi], qsa_v_qs_[qi], qsa_v_d_[qi],
                 d_rpkt_, Qwen4Config::kRmsEps, Qwen4Config::kRopeBase);
             if (max_seq_ > 2048) {
-                k_gemm_q8_dp4a_t8<4, 2048><<<dim3((Qwen4Config::kQsaIdxQK + 3) / 4, ny), 128, 0, stream_>>>(
-                    lw.idx_qk_proj, b_cur_qs_, b_cur_d_, b_idx_qk_out_, Qwen4Config::kQsaIdxQK, B);
+                launch_proj_ragged(std::integral_constant<int, 2048>{}, lw.idx_qk_proj, lw.idx_qk_proj_q41,
+                                   b_cur_qs_, b_cur_d_, b_cur_s_ptr, b_idx_qk_out_, Qwen4Config::kQsaIdxQK);
                 k_qsa_idx_prep_qk_ragged<<<dim3(5, B), 128, 0, stream_>>>(
                     b_idx_qk_out_, lw.idx_q_norm, lw.idx_k_norm,
                     b_idx_q_qs_, b_idx_q_d_, b_idx_k_save_[0],
@@ -1703,12 +1835,13 @@ void Qwen4Engine1GPU::record_ragged(int B, bool need_sampling_stats, float inv_t
                 (max_seq_ > 2048) ? b_idx_sel_blocks_ : nullptr,
                 b_qsa_split_acc_, b_qsa_split_m_, b_qsa_split_l_, d_rpkt_);
             k_qsa_flash_reduce_gated_quant_batch<kQsaSplitK, 1><<<dim3(16, B), 256, 0, stream_>>>(
-                b_qsa_split_acc_, b_qsa_split_m_, b_qsa_split_l_, b_qsa_gate_, b_attn_in_qs_, b_attn_in_d_);
+                b_qsa_split_acc_, b_qsa_split_m_, b_qsa_split_l_, b_qsa_gate_, b_attn_in_qs_, b_attn_in_d_, b_attn_s_ptr);
             if (max_seq_ > 2048) {
                 k_qsa_idx_commit_kpool_ragged<<<B, 128, 0, stream_>>>(
                     b_idx_k_save_[0], idx_k_pool_qs_[qi], idx_k_pool_d_[qi], d_rpkt_, qi);
             }
-            k_gemm_q8_dp4a_t8<4, 4096><<<dim3(2048 / 4, ny), 128, 0, stream_>>>(lw.attn_output, b_attn_in_qs_, b_attn_in_d_, b_attn_out_, 2048, B);
+            launch_proj_ragged(std::integral_constant<int, 4096>{}, lw.attn_output, lw.attn_output_q41,
+                               b_attn_in_qs_, b_attn_in_d_, b_attn_s_ptr, b_attn_out_, 2048);
         }
 
         k_hc_combine_and_norm_stream_batch<<<dim3(4, B), 256, 0, stream_>>>(
@@ -1764,7 +1897,23 @@ void Qwen4Engine1GPU::record_ragged(int B, bool need_sampling_stats, float inv_t
         k_moe_reduce_det_batch<<<dim3(2048 / 256, B), 256, 0, stream_>>>(
             b_moe_pair_out_, b_moe_s2p_, b_moe_top_w_, b_moe_n_loc_, b_moe_out_f_);
 
-        if (B == 8) {
+        if (lw.ffn_gate_up_shexp_q41.w_pair != nullptr) {
+            if (B == 8) {
+                k_gemm_q4_1_tc_splitk<16, 2048, 8><<<1024 / 16, 16 * 32, 0, stream_>>>(
+                    lw.ffn_gate_up_shexp_q41, b_cur_qs_, b_cur_d_, b_cur_s_ptr, b_qsa_qkv_, 1024);
+                k_shexp_silu_mul_f32_and_gate<<<8, 512, 0, stream_>>>(
+                    b_qsa_qkv_, lw.ffn_gate_inp_shexp, b_cur_, b_shexp_mid_f_, b_shexp_gate_s_);
+                k_shexp_down_q8_dp4a<8><<<256, 128, 0, stream_>>>(
+                    lw.ffn_down_shexp, b_shexp_mid_f_, b_shexp_gate_s_, b_shexp_out_f_);
+            } else {
+                k_gemm_q4_1_tc_any_t<8, 2048><<<dim3(1024 / 16, ny), 8 * 32, 0, stream_>>>(
+                    lw.ffn_gate_up_shexp_q41, b_cur_qs_, b_cur_d_, b_cur_s_ptr, b_qsa_qkv_, 1024, B);
+                k_shexp_silu_mul_quant_and_gate_tc<<<B, 512, 0, stream_>>>(
+                    b_qsa_qkv_, lw.ffn_gate_inp_shexp, b_cur_, b_shexp_mid_qs_, b_shexp_mid_d_, b_shexp_gate_s_);
+                k_shexp_batch_down_dp4a<<<dim3(2048 / 16, ny), 128, 0, stream_>>>(
+                    lw.ffn_down_shexp, b_shexp_mid_qs_, b_shexp_mid_d_, b_shexp_gate_s_, b_shexp_out_f_, B);
+            }
+        } else if (B == 8) {
             k_shexp_gu_f32_exact<8><<<128, 128, 0, stream_>>>(
                 lw.ffn_gate_up_shexp, lw.ffn_gate_inp_shexp, b_cur_, b_cur_qs_, b_cur_d_,
                 b_qsa_qkv_, b_shexp_gate_s_);

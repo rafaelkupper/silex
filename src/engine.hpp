@@ -83,6 +83,7 @@ struct RankStateGPU {
     float*  cur          = nullptr;
     int8_t* cur_qs       = nullptr;
     float*  cur_d        = nullptr;
+    float*  cur_s        = nullptr;
     float*  attn_partial = nullptr;
 
     int8_t* ple_emb_qs   = nullptr;
@@ -98,6 +99,7 @@ struct RankStateGPU {
     float*  gdn_rec_out  = nullptr;
     int8_t* attn_out_qs  = nullptr;
     float*  attn_out_d   = nullptr;
+    float*  attn_out_s   = nullptr;
 
     float*  qsa_qkv_out   = nullptr;
     float*  qsa_q         = nullptr;
@@ -136,6 +138,7 @@ struct RankStateGPU {
     float*   b_cur            = nullptr; // [64, 2048]
     int8_t*  b_cur_qs         = nullptr; // [64, 2048]
     float*   b_cur_d          = nullptr; // [64, 64]
+    float*   b_cur_s          = nullptr; // [64, 64] (Q4_1 TC sum(x) per 32-block)
     float*   b_attn_partial   = nullptr; // [64, 2048]
 
     int8_t*  b_ple_emb_qs     = nullptr; // [64, 2048]
@@ -152,6 +155,7 @@ struct RankStateGPU {
     float*   b_gdn_rec_out     = nullptr;// [64, 2048]
     int8_t*  b_attn_out_qs     = nullptr;// [64, 2048]
     float*   b_attn_out_d      = nullptr;// [64, 64]
+    float*   b_attn_out_s      = nullptr;// [64, 64]
 
     float*   b_qsa_qkv_out    = nullptr; // [256, 4608]
     float*   b_qsa_q          = nullptr; // [256, 2048]

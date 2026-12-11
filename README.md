@@ -10,25 +10,26 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Real_Coding_(0--KL)-411--423_tok%2Fs-ff7a1a?style=for-the-badge" alt="411-423 tok/s real coding (5-seed mean)" />
-  <img src="https://img.shields.io/badge/2×_3090_Peak_Code-522_tok%2Fs-ff7a1a?style=for-the-badge" alt="522 tok/s C++ LRU code (5-run mean)" />
-  <img src="https://img.shields.io/badge/1×_3090_Peak_Code-392_tok%2Fs-ff7a1a?style=for-the-badge" alt="392 tok/s single 3090 (5-run mean)" />
+  <img src="https://img.shields.io/badge/Real_Coding_(0--KL)-433--436_tok%2Fs-ff7a1a?style=for-the-badge" alt="433-436 tok/s real coding (5-seed mean)" />
+  <img src="https://img.shields.io/badge/2×_3090_Peak_Code-560_tok%2Fs-ff7a1a?style=for-the-badge" alt="560 tok/s C++ LRU code (5-run mean)" />
+  <img src="https://img.shields.io/badge/1×_3090_Peak_Code-410_tok%2Fs-ff7a1a?style=for-the-badge" alt="410 tok/s single 3090 (5-run mean)" />
+  <img src="https://img.shields.io/badge/TC_Prefill-3.3K_tok%2Fs-ff7a1a?style=for-the-badge" alt="3.3K tok/s SM86 Tensor Core prefill" />
   <img src="https://img.shields.io/badge/16--Slot_Batch-958_tok%2Fs-ff7a1a?style=for-the-badge" alt="958 tok/s 16-slot decode" />
   <img src="https://img.shields.io/badge/License-MIT-18181c?style=for-the-badge" alt="MIT License" />
 </p>
 
 ### Headline Performance *(5-run averages, PCIe 3.0 PHB — no NVLink / no CUDA P2P; raw JSON in [`benchmarks/`](benchmarks/))*
 
-| Profile | Real Coding *(4K, `medium`, `T=0.6`, 0-KL)* | Max Single-Stream *(C++ LRU code / copy-edit)* | Max Batch *(16-slot greedy / `T=0.6`)* |
-|---|---:|---:|---:|
-| **`2× RTX 3090 · UD-IQ4_XS`** *(`128K` ctx)* | **`411–423 tok/s`** *(411 full-sweep / 423 HEAD)* | **`522 tok/s`** *(554 pk · 658 edit)* | **`958` / `945 tok/s`** |
-| **`2× RTX 3090 · True Q8_0`** *(`64K` ctx)* | **`343 tok/s`** *(355 peak)* | **`432 tok/s`** *(438 steady · 592 edit)* | **`832` / `843 tok/s`** |
-| **`1× RTX 3090 · UD-IQ4_XS`** *(`64K` ctx, GPU 0 idle)* | **`314 tok/s`** *(327 peak)* | **`392 tok/s`** *(410 pk · 559 edit)* | **`652` / `646 tok/s`** |
+| Profile | Real Coding *(4K, `medium`, `T=0.6`, 0-KL)* | Max Single-Stream *(C++ LRU code / copy-edit)* | Prefill *(SM86 TC)* | Max Batch *(16-slot greedy / `T=0.6`)* |
+|---|---:|---:|---:|---:|
+| **`2× RTX 3090 · UD-IQ4_XS`** *(out-of-box / `EP_G1_WT=112`)* | **`433–436 tok/s`** *(443–450 pk)* | **`537–560 tok/s`** *(586 pk · **760** edit)* | **`3,297 tok/s`** | **`958` / `945 tok/s`** |
+| **`2× RTX 3090 · True Q8_0`** *(`64K` ctx)* | **`343 tok/s`** *(355 peak)* | **`432 tok/s`** *(438 steady · 592 edit)* | **`~2.5K tok/s`** | **`832` / `843 tok/s`** |
+| **`1× RTX 3090 · UD-IQ4_XS`** *(GPU 0 idle)* | **`339–364 tok/s`** *(339 warm · 364 cold)* | **`410 tok/s`** *(432 math · **618** edit)* | **`3,216 tok/s`** | **`652` / `646 tok/s`** |
 
 **Engine overview**
 - **Full `qwen4exp` hybrid architecture:** 30 GDN + 10 Sparse Top-512 QSA (unified `<int TP>` kernels across 1-GPU & 2-GPU; deterministic Lightning Indexer verified `0 / 522,240` mismatches across decode/prefill/ragged kernels given identical keys, and `105/105` exact `512/512` GPU-vs-CPU top-512 radix matches on real 40-layer runs; 20-prompt long-context KL sweep & strict tripwire PASS/FAIL matrix documented below) + 4-stream Hyper-Connections + Layer-1 PLE + 256-expert MoE + Looped `T=2` adapter + native runtime control-vector (`--cvec`) projection & `0 MiB` VRAM CPU Vision.
-- **Exact speculative decoding (0-KL vs. Silex's own target distribution):** `100%`-graphed `T=2..8` greedy & stochastic verify, exact Leviathan/Chen rejection sampling with missing-mass shortlist certification + full-vocab fallback (host 250K–400K Monte Carlo & GPU FP64-reference verified), DFlash2 Q8 + strict stop-at-first-peak online-EMA `OPTK` + Wide-64 Suffix drafting. *(Engine-to-`llama.cpp` numerical fidelity is measured separately below.)*
-- **Custom SM86 kernels & memory:** Bounds-checked native `Q6_K` `lm_head`, `512`-thread `IQ4_XS` MoE, dynamic EP=2 shared-expert replication (`140` shared experts), lock-free `6.5 µs` PCIe PHB doorbell AllReduce, and `128K–256K` paged `int8` KV cache.
+- **Exact speculative decoding (0-KL vs. Silex's own target distribution):** `100%`-graphed `T=2..8` greedy & stochastic verify, exact Leviathan/Chen rejection sampling with missing-mass shortlist certification + full-vocab fallback (host 250K–400K Monte Carlo & GPU FP64-reference verified), MSE-optimal `Q4_1` Tensor-Core DFlash2 (`0.90 ms/step` with `65,536`-row draft slice and automatic full-`248K` fallback) + strict stop-at-first-peak online-EMA `OPTK` + Wide-64 Suffix drafting. *(Engine-to-`llama.cpp` numerical fidelity is measured separately below.)*
+- **Custom SM86 Tensor-Core & SOA kernels:** Full SM86 INT8/FP16 Tensor-Core prefill (`T=512` MoE TC, `HC_Up` TC, QSA INT8+FP16 TC, `64×64` CTA `Q4_1` TC prefill -> **`3.2–3.3K tok/s`**), selective GPU MSE-optimal `Q4_1` MMA-packed dense projections (`SILEX_DENSE_Q41=21` on `UD-IQ4_XS`, keeping `ssm_out` & `attn_out` in `Q8_0` and `True Q8_0` untouched), bounds-checked native `Q6_K` `lm_head`, `512`-thread `IQ4_XS` MoE, dynamic EP=2 shared-expert replication (`212/256` shared experts at `SILEX_EP_RESERVE_GB=13.5`), lock-free `6.5 µs` PCIe PHB doorbell AllReduce, and `128K–256K` paged `int8` KV cache.
 
 ### Live Demo — `2× RTX 3090` (`UD-IQ4_XS`, `128K`, `medium` Reasoning, `T=0.6`, 0-KL — Unedited)
 
@@ -265,9 +266,13 @@ All compiled-in defaults are hardware- and language-neutral. Optional tuning and
 
 | Variable | Default | Scope / Purpose |
 |---|---|---|
-| `SILEX_EP_G1_WT` | `100` | Relative GPU 1 cost weight across verify & ragged (`100` = symmetric 50/50 split; e.g. `108` for `300 W` GPU 0 / `260 W` GPU 1) |
-| `SILEX_EP_SHARED` | *auto* | Override count of EP=2 replicated shared experts on 2-GPU `UD-IQ4_XS` (default auto-fills free VRAM, `140` at `128K` ctx) |
-| `SILEX_DF2_VOCAB` | `0` | DFlash2 drafter vocab slice (`0` = full `248,320` vocab; `65536` = faster English/code drafting, auto-fallback on `anchor >= slice`) |
+| `SILEX_EP_G1_WT` | `100` | Relative GPU 1 cost weight across verify & ragged (`100` = symmetric 50/50 split; e.g. `112` for `300 W` GPU 0 / `260 W` GPU 1) |
+| `SILEX_EP_RESERVE_GB` | `13.5` | Per-GPU VRAM reserve (GiB) when auto-sizing EP=2 replicated shared experts (`13.5` → `212/256` shared experts; `16.0` for `256K` KV) |
+| `SILEX_EP_SHARED` | *auto* | Override count of EP=2 replicated shared experts on 2-GPU `UD-IQ4_XS` (default auto-fills free VRAM, `212` at `13.5 GiB` reserve) |
+| `SILEX_DENSE_Q41` | `21` / `0` | Bitmask of dense target projections quantized to GPU MSE-optimal `Q4_1` MMA TC (`21 = 0x15`: `gdn_in + qsa_qkv_idx + shexp_gu` on `UD-IQ4_XS`; `0` on `True Q8_0`) |
+| `SILEX_DF2_Q41` | `1` | DFlash2 `Q4_1` MMA TC mode (`1` = all 5 layers `Q4_1` TC with `fc_` in `Q8_0`, `2` = MLP-only `Q4_1` TC, `0` = pure `Q8_0`) |
+| `SILEX_DF2_LM_Q41` | `1` | `1` = compact `Q4_1` TC draft LM-head slice on GPU 0 / 1-GPU; `0` = native `Q6_K`/`Q8_0` |
+| `SILEX_DF2_VOCAB` | `65536` | DFlash2 drafter vocab slice (`65536` default with automatic exact fallback to full `248,320` whenever `anchor >= slice`; `0` = always full `248,320`) |
 | `SILEX_OPTK` | `-1` | Continuous stop-at-first-peak `OPTK` (`-1` = auto ON for sampled / `th3/th5` for greedy, `1` = on, `0` = off) |
 | `SILEX_GAMMA` / `SILEX_MINK` | `1.35` / `1` | `OPTK` survival decay exponent and minimum draft length |
 | `SILEX_DR_MS` / `SILEX_VR_MS` | *auto EMA* | Optional fixed draft latency (ms) and 7 comma-separated `T=2..8` verify latencies (ms); auto-calibrated by default |
@@ -293,7 +298,7 @@ All compiled-in defaults are hardware- and language-neutral. Optional tuning and
 | `src/gguf.{hpp,cpp}` | Zero-dependency `mmap` GGUF v3 parser |
 | `src/quant_host.hpp`, `src/model_common.hpp`, `src/model_arena.cuh` | Pure-host GGML block dequantizers, strict SOA unpackers, shape checks, shared verified GPU weight arena builder (`ArenaBuilder`, bad-VRAM quarantine, multi-threaded Q6_K/HC packers & PLE prefault) |
 | `src/kernels_q8.cuh`, `src/kernels_layers.cuh` | SOA `MatQ8_0` SM86 `__dp4a` GEMV, HC, PLE, GDN, QSA, MoE, LM-head |
-| `src/kernels_batch.cuh`, `src/kernels_tc.cuh` | Shared `<int TP>` (`TP=1`/`TP=2`) weight-reuse `T=1..64` verify kernels + pure-PTX SM86 `mma.m16n8k32` INT8 Tensor Cores |
+| `src/kernels_batch.cuh`, `src/kernels_tc.cuh`, `src/kernels_q4_1_tc.cuh` | Shared `<int TP>` (`TP=1`/`TP=2`) weight-reuse `T=1..64` verify kernels, pure-PTX SM86 `mma.m16n8k32` INT8/FP16 Tensor-Core prefill (`T=512`), and GPU MSE-optimal `MatQ4_1_MMA` Tensor-Core GEMM (`T=1..8` + `64×64` CTA prefill) |
 | `src/quant_soa.cuh` | 6-inst PTX `prmt.b32` `512`-thread `IQ4_XS`, `HW16 uint4` `Q4_K`, & native `MatQ6_K_SOA` (`lm_head`/`hc_up`) kernels |
 | `src/kv_cache.cuh` | Shared `<int TP>` paged `int8` QSA KV cache + 4-token compressed `int8` Lightning Indexer + deterministic Top-512 radix selector |
 | `src/kernels_ragged.cuh` | Shared `<int TP>` per-slot ragged continuous batching kernels (`B = 1..16`, with sparse top-512 Lightning Indexer) |

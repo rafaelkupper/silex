@@ -196,10 +196,10 @@ private:
         vr_seen_.fill(false);
         vr_last_seen_.fill(0);
 
-        const float init_base_vr = is_q4_moe_ ? 5.5f : 7.5f;
+        const float init_base_vr = is_q4_moe_ ? 5.0f : 7.5f;
         base_scale_ema_ = init_base_vr;
-        // Full 248K vocab DFlash2 takes ~1.70 ms; sliced vocab (<=65536) takes ~1.15 ms.
-        const float default_dr_ms = (df2_vocab_ > 0 && df2_vocab_ <= 65536) ? 1.15f : 1.70f;
+        // Full 248K vocab DFlash2 takes ~1.35 ms (Q4_1 TC); sliced vocab (<=65536) takes ~0.90 ms.
+        const float default_dr_ms = (df2_vocab_ > 0 && df2_vocab_ <= 65536) ? 0.90f : 1.35f;
         static_dr_ms_ = (cfg_.dr_ms_override > 0.0f) ? cfg_.dr_ms_override : default_dr_ms;
         dr_ms_ = static_dr_ms_;
         if (cfg_.vr_ms_fixed) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gguf.hpp"
+#include "kernels_q4_1_tc.cuh"
 #include "kernels_q8.cuh"
 #include "quant_soa.cuh"
 #include <cuda_fp16.h>
@@ -69,19 +70,25 @@ struct LayerWeightsGPU {
 
     // Head-Parallel TP=2 GDN weights (valid when !is_qsa(il))
     MatQ8_0      gdn_in_proj;                // Q8_0 SOA [6176, 2048] (QKV[4096] + Z[2048] + alpha[16] + beta[16])
+    MatQ4_1_MMA  gdn_in_proj_q41;            // Optional Q4_1 MMA-packed TC [6176, 2048] (SILEX_DENSE_Q41 & 1)
     const float* ssm_a_local      = nullptr; // F32 [16]
     const float* ssm_dt_local     = nullptr; // F32 [16]
     const float* ssm_conv1d_local = nullptr; // F32 [4096, 4]
     const float* ssm_norm         = nullptr; // F32 [128]
     MatQ8_0      ssm_out_local;              // Q8_0 SOA [2048, 2048] (col-sliced to 16 local V-heads!)
+    MatQ4_1_MMA  ssm_out_local_q41;          // Optional Q4_1 MMA-packed TC [2048, 2048] (SILEX_DENSE_Q41 & 2)
 
     // Head-Parallel TP=2 QSA weights (valid when is_qsa(il))
     MatQ8_0      qsa_qkv_idx_proj;           // Q8_0 SOA [5248, 2048] (Q+gate[4096]+K[256]+V[256]+idxQK[640])
     MatQ8_0      qsa_qkv_proj;               // Zero-copy view [0..4607] of qsa_qkv_idx_proj
+    MatQ4_1_MMA  qsa_qkv_idx_proj_q41;       // Optional Q4_1 MMA-packed TC [5248, 2048] (SILEX_DENSE_Q41 & 4)
+    MatQ4_1_MMA  qsa_qkv_proj_q41;           // Zero-copy view [0..4607]
     const float* attn_q_norm      = nullptr; // F32 [256]
     const float* attn_k_norm      = nullptr; // F32 [256]
     MatQ8_0      attn_output_local;          // Q8_0 SOA [2048, 2048] (col-sliced to 8 local Q-heads!)
+    MatQ4_1_MMA  attn_output_local_q41;      // Optional Q4_1 MMA-packed TC [2048, 2048] (SILEX_DENSE_Q41 & 8)
     MatQ8_0      idx_qk_proj;                // Zero-copy view [4608..5247] of qsa_qkv_idx_proj
+    MatQ4_1_MMA  idx_qk_proj_q41;            // Zero-copy view [4608..5247] of qsa_qkv_idx_proj_q41
     const float* idx_q_norm       = nullptr; // F32 [128]
     const float* idx_k_norm       = nullptr; // F32 [128]
 
@@ -97,6 +104,7 @@ struct LayerWeightsGPU {
     MatQ8_0      ffn_gate_inp_q8;              // Q8_0 SOA [256, 2048] (dp4a router, -0.16 ms across 40L!)
     const float* ffn_gate_inp_shexp = nullptr; // F32 [2048]
     MatQ8_0      ffn_gate_up_shexp;            // Q8_0 SOA [1024, 2048] (row 2*r=gate, 2*r+1=up)
+    MatQ4_1_MMA  ffn_gate_up_shexp_q41;        // Optional Q4_1 MMA-packed TC [1024, 2048] (SILEX_DENSE_Q41 & 16)
     MatQ8_0      ffn_down_shexp;               // Q8_0 SOA [2048, 512]
 
     // Asymmetric EP=2 Sharded Routed Experts ([exp_base, exp_base + exp_count))
@@ -154,6 +162,7 @@ struct Qwen4Model {
     bool             is_q4_moe        = false;   // true when MoE experts are native IQ4_XS + Q4_K!
     bool             is_q6k_lm        = false;   // true when output.weight is native Q6_K SOA!
     bool             is_q6k_hc        = false;   // true when hc_*_up.weight is native Q6_K SOA!
+    int              dense_q41_mask   = 0;       // SILEX_DENSE_Q41 bitmask (0=off, 1..31=Q4_1 dense TC)
 
     // PLE hash constants (exact from GGUF KV)
     uint64_t ple_mult[3] = {23703573157769ULL, 20109073645365ULL, 8052911324071ULL};

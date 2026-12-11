@@ -102,6 +102,7 @@ int main(int argc, char** argv) {
     rcfg.f32_allreduce  = silex_f32_allreduce();
     rcfg.q6k_lm         = (model.gpu[0].lm_head_q6k.qs != nullptr);
     rcfg.q6k_hc         = (model.gpu[0].layers[0].hc_attn_up_q6k.qs != nullptr);
+    rcfg.dense_q41_mask = model.dense_q41_mask;
     const std::string prov = format_daemon_provenance_json(rcfg);
     std::printf(
         "READY {\"gpus\":2,\"quant\":\"%s\",\"max_seq\":%d,\"max_slots\":%d,\"dflash2\":%s,\"loop\":%s,\"cvec\":%s,"

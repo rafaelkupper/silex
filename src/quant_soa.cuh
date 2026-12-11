@@ -115,37 +115,7 @@ inline void pack_q4_k_row_hw16(
     }
 }
 
-// =============================================================================
-// Fused Quant Helper: quantize 32 floats -> Q8_1 + precomputed xs_sum (= d * sum(q))!
-// =============================================================================
-__device__ __forceinline__ void warp_quant_q8_1_with_sum(
-    float val,
-    int8_t* __restrict__ dst_qs,
-    float*  __restrict__ dst_d,
-    float*  __restrict__ dst_s,
-    int lane
-) {
-    float amax = fabsf(val);
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-    }
-    float d   = amax * (1.0f / 127.0f);
-    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    int q = __float2int_rn(val * inv);
-    q = max(-127, min(127, q));
-    dst_qs[lane] = int8_t(q);
-
-    int qsum = q;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off);
-    }
-    if (lane == 0) {
-        *dst_d = d;
-        *dst_s = d * float(qsum);
-    }
-}
+// warp_quant_q8_1_with_sum lives in kernels_q8.cuh so all kernel headers share it.
 
 // Single-row PRMT dot product (K=2048 -> 64 sub-blocks of 32)
 __device__ __forceinline__ float warp_dot_iq4_xs_prmt_k2048(

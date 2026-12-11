@@ -157,6 +157,7 @@ struct DaemonRuntimeConfig {
     bool  f32_allreduce  = false;
     bool  q6k_lm         = false;
     bool  q6k_hc         = false;
+    int   dense_q41_mask = 0;
 };
 
 // Formats daemon build commit, live runtime config, and whitelisted tuning SILEX_* env vars
@@ -166,10 +167,14 @@ inline std::string format_daemon_provenance_json(const DaemonRuntimeConfig& cfg)
     static constexpr const char* kTuningKeys[] = {
         "SILEX_ALLOW_UNVERIFIED_VRAM",
         "SILEX_BLOCK_VERIFY",
+        "SILEX_DENSE_Q41",
+        "SILEX_DF2_LM_Q41",
+        "SILEX_DF2_Q41",
         "SILEX_DF2_QSCALE",
         "SILEX_DF2_VOCAB",
         "SILEX_DR_MS",
         "SILEX_EP_G1_WT",
+        "SILEX_EP_RESERVE_GB",
         "SILEX_EP_SHARED",
         "SILEX_F32_ALLREDUCE",
         "SILEX_F32_ROUTER",
@@ -203,6 +208,7 @@ inline std::string format_daemon_provenance_json(const DaemonRuntimeConfig& cfg)
         << ",\"f32_allreduce\":" << (cfg.f32_allreduce ? "true" : "false")
         << ",\"q6k_lm\":" << (cfg.q6k_lm ? "true" : "false")
         << ",\"q6k_hc\":" << (cfg.q6k_hc ? "true" : "false")
+        << ",\"dense_q41_mask\":" << cfg.dense_q41_mask
         << "},\"silex_env\":{";
     bool first = true;
     for (const char* k : kTuningKeys) {

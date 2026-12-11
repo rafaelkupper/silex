@@ -73,6 +73,36 @@ __device__ __forceinline__ void warp_quant_q8_1(
     if (lane == 0) *out_d = d;
 }
 
+// Warp-level FP32 -> Q8_1 quantizer with precomputed x_s = d * sum(q) (for Q4_K / Q4_1 / Q4_0!).
+__device__ __forceinline__ void warp_quant_q8_1_with_sum(
+    float val,
+    int8_t* __restrict__ dst_qs,
+    float*  __restrict__ dst_d,
+    float*  __restrict__ dst_s,
+    int lane
+) {
+    float amax = fabsf(val);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    float d   = amax * (1.0f / 127.0f);
+    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(val * inv);
+    q = max(-127, min(127, q));
+    dst_qs[lane] = int8_t(q);
+
+    int qsum = q;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off);
+    }
+    if (lane == 0) {
+        *dst_d = d;
+        *dst_s = d * float(qsum);
+    }
+}
+
 // Standalone FP32 -> Q8_1 quantizer: 4 warps/CTA (128 elems/CTA), grid = K / 128, block = 128
 static __global__ void k_quant_f32_to_q8_1(
     const float* __restrict__ x,
@@ -151,7 +181,8 @@ static __global__ void k_hc_up_mix_quant_dp4a(
     const float* __restrict__ hc_xn,   // [4, 2048]
     float*  __restrict__ cur_out,      // [2048]
     int8_t* __restrict__ cur_qs,       // [2048]
-    float*  __restrict__ cur_d         // [64]
+    float*  __restrict__ cur_d,        // [64]
+    float*  __restrict__ cur_s = nullptr
 ) {
     __shared__ __align__(16) int8_t s_lo_qs[256];
     __shared__ float s_lo_d[8];
@@ -221,7 +252,11 @@ static __global__ void k_hc_up_mix_quant_dp4a(
     if (tid < 32) {
         float v = s_cur[tid];
         cur_out[d_base + tid] = v;
-        warp_quant_q8_1(v, cur_qs + d_base, cur_d + blockIdx.x, tid);
+        if (cur_s != nullptr) {
+            warp_quant_q8_1_with_sum(v, cur_qs + d_base, cur_d + blockIdx.x, cur_s + blockIdx.x, tid);
+        } else {
+            warp_quant_q8_1(v, cur_qs + d_base, cur_d + blockIdx.x, tid);
+        }
     }
 }
 

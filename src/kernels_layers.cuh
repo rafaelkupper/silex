@@ -370,7 +370,8 @@ static __global__ void k_gdn_norm_gated_sigmoid_quant_tp2(
     const float* __restrict__ z,        // [16, 128]
     int8_t* __restrict__ out_qs,        // [2048]
     float*  __restrict__ out_d,         // [64]
-    float eps
+    float eps,
+    float*  __restrict__ out_s = nullptr
 ) {
     const int h = blockIdx.x; // 0..15
     const int i = threadIdx.x; // 0..127
@@ -395,7 +396,11 @@ static __global__ void k_gdn_norm_gated_sigmoid_quant_tp2(
     float val = v * inv_rms * ssm_norm[i] * sig;
 
     int blk = h * 4 + wid;
-    warp_quant_q8_1(val, out_qs + blk * 32, out_d + blk, lane);
+    if (out_s != nullptr) {
+        warp_quant_q8_1_with_sum(val, out_qs + blk * 32, out_d + blk, out_s + blk, lane);
+    } else {
+        warp_quant_q8_1(val, out_qs + blk * 32, out_d + blk, lane);
+    }
 }
 
 // =============================================================================
@@ -423,7 +428,8 @@ static __global__ void k_qsa_flash_reduce_gated_quant_tp2(
     const float* __restrict__ split_l,   // [32, 8]
     const float* __restrict__ gate,      // [8, 256]
     int8_t* __restrict__ out_qs,         // [2048]
-    float*  __restrict__ out_d           // [64]
+    float*  __restrict__ out_d,          // [64]
+    float*  __restrict__ out_s = nullptr
 ) {
     const int qh   = blockIdx.x;       // 0..7
     const int d    = threadIdx.x;      // 0..255
@@ -458,7 +464,11 @@ static __global__ void k_qsa_flash_reduce_gated_quant_tp2(
     float out_val = (acc * s_inv_l) * sig;
 
     int blk = qh * 8 + wid;
-    warp_quant_q8_1(out_val, out_qs + blk * 32, out_d + blk, lane);
+    if (out_s != nullptr) {
+        warp_quant_q8_1_with_sum(out_val, out_qs + blk * 32, out_d + blk, out_s + blk, lane);
+    } else {
+        warp_quant_q8_1(out_val, out_qs + blk * 32, out_d + blk, lane);
+    }
 }
 
 } // namespace q4

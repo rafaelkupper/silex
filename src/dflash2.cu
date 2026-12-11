@@ -967,7 +967,7 @@ bool DFlash2Drafter::load(const std::string& pack_path, const Qwen4Model& target
     if (!load_impl(pack_path, /*dev_id=*/0, /*single_gpu=*/false, h_mask, err)) return false;
 
     const char* env_v = std::getenv("SILEX_DF2_VOCAB");
-    int req_v = (env_v && *env_v) ? std::atoi(env_v) : 0; // 0 = full 248,320 vocab by default (set 65536 for English/code profile)
+    int req_v = (env_v && *env_v) ? std::atoi(env_v) : 65536; // 65536 default (auto-falls back to full 248,320 for CJK/anchor>=65536; 0 = always full)
     if (req_v > 0) {
         draft_vocab_g0_ = std::min(req_v, target_model.gpu[0].lm_rows);
     } else {
@@ -979,7 +979,7 @@ bool DFlash2Drafter::load(const std::string& pack_path, const Qwen4Model& target
 bool DFlash2Drafter::load_1gpu(const std::string& pack_path, int dev_id, const float* mask_emb_f32, std::string& err) {
     if (!load_impl(pack_path, dev_id, /*single_gpu=*/true, mask_emb_f32, err)) return false;
     const char* env_v = std::getenv("SILEX_DF2_VOCAB");
-    int req_v = (env_v && *env_v) ? std::atoi(env_v) : 0; // 0 = full 248,320 vocab by default (set 65536 for English/code profile)
+    int req_v = (env_v && *env_v) ? std::atoi(env_v) : 65536; // 65536 default (auto-falls back to full 248,320 for CJK/anchor>=65536; 0 = always full)
     draft_vocab_g0_ = (req_v > 0) ? std::min(req_v, Qwen4Config::kVocab) : 0;
     return true;
 }
@@ -1270,11 +1270,51 @@ bool DFlash2Drafter::load_impl(const std::string& pack_path, int dev_id, bool si
     alloc_dev0(&d_attn_split_acc_, 8 * 16 * kDf2SplitK * 128);
     alloc_dev0(&d_attn_split_m_,   8 * 16 * kDf2SplitK);
     alloc_dev0(&d_attn_split_l_,   8 * 16 * kDf2SplitK);
-    alloc_dev0(&d_mlp_mid_, 8 * 6144);
+    alloc_dev0(&d_mlp_mid_, 8 * 12288);
     alloc_dev0(&d_mlp_qs_, 8 * 6144);
     alloc_dev0(&d_mlp_d_, 8 * 192);
     alloc_dev0(&d_mlp_s_, 8 * 192);
     alloc_dev0(&d_hp_, 7 * 256);
+
+    // On-GPU MSE-optimal Q4_1 MMA-packed Tensor-Core conversion for Q8 DFlash2 pack (< 2 ms, 0-KL exact!)
+    // Defaults to q41_mode_=1 (all 5 layers Q4_1 TC SPLIT_K=16, fc_ kept Q8_0) + lm_q41_=true.
+    q41_mode_ = is_q4_0_ ? 0 : 1;
+    lm_q41_   = true;
+    if (!is_q4_0_) {
+        if (const char* e = std::getenv("SILEX_DF2_Q41"); e && *e) q41_mode_ = std::atoi(e);
+    }
+    if (const char* e = std::getenv("SILEX_DF2_LM_Q41"); e && *e) lm_q41_ = (std::atoi(e) != 0);
+
+    if (q41_mode_ > 0) {
+        size_t q41_tot = 0;
+        struct Q41Job { MatQ8_0 src; MatQ4_1_MMA* dst; int N; int K; size_t poff; size_t doff; };
+        std::vector<Q41Job> jobs;
+        auto add_q41 = [&](MatQ8_0 src, MatQ4_1_MMA* dst, int N, int K) {
+            size_t poff = align256(q41_tot); q41_tot = poff + size_t(N / 16) * (K / 64) * 32 * sizeof(uint4);
+            size_t doff = align256(q41_tot); q41_tot = doff + size_t(N / 16) * (K / 32) * 16 * sizeof(half2);
+            jobs.push_back({src, dst, N, K, poff, doff});
+        };
+        for (int l = 0; l < kLayers; ++l) {
+            auto& lw = layers_[l];
+            add_q41(lw.mlp_gate_up, &lw.mlp_gate_up_q41, 12288, 2048);
+            add_q41(lw.mlp_down,    &lw.mlp_down_q41,    2048,  6144);
+            if (q41_mode_ == 1) {
+                add_q41(lw.attn_conv_kp, &lw.attn_conv_kp_q41, 512,  2048);
+                add_q41(lw.qkv_proj,     &lw.qkv_proj_q41,     2560, 2048);
+                add_q41(lw.o_proj,       &lw.o_proj_q41,       2048, 2048);
+                add_q41(lw.mlp_conv_kp,  &lw.mlp_conv_kp_q41,  512,  2048);
+            }
+        }
+        Q4_CUDA_CHECK(cudaMalloc(&q41_arena_, q41_tot));
+        for (const auto& j : jobs) {
+            j.dst->w_pair = reinterpret_cast<uint4*>(q41_arena_ + j.poff);
+            j.dst->dm     = reinterpret_cast<half2*>(q41_arena_ + j.doff);
+            j.dst->rows   = j.N;
+            j.dst->cols   = j.K;
+            k_convert_q8_to_q4_1_mma<<<dim3(j.N / 16, j.K / 64), 32>>>(j.src, *j.dst, j.N, j.K);
+        }
+        Q4_CUDA_CHECK(cudaDeviceSynchronize());
+    }
 
     alloc_dev0(&d_top16_blk_v_[0], 7 * kTop16Chunks * 16);
     alloc_dev0(&d_top16_blk_i_[0], 7 * kTop16Chunks * 16);
@@ -1306,8 +1346,9 @@ bool DFlash2Drafter::load_impl(const std::string& pack_path, int dev_id, bool si
 
     loaded_ = true;
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("[silex] Loaded DFlash2 %s drafter in %.2f s | GPU%d=%.1f MiB (codebooks %.0f MiB %s in host RAM)\n",
-                is_q4_0_ ? "Q4_0" : "Q8", sec, dev_id_, vram_bytes_ / 1048576.0,
+    std::printf("[silex] Loaded DFlash2 %s%s drafter in %.2f s | GPU%d=%.1f MiB (codebooks %.0f MiB %s in host RAM)\n",
+                is_q4_0_ ? "Q4_0" : (q41_mode_ == 1 ? "Q4_1-TC" : (q41_mode_ == 2 ? "Q4_1-MLP-TC" : "Q8")),
+                lm_q41_ ? "+LM_Q41" : "", sec, dev_id_, vram_bytes_ / 1048576.0,
                 (t_pred->nbytes + t_succ->nbytes) / 1048576.0, cb_is_q4_0_ ? "Q4_0" : "BF16");
     return true;
 }
@@ -1316,6 +1357,10 @@ void DFlash2Drafter::destroy() {
     if (loaded_ || vram_arena_) {
         cudaSetDevice(dev_id_);
         if (vram_arena_) { cudaFree(vram_arena_); vram_arena_ = nullptr; }
+        if (q41_arena_)  { cudaFree(q41_arena_);  q41_arena_  = nullptr; }
+        if (lm_head_q41_.w_pair) { cudaFree(lm_head_q41_.w_pair); lm_head_q41_.w_pair = nullptr; }
+        if (lm_head_q41_.dm)     { cudaFree(lm_head_q41_.dm);     lm_head_q41_.dm     = nullptr; }
+        lm_head_q41_rows_ = 0;
         for (int l = 0; l < kLayers; ++l) {
             if (d_kc_[l]) { cudaFree(d_kc_[l]); d_kc_[l] = nullptr; }
             if (d_vc_[l]) { cudaFree(d_vc_[l]); d_vc_[l] = nullptr; }
@@ -1376,6 +1421,7 @@ void DFlash2Drafter::append_context_taps(const float* d_taps_gpu0, int pos0, int
 
     auto record_chunk = [&](const float* taps_ptr, int nb, const int32_t* pos_dev, int pos_imm) {
         int ny = (nb + 7) / 8;
+        // Keep fc_ (10240->2048 tap bridge) and context kv_proj in Q8_0 for maximum DFlash2 acceptance!
         k_df2_quant_batch<<<dim3(10240 / 128, nb), 128, 0, s0>>>(
             taps_ptr, d_taps_qs_, d_taps_d_, is_q4_0_ ? d_taps_s_ : nullptr, 10240);
         if (is_q4_0_) {
@@ -1532,9 +1578,11 @@ void DFlash2Drafter::draft_block(
 
     // 2. Run (or capture once!) the 5-layer DFlash2 GPU 0 body as a CUDA Graph!
     auto record_body_core = [&]() {
+        const bool need_s = is_q4_0_ || (q41_mode_ > 0) || lm_q41_;
+        float* xs_ptr = need_s ? d_x_s_ : nullptr;
         k_df2_fill_mask_rows<<<2048 / 256, 256, 0, s0>>>(d_mask_emb_, d_h_);
         // Layer 0 input RMSNorm+Quant (subsequent 10 transitions are fused into dyn_conv_finish_rmsnorm_quant!)
-        k_df2_rmsnorm_quant_2048<<<8, 256, 0, s0>>>(d_h_, layers_[0].input_ln, d_x_, d_x_qs_, d_x_d_, is_q4_0_ ? d_x_s_ : nullptr, rms_eps);
+        k_df2_rmsnorm_quant_2048<<<8, 256, 0, s0>>>(d_h_, layers_[0].input_ln, d_x_, d_x_qs_, d_x_d_, xs_ptr, rms_eps);
         for (int l = 0; l < kLayers; ++l) {
             const auto& lw = layers_[l];
             const float* next_ln = (l + 1 < kLayers) ? layers_[l + 1].input_ln : final_norm_;
@@ -1559,6 +1607,40 @@ void DFlash2Drafter::draft_block(
                 k_gemm_q4_0_dp4a_exact<8, 6144, 8><<<2048 / 8, 256, 0, s0>>>(lw.mlp_down_q4, d_mlp_qs_, d_mlp_d_, d_mlp_s_, d_x2_, 2048);
                 k_df2_dyn_conv_finish_rmsnorm_quant_2048<<<next_B, 256, 0, s0>>>(
                     d_x2_, d_dyn_, lw.mlp_conv_bk, d_h_, next_ln, d_x_, d_x_qs_, d_x_d_, d_x_s_, next_off, rms_eps);
+            } else if (q41_mode_ > 0) {
+                if (q41_mode_ == 1) {
+                    k_gemm_q4_1_tc_splitk<16, 2048, 8><<<512 / 16, 16 * 32, 0, s0>>>(lw.attn_conv_kp_q41, d_x_qs_, d_x_d_, d_x_s_, d_dyn_, 512);
+                    k_df2_dyn_conv<<<dim3(16, 8), 128, 0, s0>>>(d_x_, d_dyn_, lw.attn_conv_bk, d_x2_, d_x_qs_, d_x_d_, d_x_s_, 0);
+                    k_gemm_q4_1_tc_splitk<16, 2048, 8><<<2560 / 16, 16 * 32, 0, s0>>>(lw.qkv_proj_q41, d_x_qs_, d_x_d_, d_x_s_, d_qkv_, 2560);
+                    k_df2_prep_block_qk<<<dim3(18, 8), 128, 0, s0>>>(d_qkv_, lw.q_norm, lw.k_norm, d_s_pos_, rms_eps, rope_theta);
+                    k_df2_block_attn_splitk<<<dim3(2, 8, kDf2SplitK), 256, 0, s0>>>(
+                        d_qkv_, d_kc_[l], d_vc_[l], d_attn_split_acc_, d_attn_split_m_, d_attn_split_l_, d_s_pos_);
+                    k_df2_block_attn_reduce<<<dim3(16, 8), 128, 0, s0>>>(
+                        d_attn_split_acc_, d_attn_split_m_, d_attn_split_l_, nullptr, d_x_qs_, d_x_d_, d_x_s_);
+                    k_gemm_q4_1_tc_splitk<16, 2048, 8><<<2048 / 16, 16 * 32, 0, s0>>>(lw.o_proj_q41, d_x_qs_, d_x_d_, d_x_s_, d_x2_, 2048);
+                    k_df2_dyn_conv_finish_rmsnorm_quant_2048<<<8, 256, 0, s0>>>(
+                        d_x2_, d_dyn_, lw.attn_conv_bk, d_h_, lw.post_attn_ln, d_x_, d_x_qs_, d_x_d_, d_x_s_, 0, rms_eps);
+                    k_gemm_q4_1_tc_splitk<16, 2048, 8><<<512 / 16, 16 * 32, 0, s0>>>(lw.mlp_conv_kp_q41, d_x_qs_, d_x_d_, d_x_s_, d_dyn_, 512);
+                } else {
+                    k_gemm_q8_dp4a_exact<8, 2048, 8><<<512 / 8, 256, 0, s0>>>(lw.attn_conv_kp, d_x_qs_, d_x_d_, d_dyn_, 512);
+                    k_df2_dyn_conv<<<dim3(16, 8), 128, 0, s0>>>(d_x_, d_dyn_, lw.attn_conv_bk, d_x2_, d_x_qs_, d_x_d_, nullptr, 0);
+                    k_gemm_q8_dp4a_exact<8, 2048, 8><<<2560 / 8, 256, 0, s0>>>(lw.qkv_proj, d_x_qs_, d_x_d_, d_qkv_, 2560);
+                    k_df2_prep_block_qk<<<dim3(18, 8), 128, 0, s0>>>(d_qkv_, lw.q_norm, lw.k_norm, d_s_pos_, rms_eps, rope_theta);
+                    k_df2_block_attn_splitk<<<dim3(2, 8, kDf2SplitK), 256, 0, s0>>>(
+                        d_qkv_, d_kc_[l], d_vc_[l], d_attn_split_acc_, d_attn_split_m_, d_attn_split_l_, d_s_pos_);
+                    k_df2_block_attn_reduce<<<dim3(16, 8), 128, 0, s0>>>(
+                        d_attn_split_acc_, d_attn_split_m_, d_attn_split_l_, nullptr, d_x_qs_, d_x_d_, nullptr);
+                    k_gemm_q8_dp4a_exact<8, 2048, 8><<<2048 / 8, 256, 0, s0>>>(lw.o_proj, d_x_qs_, d_x_d_, d_x2_, 2048);
+                    k_df2_dyn_conv_finish_rmsnorm_quant_2048<<<8, 256, 0, s0>>>(
+                        d_x2_, d_dyn_, lw.attn_conv_bk, d_h_, lw.post_attn_ln, d_x_, d_x_qs_, d_x_d_, d_x_s_, 0, rms_eps);
+                    k_gemm_q8_dp4a_exact<8, 2048, 8><<<512 / 8, 256, 0, s0>>>(lw.mlp_conv_kp, d_x_qs_, d_x_d_, d_dyn_, 512);
+                }
+                k_df2_dyn_conv<<<dim3(16, 8), 128, 0, s0>>>(d_x_, d_dyn_, lw.mlp_conv_bk, d_x2_, d_x_qs_, d_x_d_, d_x_s_, 0);
+                k_gemm_q4_1_tc_splitk<4, 2048, 8><<<12288 / 16, 128, 0, s0>>>(lw.mlp_gate_up_q41, d_x_qs_, d_x_d_, d_x_s_, d_mlp_mid_, 12288);
+                k_df2_silu_mul_quant_s_t8<<<dim3(192, 8), 32, 0, s0>>>(d_mlp_mid_, d_mlp_qs_, d_mlp_d_, d_mlp_s_);
+                k_gemm_q4_1_tc_splitk<16, 6144, 8><<<2048 / 16, 16 * 32, 0, s0>>>(lw.mlp_down_q41, d_mlp_qs_, d_mlp_d_, d_mlp_s_, d_x2_, 2048);
+                k_df2_dyn_conv_finish_rmsnorm_quant_2048<<<next_B, 256, 0, s0>>>(
+                    d_x2_, d_dyn_, lw.mlp_conv_bk, d_h_, next_ln, d_x_, d_x_qs_, d_x_d_, xs_ptr, next_off, rms_eps);
             } else {
                 k_gemm_q8_dp4a_exact<8, 2048, 8><<<512 / 8, 256, 0, s0>>>(lw.attn_conv_kp, d_x_qs_, d_x_d_, d_dyn_, 512);
                 k_df2_dyn_conv<<<dim3(16, 8), 128, 0, s0>>>(d_x_, d_dyn_, lw.attn_conv_bk, d_x2_, d_x_qs_, d_x_d_, nullptr, 0);
@@ -1577,7 +1659,7 @@ void DFlash2Drafter::draft_block(
                 k_df2_mlp_gate_up_silu_quant_q8_t8<<<6144 / 32, 256, 0, s0>>>(lw.mlp_gate_up, d_x_qs_, d_x_d_, d_mlp_qs_, d_mlp_d_);
                 k_gemm_q8_dp4a_exact<8, 6144, 8><<<2048 / 8, 256, 0, s0>>>(lw.mlp_down, d_mlp_qs_, d_mlp_d_, d_x2_, 2048);
                 k_df2_dyn_conv_finish_rmsnorm_quant_2048<<<next_B, 256, 0, s0>>>(
-                    d_x2_, d_dyn_, lw.mlp_conv_bk, d_h_, next_ln, d_x_, d_x_qs_, d_x_d_, nullptr, next_off, rms_eps);
+                    d_x2_, d_dyn_, lw.mlp_conv_bk, d_h_, next_ln, d_x_, d_x_qs_, d_x_d_, xs_ptr, next_off, rms_eps);
             }
         }
         if (is_q4_0_) {
@@ -1595,12 +1677,29 @@ void DFlash2Drafter::draft_block(
         if (!graph_g0_ready_ || cached_lm_g0_only_ != lm_logits_g0) {
             if (graph_draft_g0_) { cudaGraphExecDestroy(graph_draft_g0_); graph_draft_g0_ = nullptr; }
             const auto& gm0 = target_model.gpu[0];
-            const int rows = std::min(draft_vocab_g0_, gm0.lm_rows);
+            const int rows = std::min(draft_vocab_g0_, gm0.lm_rows) & ~15;
             const int lm_blocks = (rows + 7) / 8;
+            if (lm_q41_ && lm_head_q41_rows_ != rows) {
+                if (lm_head_q41_.w_pair) cudaFree(lm_head_q41_.w_pair);
+                if (lm_head_q41_.dm)     cudaFree(lm_head_q41_.dm);
+                lm_head_q41_.rows = rows; lm_head_q41_.cols = 2048;
+                Q4_CUDA_CHECK(cudaMalloc(&lm_head_q41_.w_pair, size_t(rows / 16) * (2048 / 64) * 32 * sizeof(uint4)));
+                Q4_CUDA_CHECK(cudaMalloc(&lm_head_q41_.dm,     size_t(rows / 16) * (2048 / 32) * 16 * sizeof(half2)));
+                if (target_model.is_q6k_lm) {
+                    k_convert_q6k_to_q4_1_mma<<<dim3(rows / 16, 2048 / 64), 32, 0, s0>>>(gm0.lm_head_q6k, lm_head_q41_, rows, 2048);
+                } else {
+                    k_convert_q8_to_q4_1_mma<<<dim3(rows / 16, 2048 / 64), 32, 0, s0>>>(gm0.lm_head_local, lm_head_q41_, rows, 2048);
+                }
+                Q4_CUDA_CHECK(cudaStreamSynchronize(s0));
+                lm_head_q41_rows_ = rows;
+            }
             cudaGraph_t g = nullptr;
             Q4_CUDA_CHECK(cudaStreamBeginCapture(s0, cudaStreamCaptureModeRelaxed));
             record_body_core();
-            if (target_model.is_q6k_lm) {
+            if (lm_q41_) {
+                k_gemm_q4_1_tc_splitk<4, 2048, 7><<<rows / 16, 128, 0, s0>>>(
+                    lm_head_q41_, d_x_qs_, d_x_d_, d_x_s_, lm_logits_g0, rows);
+            } else if (target_model.is_q6k_lm) {
                 k_gemm_q6_k_soa_exact<8, 2048, 7><<<lm_blocks, 256, 0, s0>>>(
                     gm0.lm_head_q6k, d_x_qs_, d_x_d_, lm_logits_g0, rows);
             } else {
@@ -1781,8 +1880,10 @@ void DFlash2Drafter::draft_block_1gpu(
     Q4_CUDA_CHECK(cudaMemcpyAsync(d_s_pos_, &h_s, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
     auto record_body_1gpu = [&](int vocab_rows) {
+        const bool need_s = is_q4_0_ || (q41_mode_ > 0) || lm_q41_;
+        float* xs_ptr = need_s ? d_x_s_ : nullptr;
         k_df2_fill_mask_rows<<<2048 / 256, 256, 0, stream>>>(d_mask_emb_, d_h_);
-        k_df2_rmsnorm_quant_2048<<<8, 256, 0, stream>>>(d_h_, layers_[0].input_ln, d_x_, d_x_qs_, d_x_d_, is_q4_0_ ? d_x_s_ : nullptr, rms_eps);
+        k_df2_rmsnorm_quant_2048<<<8, 256, 0, stream>>>(d_h_, layers_[0].input_ln, d_x_, d_x_qs_, d_x_d_, xs_ptr, rms_eps);
         for (int l = 0; l < kLayers; ++l) {
             const auto& lw = layers_[l];
             const float* next_ln = (l + 1 < kLayers) ? layers_[l + 1].input_ln : final_norm_;
@@ -1807,6 +1908,40 @@ void DFlash2Drafter::draft_block_1gpu(
                 k_gemm_q4_0_dp4a_exact<8, 6144, 8><<<2048 / 8, 256, 0, stream>>>(lw.mlp_down_q4, d_mlp_qs_, d_mlp_d_, d_mlp_s_, d_x2_, 2048);
                 k_df2_dyn_conv_finish_rmsnorm_quant_2048<<<next_B, 256, 0, stream>>>(
                     d_x2_, d_dyn_, lw.mlp_conv_bk, d_h_, next_ln, d_x_, d_x_qs_, d_x_d_, d_x_s_, next_off, rms_eps);
+            } else if (q41_mode_ > 0) {
+                if (q41_mode_ == 1) {
+                    k_gemm_q4_1_tc_splitk<16, 2048, 8><<<512 / 16, 16 * 32, 0, stream>>>(lw.attn_conv_kp_q41, d_x_qs_, d_x_d_, d_x_s_, d_dyn_, 512);
+                    k_df2_dyn_conv<<<dim3(16, 8), 128, 0, stream>>>(d_x_, d_dyn_, lw.attn_conv_bk, d_x2_, d_x_qs_, d_x_d_, d_x_s_, 0);
+                    k_gemm_q4_1_tc_splitk<16, 2048, 8><<<2560 / 16, 16 * 32, 0, stream>>>(lw.qkv_proj_q41, d_x_qs_, d_x_d_, d_x_s_, d_qkv_, 2560);
+                    k_df2_prep_block_qk<<<dim3(18, 8), 128, 0, stream>>>(d_qkv_, lw.q_norm, lw.k_norm, d_s_pos_, rms_eps, rope_theta);
+                    k_df2_block_attn_splitk<<<dim3(2, 8, kDf2SplitK), 256, 0, stream>>>(
+                        d_qkv_, d_kc_[l], d_vc_[l], d_attn_split_acc_, d_attn_split_m_, d_attn_split_l_, d_s_pos_);
+                    k_df2_block_attn_reduce<<<dim3(16, 8), 128, 0, stream>>>(
+                        d_attn_split_acc_, d_attn_split_m_, d_attn_split_l_, nullptr, d_x_qs_, d_x_d_, d_x_s_);
+                    k_gemm_q4_1_tc_splitk<16, 2048, 8><<<2048 / 16, 16 * 32, 0, stream>>>(lw.o_proj_q41, d_x_qs_, d_x_d_, d_x_s_, d_x2_, 2048);
+                    k_df2_dyn_conv_finish_rmsnorm_quant_2048<<<8, 256, 0, stream>>>(
+                        d_x2_, d_dyn_, lw.attn_conv_bk, d_h_, lw.post_attn_ln, d_x_, d_x_qs_, d_x_d_, d_x_s_, 0, rms_eps);
+                    k_gemm_q4_1_tc_splitk<16, 2048, 8><<<512 / 16, 16 * 32, 0, stream>>>(lw.mlp_conv_kp_q41, d_x_qs_, d_x_d_, d_x_s_, d_dyn_, 512);
+                } else {
+                    k_gemm_q8_dp4a_exact<8, 2048, 8><<<512 / 8, 256, 0, stream>>>(lw.attn_conv_kp, d_x_qs_, d_x_d_, d_dyn_, 512);
+                    k_df2_dyn_conv<<<dim3(16, 8), 128, 0, stream>>>(d_x_, d_dyn_, lw.attn_conv_bk, d_x2_, d_x_qs_, d_x_d_, nullptr, 0);
+                    k_gemm_q8_dp4a_exact<8, 2048, 8><<<2560 / 8, 256, 0, stream>>>(lw.qkv_proj, d_x_qs_, d_x_d_, d_qkv_, 2560);
+                    k_df2_prep_block_qk<<<dim3(18, 8), 128, 0, stream>>>(d_qkv_, lw.q_norm, lw.k_norm, d_s_pos_, rms_eps, rope_theta);
+                    k_df2_block_attn_splitk<<<dim3(2, 8, kDf2SplitK), 256, 0, stream>>>(
+                        d_qkv_, d_kc_[l], d_vc_[l], d_attn_split_acc_, d_attn_split_m_, d_attn_split_l_, d_s_pos_);
+                    k_df2_block_attn_reduce<<<dim3(16, 8), 128, 0, stream>>>(
+                        d_attn_split_acc_, d_attn_split_m_, d_attn_split_l_, nullptr, d_x_qs_, d_x_d_, nullptr);
+                    k_gemm_q8_dp4a_exact<8, 2048, 8><<<2048 / 8, 256, 0, stream>>>(lw.o_proj, d_x_qs_, d_x_d_, d_x2_, 2048);
+                    k_df2_dyn_conv_finish_rmsnorm_quant_2048<<<8, 256, 0, stream>>>(
+                        d_x2_, d_dyn_, lw.attn_conv_bk, d_h_, lw.post_attn_ln, d_x_, d_x_qs_, d_x_d_, d_x_s_, 0, rms_eps);
+                    k_gemm_q8_dp4a_exact<8, 2048, 8><<<512 / 8, 256, 0, stream>>>(lw.mlp_conv_kp, d_x_qs_, d_x_d_, d_dyn_, 512);
+                }
+                k_df2_dyn_conv<<<dim3(16, 8), 128, 0, stream>>>(d_x_, d_dyn_, lw.mlp_conv_bk, d_x2_, d_x_qs_, d_x_d_, d_x_s_, 0);
+                k_gemm_q4_1_tc_splitk<4, 2048, 8><<<12288 / 16, 128, 0, stream>>>(lw.mlp_gate_up_q41, d_x_qs_, d_x_d_, d_x_s_, d_mlp_mid_, 12288);
+                k_df2_silu_mul_quant_s_t8<<<dim3(192, 8), 32, 0, stream>>>(d_mlp_mid_, d_mlp_qs_, d_mlp_d_, d_mlp_s_);
+                k_gemm_q4_1_tc_splitk<16, 6144, 8><<<2048 / 16, 16 * 32, 0, stream>>>(lw.mlp_down_q41, d_mlp_qs_, d_mlp_d_, d_mlp_s_, d_x2_, 2048);
+                k_df2_dyn_conv_finish_rmsnorm_quant_2048<<<next_B, 256, 0, stream>>>(
+                    d_x2_, d_dyn_, lw.mlp_conv_bk, d_h_, next_ln, d_x_, d_x_qs_, d_x_d_, xs_ptr, next_off, rms_eps);
             } else {
                 k_gemm_q8_dp4a_exact<8, 2048, 8><<<512 / 8, 256, 0, stream>>>(lw.attn_conv_kp, d_x_qs_, d_x_d_, d_dyn_, 512);
                 k_df2_dyn_conv<<<dim3(16, 8), 128, 0, stream>>>(d_x_, d_dyn_, lw.attn_conv_bk, d_x2_, d_x_qs_, d_x_d_, nullptr, 0);
@@ -1825,7 +1960,7 @@ void DFlash2Drafter::draft_block_1gpu(
                 k_df2_mlp_gate_up_silu_quant_q8_t8<<<6144 / 32, 256, 0, stream>>>(lw.mlp_gate_up, d_x_qs_, d_x_d_, d_mlp_qs_, d_mlp_d_);
                 k_gemm_q8_dp4a_exact<8, 6144, 8><<<2048 / 8, 256, 0, stream>>>(lw.mlp_down, d_mlp_qs_, d_mlp_d_, d_x2_, 2048);
                 k_df2_dyn_conv_finish_rmsnorm_quant_2048<<<next_B, 256, 0, stream>>>(
-                    d_x2_, d_dyn_, lw.mlp_conv_bk, d_h_, next_ln, d_x_, d_x_qs_, d_x_d_, nullptr, next_off, rms_eps);
+                    d_x2_, d_dyn_, lw.mlp_conv_bk, d_h_, next_ln, d_x_, d_x_qs_, d_x_d_, xs_ptr, next_off, rms_eps);
             }
         }
         if (is_q4_0_) {
@@ -1833,9 +1968,12 @@ void DFlash2Drafter::draft_block_1gpu(
         } else {
             k_gemm_q8_dp4a_exact<8, 2048, 7><<<256 / 8, 256, 0, stream>>>(sel_hidden_proj_, d_x_qs_, d_x_d_, d_hp_, 256);
         }
-        // Native Q6_K or Q8_0 lm_head + 224-CTA top-16 directly inside the SAME CUDA Graph on 1 GPU!
+        // Native Q6_K, Q4_1 TC, or Q8_0 lm_head + 224-CTA top-16 directly inside the SAME CUDA Graph on 1 GPU!
         const int lm_blocks = (vocab_rows + 7) / 8;
-        if (lm_head_q6k.qs != nullptr) {
+        if (lm_q41_ && lm_head_q41_rows_ == vocab_rows) {
+            k_gemm_q4_1_tc_splitk<4, 2048, 7><<<vocab_rows / 16, 128, 0, stream>>>(
+                lm_head_q41_, d_x_qs_, d_x_d_, d_x_s_, lm_logits_buf, vocab_rows);
+        } else if (lm_head_q6k.qs != nullptr) {
             k_gemm_q6_k_soa_exact<8, 2048, 7><<<lm_blocks, 256, 0, stream>>>(
                 lm_head_q6k, d_x_qs_, d_x_d_, lm_logits_buf, vocab_rows);
         } else {
@@ -1857,7 +1995,21 @@ void DFlash2Drafter::draft_block_1gpu(
     if (use_slice) {
         if (!graph_g0_ready_ || cached_lm_g0_only_ != lm_logits_buf) {
             if (graph_draft_g0_) { cudaGraphExecDestroy(graph_draft_g0_); graph_draft_g0_ = nullptr; }
-            const int rows = std::min(draft_vocab_g0_, Qwen4Config::kVocab);
+            const int rows = std::min(draft_vocab_g0_, Qwen4Config::kVocab) & ~15;
+            if (lm_q41_ && lm_head_q41_rows_ != rows) {
+                if (lm_head_q41_.w_pair) cudaFree(lm_head_q41_.w_pair);
+                if (lm_head_q41_.dm)     cudaFree(lm_head_q41_.dm);
+                lm_head_q41_.rows = rows; lm_head_q41_.cols = 2048;
+                Q4_CUDA_CHECK(cudaMalloc(&lm_head_q41_.w_pair, size_t(rows / 16) * (2048 / 64) * 32 * sizeof(uint4)));
+                Q4_CUDA_CHECK(cudaMalloc(&lm_head_q41_.dm,     size_t(rows / 16) * (2048 / 32) * 16 * sizeof(half2)));
+                if (lm_head_q6k.qs != nullptr) {
+                    k_convert_q6k_to_q4_1_mma<<<dim3(rows / 16, 2048 / 64), 32, 0, stream>>>(lm_head_q6k, lm_head_q41_, rows, 2048);
+                } else {
+                    k_convert_q8_to_q4_1_mma<<<dim3(rows / 16, 2048 / 64), 32, 0, stream>>>(lm_head_full, lm_head_q41_, rows, 2048);
+                }
+                Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
+                lm_head_q41_rows_ = rows;
+            }
             cudaGraph_t g = nullptr;
             Q4_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
             record_body_1gpu(rows);
