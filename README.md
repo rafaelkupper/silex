@@ -31,17 +31,17 @@ Silex is a from-scratch engine for one model on one GPU family: Qwen4-35B-A3B on
 ## Demo
 
 <p align="center">
-  <a href="assets/silex-demo.mp4"><img src="assets/silex-demo-poster.jpg" alt="Silex live demo on 2× RTX 3090: click to play the video" width="100%" /></a>
+  <a href="assets/silex-demo.mp4"><img src="assets/silex-demo-poster.jpg" alt="Silex live demo on 2× RTX 3090 NVFP4+FP8: click to play the video" width="100%" /></a>
 </p>
 
-[Play the recording](assets/silex-demo.mp4). Unedited and in real time: **14,403 tokens in 37 s** on `2× RTX 3090` (`medium` reasoning, `T=0.6`, 0-KL).
+[Play the recording](assets/silex-demo.mp4). Unedited and in real time: **20,677 tokens in 48.8 s** on `2× RTX 3090` (`NVFP4+FP8`, `medium` reasoning, `T=0.6`, 0-KL).
 
 <details>
 <summary><strong>Prompt and settings</strong></summary>
 
-- **Prompt:** a thread-safe O(1) Python LRU cache with per-entry monotonic TTL, singleflight stampede protection (`get_or_load`), and a 17-test `unittest` suite.
-- **Settings:** `128K` context, `reasoning_effort=medium`, `T=0.6`, `top_p=0.95`, `min_p=0.05`, exact `0-KL` speculative decoding.
-- **Result:** `14,403` tokens in `37.05 s`, sustained `390.4 tok/s` (peak `752 tok/s`), `161 ms` TTFT, `50°C` GPU.
+- **Prompt:** a thread-safe O(1) Python LRU cache with per-entry monotonic TTL, singleflight stampede protection (`get_or_load`), and a `unittest` suite (27/27 tests pass out of the box).
+- **Settings:** `NVFP4+FP8`, `128K` context, `reasoning_effort=medium`, `T=0.6`, `top_p=0.95`, `min_p=0.05`, exact `0-KL` speculative decoding (vs. Silex's target distribution).
+- **Result:** `20,677` tokens in `48.81 s`, sustained `424.9 tok/s` (peak `911 tok/s`), `142 ms` TTFT, `52°C` GPU (`300 W` cap).
 
 </details>
 
