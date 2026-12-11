@@ -354,4 +354,13 @@ inline bool silex_f32_router() {
     return val;
 }
 
+// Optional diagnostic sink used only by friend SparseParityProbe (null in production).
+// Buffers are pinned host pointers managed by the test harness so cudaMemcpyAsync never blocks.
+struct LayerTraceSink {
+    int watch_t = 0; // batch row (0..T-1) to snapshot via cudaMemcpyAsync
+    float* attn_res[40]  = {}; // [8192] res_hc after attention combine
+    float* router_lg[40] = {}; // [256] MoE router logits
+    float* moe_res[40]   = {}; // [8192] res_hc after MoE combine
+};
+
 } // namespace q4

@@ -19,6 +19,9 @@
 
 namespace q4 {
 
+struct LayerTraceSink;
+struct SparseParityProbe;
+
 struct RankStateGPU {
     int dev_id = 0;
     cudaStream_t comp_s = nullptr;
@@ -324,6 +327,7 @@ private:
     int pos_ = 0;
     int loop_passes_ = 1;
     bool use_graphs_ = true;
+    LayerTraceSink* trace_sink_ = nullptr;
     std::vector<int32_t> history_;
 
     // Multi-slot continuous batching metadata & free KV page pool

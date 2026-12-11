@@ -843,6 +843,11 @@ void Qwen4Engine1GPU::record_batch(
             b_attn_out_, nullptr, b_res_hc_, b_hc_lo_inj_, nullptr, 0.0f,
             lw.hc_ffn_norm, b_hc_xn_, b_hc_xn_qs_, b_hc_xn_d_, Qwen4Config::kRmsEps);
         hc_norm_ready = true;
+        if (trace_sink_ && trace_sink_->watch_t >= 0 && trace_sink_->watch_t < T) {
+            Q4_CUDA_CHECK(cudaMemcpyAsync(trace_sink_->attn_res[il],
+                                          b_res_hc_ + size_t(trace_sink_->watch_t) * 8192,
+                                          8192 * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+        }
 
         hc_mix(lw.hc_ffn_norm, lw.hc_ffn_down_inj, 260, lw.hc_ffn_up_t, lw.hc_ffn_up_q6k, b_res_hc_, T);
 
@@ -854,6 +859,10 @@ void Qwen4Engine1GPU::record_batch(
             } else {
                 k_gemm_q8_router_zero_exact<1><<<256, 128, 0, stream_>>>(
                     lw.ffn_gate_inp_q8, b_cur_qs_, b_cur_d_, b_moe_logits_, nullptr);
+            }
+            if (trace_sink_ && trace_sink_->watch_t == 0) {
+                Q4_CUDA_CHECK(cudaMemcpyAsync(trace_sink_->router_lg[il], b_moe_logits_,
+                                              256 * sizeof(float), cudaMemcpyDeviceToHost, stream_));
             }
             k_moe_router_topk8_batch<<<1, 32, 0, stream_>>>(
                 b_moe_logits_, b_moe_top_e_, b_moe_top_w_, b_moe_n_loc_, 0, 256);
@@ -895,6 +904,11 @@ void Qwen4Engine1GPU::record_batch(
                 k_moe_group_experts_batch<<<1, 256, 0, stream_>>>(
                     b_moe_top_e_, b_moe_n_loc_, T, 256,
                     b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_, b_moe_s2p_);
+            }
+            if (trace_sink_ && trace_sink_->watch_t >= 0 && trace_sink_->watch_t < T) {
+                Q4_CUDA_CHECK(cudaMemcpyAsync(trace_sink_->router_lg[il],
+                                              b_moe_logits_ + size_t(trace_sink_->watch_t) * 256,
+                                              256 * sizeof(float), cudaMemcpyDeviceToHost, stream_));
             }
             const bool use_moe_hw16 = silex_moe_hw16();
             if (use_moe_hw16 && T <= 8) {
@@ -948,6 +962,11 @@ void Qwen4Engine1GPU::record_batch(
             lw.cvec_dir, model_->cvec_scale,
             next_nw, b_hc_xn_, b_hc_xn_qs_, b_hc_xn_d_, Qwen4Config::kRmsEps);
         hc_norm_ready = (next_nw != nullptr);
+        if (trace_sink_ && trace_sink_->watch_t >= 0 && trace_sink_->watch_t < T) {
+            Q4_CUDA_CHECK(cudaMemcpyAsync(trace_sink_->moe_res[il],
+                                          b_res_hc_ + size_t(trace_sink_->watch_t) * 8192,
+                                          8192 * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+        }
     }
 
     if (compute_logits) {
@@ -1114,8 +1133,8 @@ void Qwen4Engine1GPU::run_batch(
     Q4_CUDA_CHECK(cudaMemcpyAsync(d_pkt_->ple, h_pkt_->ple, size_t(T) * 2048 * sizeof(float), cudaMemcpyHostToDevice, stream_));
 
     const bool is_slot0 = (d_page_table_ == slot_page_tbl_[0]);
-    bool use_t1_g = use_graphs_ && is_slot0 && commit_immediately && compute_logits && !capture_taps && !need_sampling_stats && !force_write_logits && (T == 1);
-    bool use_v_g  = use_graphs_ && is_slot0 && !commit_immediately && compute_logits && !force_write_logits &&
+    bool use_t1_g = use_graphs_ && is_slot0 && !trace_sink_ && commit_immediately && compute_logits && !capture_taps && !need_sampling_stats && !force_write_logits && (T == 1);
+    bool use_v_g  = use_graphs_ && is_slot0 && !trace_sink_ && !commit_immediately && compute_logits && !force_write_logits &&
                     ((T >= 2 && T <= 8) || (!need_sampling_stats && T == 16));
 
     if (use_t1_g) {
@@ -1628,6 +1647,11 @@ void Qwen4Engine1GPU::record_ragged(int B, bool need_sampling_stats, float inv_t
             b_attn_out_, nullptr, b_res_hc_, b_hc_lo_inj_, nullptr, 0.0f,
             lw.hc_ffn_norm, b_hc_xn_, b_hc_xn_qs_, b_hc_xn_d_, Qwen4Config::kRmsEps);
         hc_norm_ready = true;
+        if (trace_sink_ && trace_sink_->watch_t >= 0 && trace_sink_->watch_t < B) {
+            Q4_CUDA_CHECK(cudaMemcpyAsync(trace_sink_->attn_res[il],
+                                          b_res_hc_ + size_t(trace_sink_->watch_t) * 8192,
+                                          8192 * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+        }
 
         hc_mix(lw.hc_ffn_norm, lw.hc_ffn_down_inj, 260, lw.hc_ffn_up_t, lw.hc_ffn_up_q6k);
 
@@ -1637,6 +1661,11 @@ void Qwen4Engine1GPU::record_ragged(int B, bool need_sampling_stats, float inv_t
         } else {
             k_gemm_q8_dp4a_t8<4, 2048><<<dim3(256 / 4, ny), 128, 0, stream_>>>(
                 lw.ffn_gate_inp_q8, b_cur_qs_, b_cur_d_, b_moe_logits_, 256, B);
+        }
+        if (trace_sink_ && trace_sink_->watch_t >= 0 && trace_sink_->watch_t < B) {
+            Q4_CUDA_CHECK(cudaMemcpyAsync(trace_sink_->router_lg[il],
+                                          b_moe_logits_ + size_t(trace_sink_->watch_t) * 256,
+                                          256 * sizeof(float), cudaMemcpyDeviceToHost, stream_));
         }
         if (B <= 8) {
             k_moe_topk8_and_group_t8<<<1, 256, 0, stream_>>>(
@@ -1689,6 +1718,11 @@ void Qwen4Engine1GPU::record_ragged(int B, bool need_sampling_stats, float inv_t
             lw.cvec_dir, model_->cvec_scale,
             next_nw, b_hc_xn_, b_hc_xn_qs_, b_hc_xn_d_, Qwen4Config::kRmsEps);
         hc_norm_ready = (next_nw != nullptr);
+        if (trace_sink_ && trace_sink_->watch_t >= 0 && trace_sink_->watch_t < B) {
+            Q4_CUDA_CHECK(cudaMemcpyAsync(trace_sink_->moe_res[il],
+                                          b_res_hc_ + size_t(trace_sink_->watch_t) * 8192,
+                                          8192 * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+        }
     }
 
     const int lm_blocks = (Qwen4Config::kVocab + 7) / 8;
@@ -1789,7 +1823,7 @@ bool Qwen4Engine1GPU::decode_slots_ragged(
         model_->lookup_ple_embd(toks[i], p1, p2, h_rpkt_->ple + size_t(i) * 2048);
     }
 
-    const bool can_graph = use_graphs_ && (B >= 1) && (B <= kMaxBatchSlots1GPU);
+    const bool can_graph = use_graphs_ && !trace_sink_ && (B >= 1) && (B <= kMaxBatchSlots1GPU);
     if (can_graph && !any_stoch && !g_ragged_[B]) {
         cudaGraph_t g = nullptr;
         Q4_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));

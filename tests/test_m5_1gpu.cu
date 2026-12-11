@@ -114,7 +114,9 @@ int main(int argc, char** argv) {
     int gen_len = 160;
     std::string prompt_file;
     bool sparse_parity = false;
+    bool bisect_layers = false;
     bool stdin_fidelity = false;
+    bool ingest_prefill = false;
     std::vector<NamedPrompt> sp_prompts;
 
     for (int i = 1; i < argc; ++i) {
@@ -130,7 +132,9 @@ int main(int argc, char** argv) {
         else if (a == "--gen-len") gen_len = std::atoi(next().c_str());
         else if (a == "--prompt-file") prompt_file = next();
         else if (a == "--sparse-parity") sparse_parity = true;
+        else if (a == "--bisect-layers") bisect_layers = true;
         else if (a == "--stdin") stdin_fidelity = true;
+        else if (a == "--ingest-prefill") ingest_prefill = true;
         else if (a == "--sp-prompt") {
             std::string spec = next();
             auto colon = spec.find(':');
@@ -170,9 +174,13 @@ int main(int argc, char** argv) {
                 iss >> csv;
                 auto prompt = parse_csv_ids(csv);
                 engine.reset_sequence();
-                for (size_t i = 0; i < prompt.size(); ++i) {
-                    bool need = (i + 1 == prompt.size());
-                    engine.step_token(prompt[i], need, need ? logits.data() : nullptr);
+                if (ingest_prefill) {
+                    engine.prefill_tokens(prompt.data(), static_cast<int>(prompt.size()), nullptr, 0, logits.data());
+                } else {
+                    for (size_t i = 0; i < prompt.size(); ++i) {
+                        bool need = (i + 1 == prompt.size());
+                        engine.step_token(prompt[i], need, need ? logits.data() : nullptr);
+                    }
                 }
                 std::printf("TF %s", id.c_str());
                 print_top_k_logprobs_1gpu(logits, 20, order);
@@ -184,9 +192,13 @@ int main(int argc, char** argv) {
                 auto prompt = parse_csv_ids(csv);
                 engine.reset_sequence();
                 int32_t tok = -1;
-                for (size_t i = 0; i < prompt.size(); ++i) {
-                    bool need = (i + 1 == prompt.size());
-                    tok = engine.step_token(prompt[i], need, nullptr);
+                if (ingest_prefill) {
+                    tok = engine.prefill_tokens(prompt.data(), static_cast<int>(prompt.size()), nullptr, 0, nullptr);
+                } else {
+                    for (size_t i = 0; i < prompt.size(); ++i) {
+                        bool need = (i + 1 == prompt.size());
+                        tok = engine.step_token(prompt[i], need, nullptr);
+                    }
                 }
                 std::vector<int32_t> gen;
                 auto t0 = std::chrono::steady_clock::now();
@@ -209,7 +221,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (sparse_parity) {
+    if (sparse_parity || bisect_layers) {
         if (sp_prompts.empty()) {
             sp_prompts.push_back({"synthetic_2560", make_synthetic_prompt(2560)});
         }
@@ -228,14 +240,26 @@ int main(int argc, char** argv) {
             return 1;
         }
         const bool strict_det = !silex_moe_hw16();
-        int rc = run_sparse_parity_suite(
-            engine, "1gpu", "UD-IQ4_XS", "chunk64_prefill", gpu_id, Qwen4Engine1GPU::kMaxChunkT, strict_det, sp_prompts,
-            [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
-                return engine.prefill_tokens(toks, n, nullptr, 0, out_logits);
-            },
-            [&](int32_t tok, bool compute_logits, float* out_logits) -> int32_t {
-                return engine.step_token(tok, compute_logits, out_logits);
-            });
+        int rc = 0;
+        if (bisect_layers) {
+            rc = run_layer_bisect(
+                engine, "1gpu", "UD-IQ4_XS", sp_prompts[0].tokens,
+                [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
+                    return engine.prefill_tokens(toks, n, nullptr, 0, out_logits);
+                },
+                [&](int32_t tok, bool compute_logits, float* out_logits) -> int32_t {
+                    return engine.step_token(tok, compute_logits, out_logits);
+                });
+        } else {
+            rc = run_sparse_parity_suite(
+                engine, "1gpu", "UD-IQ4_XS", "chunk64_prefill", gpu_id, Qwen4Engine1GPU::kMaxChunkT, strict_det, sp_prompts,
+                [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
+                    return engine.prefill_tokens(toks, n, nullptr, 0, out_logits);
+                },
+                [&](int32_t tok, bool compute_logits, float* out_logits) -> int32_t {
+                    return engine.step_token(tok, compute_logits, out_logits);
+                });
+        }
         engine.destroy();
         model.destroy();
         return rc;

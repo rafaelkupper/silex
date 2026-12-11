@@ -15,6 +15,7 @@ venv/
 *.pack
 *.safetensors
 *.bin
+!tests/fixtures/*.bin
 *.sve
 *.sim.json
 

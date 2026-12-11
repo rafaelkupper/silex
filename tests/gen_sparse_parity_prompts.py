@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Generate deterministic Qwen4-tokenized prompt fixtures for Silex sparse-parity tests.
 
-All source text comes strictly from tracked files inside this repository so anyone
-with the Qwen4 tokenizer can reproduce the exact prompt token IDs and SHA-256 hashes.
+Frozen prompt fixtures are committed under tests/fixtures/ (real_cpp_2560.bin,
+real_prose_2563.bin, real_python_2601.bin) so edits to README.md or source files
+never silently change the parity prompts. Use this script only to regenerate or
+verify fixtures from a specific commit.
 
 Usage:
     python3 tests/gen_sparse_parity_prompts.py --tokenizer /path/to/tokenizer.json --out-dir /tmp/silex_sp

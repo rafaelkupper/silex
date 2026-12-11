@@ -18,6 +18,9 @@
 
 namespace q4 {
 
+struct LayerTraceSink;
+struct SparseParityProbe;
+
 // =============================================================================
 // Single-GPU (1x RTX 3090, EP=1 / TP=1) UD-IQ4_XS Qwen4-35B-A3B Engine
 //   - MoE gate+up: native IQ4_XS (4.25 bpw, 11.40 GiB for all 256 experts)
@@ -245,6 +248,7 @@ private:
     int  max_slots_ = 1;
     int  pos_ = 0;
     bool use_graphs_ = true;
+    LayerTraceSink* trace_sink_ = nullptr;
     std::vector<int32_t> history_;
     std::vector<Slot1GPU> slots_;
     std::vector<int32_t>  free_pages_;

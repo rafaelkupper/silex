@@ -132,6 +132,7 @@ def main():
     ref_paths = []
     out_json = None
     engine_mode = "2gpu"
+    ingest_mode = "step_token"
     gpu_id = 1
     git_commit_arg = None
     args = sys.argv[1:]
@@ -142,6 +143,8 @@ def main():
             out_json = args[i + 1]; i += 2
         elif a == "--engine" and i + 1 < len(args):
             engine_mode = args[i + 1]; i += 2
+        elif a == "--ingest" and i + 1 < len(args):
+            ingest_mode = args[i + 1]; i += 2
         elif a == "--gpu-id" and i + 1 < len(args):
             gpu_id = int(args[i + 1]); i += 2
         elif a == "--git-commit" and i + 1 < len(args):
@@ -151,7 +154,7 @@ def main():
         else:
             i += 1
     if not ref_paths:
-        print("Usage: verify_m1_parity.py <ref1.sim.json> [ref2.sim.json ...] [--engine 2gpu|1gpu] [--gpu-id 1] [--out-json out.json]", file=sys.stderr)
+        print("Usage: verify_m1_parity.py <ref1.sim.json> [ref2.sim.json ...] [--engine 2gpu|1gpu] [--ingest step_token|prefill] [--gpu-id 1] [--out-json out.json]", file=sys.stderr)
         sys.exit(2)
     refs = [json.load(open(p)) for p in ref_paths]
     tok, vmap = load_tok()
@@ -192,6 +195,8 @@ def main():
             "--ple", ple_path,
             "--stdin",
         ]
+        if ingest_mode == "prefill":
+            cmd.append("--ingest-prefill")
     else:
         cmd = [
             "./build/test_m1_parity",
@@ -199,6 +204,8 @@ def main():
             ple_path,
             "--stdin",
         ]
+        if ingest_mode == "prefill":
+            cmd.append("--ingest-prefill")
     p = subprocess.run(cmd, input="\n".join(lines) + "\n", capture_output=True, text=True, check=True)
     if p.stderr:
         print("STDERR:", p.stderr, file=sys.stderr)
@@ -239,6 +246,7 @@ def main():
         "_meta": {
             "git_commit": git_commit,
             "engine": engine_mode,
+            "ingest": ingest_mode,
             "gpu_id": gpu_id if engine_mode == "1gpu" else "0,1",
             "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "silex_env": {k: v for k, v in sorted(os.environ.items()) if k.startswith("SILEX_")},

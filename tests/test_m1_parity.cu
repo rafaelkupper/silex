@@ -66,6 +66,7 @@ int main(int argc, char** argv) {
     std::vector<int32_t> order(logits.size());
 
     if (std::string(argv[3]) == "--stdin") {
+        const bool ingest_prefill = (argc >= 5 && std::string(argv[4]) == "--ingest-prefill");
         std::string line;
         while (std::getline(std::cin, line)) {
             if (line.empty()) continue;
@@ -77,9 +78,13 @@ int main(int argc, char** argv) {
                 iss >> csv;
                 auto prompt = parse_csv(csv);
                 eng.reset_sequence();
-                for (size_t i = 0; i < prompt.size(); ++i) {
-                    bool need = (i + 1 == prompt.size());
-                    eng.step_token(prompt[i], need, need ? logits.data() : nullptr);
+                if (ingest_prefill) {
+                    eng.prefill_tokens(prompt.data(), static_cast<int>(prompt.size()), true, logits.data());
+                } else {
+                    for (size_t i = 0; i < prompt.size(); ++i) {
+                        bool need = (i + 1 == prompt.size());
+                        eng.step_token(prompt[i], need, need ? logits.data() : nullptr);
+                    }
                 }
                 std::printf("TF %s", id.c_str());
                 print_top_k_logprobs(logits, 20, order);
@@ -91,9 +96,13 @@ int main(int argc, char** argv) {
                 auto prompt = parse_csv(csv);
                 eng.reset_sequence();
                 q4::StepResult last;
-                for (size_t i = 0; i < prompt.size(); ++i) {
-                    bool need = (i + 1 == prompt.size());
-                    last = eng.step_token(prompt[i], need, nullptr);
+                if (ingest_prefill) {
+                    last = eng.prefill_tokens(prompt.data(), static_cast<int>(prompt.size()), true, nullptr);
+                } else {
+                    for (size_t i = 0; i < prompt.size(); ++i) {
+                        bool need = (i + 1 == prompt.size());
+                        last = eng.step_token(prompt[i], need, nullptr);
+                    }
                 }
                 std::vector<int32_t> gen;
                 int32_t tok = last.next_token;

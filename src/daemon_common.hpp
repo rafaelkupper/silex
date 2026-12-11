@@ -153,6 +153,7 @@ struct DaemonRuntimeConfig {
     bool  vr_ms_fixed    = false;
     bool  block_verify   = false;
     bool  moe_hw16       = true;
+    bool  f32_router     = false;
     bool  q6k_lm         = false;
     bool  q6k_hc         = false;
 };
@@ -169,6 +170,7 @@ inline std::string format_daemon_provenance_json(const DaemonRuntimeConfig& cfg)
         "SILEX_DR_MS",
         "SILEX_EP_G1_WT",
         "SILEX_EP_SHARED",
+        "SILEX_F32_ROUTER",
         "SILEX_GAMMA",
         "SILEX_MINK",
         "SILEX_MOE_HW16",
@@ -195,6 +197,7 @@ inline std::string format_daemon_provenance_json(const DaemonRuntimeConfig& cfg)
         << ",\"vr_ms_fixed\":" << (cfg.vr_ms_fixed ? "true" : "false")
         << ",\"block_verify\":" << (cfg.block_verify ? "true" : "false")
         << ",\"moe_hw16\":" << (cfg.moe_hw16 ? "true" : "false")
+        << ",\"f32_router\":" << (cfg.f32_router ? "true" : "false")
         << ",\"q6k_lm\":" << (cfg.q6k_lm ? "true" : "false")
         << ",\"q6k_hc\":" << (cfg.q6k_hc ? "true" : "false")
         << "},\"silex_env\":{";

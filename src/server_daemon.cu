@@ -98,6 +98,7 @@ int main(int argc, char** argv) {
     rcfg.vr_ms_fixed    = pcfg.vr_ms_fixed;
     rcfg.block_verify   = SpeculativeSampler::default_block_verify();
     rcfg.moe_hw16       = silex_moe_hw16();
+    rcfg.f32_router     = silex_f32_router();
     rcfg.q6k_lm         = (model.gpu[0].lm_head_q6k.qs != nullptr);
     rcfg.q6k_hc         = (model.gpu[0].layers[0].hc_attn_up_q6k.qs != nullptr);
     const std::string prov = format_daemon_provenance_json(rcfg);

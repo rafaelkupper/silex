@@ -30,6 +30,11 @@ namespace q4 {
 // debug hooks on the public Qwen4Engine / Qwen4Engine1GPU interfaces.
 struct SparseParityProbe {
     template <typename EngT>
+    static void set_trace_sink(EngT& eng, LayerTraceSink* sink) {
+        eng.trace_sink_ = sink;
+    }
+
+    template <typename EngT>
     static void read_last_qsa_sel_blocks(const EngT& eng, int idx, int32_t out_512[kIdxTopBlocks]) {
         if constexpr (requires { eng.st_[0].b_idx_sel_blocks; }) {
             if (idx < 0 || idx >= kMaxPrefillT || !eng.st_[0].b_idx_sel_blocks) return;
@@ -458,7 +463,7 @@ inline int run_sparse_parity_suite(
             }
         }
 
-        // 3. Ablation A: prefill in T <= 8 chunks (uses Q8_0 router & T<=8 batch kernels, no T>8 F32 router / TC)
+        // 3. Ablation A: prefill in T <= 8 chunks (T<=8 batch kernels without T>8 chunking / TC)
         int32_t sel_c8_last[kIdxTopBlocks] = {};
         std::vector<float> sc_c8_last(static_cast<size_t>(n_blocks_last), 0.0f);
         std::vector<float> kpool_c8(static_cast<size_t>(n_blocks_next) * kIdxDim, 0.0f);
@@ -542,7 +547,7 @@ inline int run_sparse_parity_suite(
             std::printf(
                 "[SPARSE-LOGITS] %-22s | tok=%d vs %d (%s) | "
                 "gap_A=%.4f (top2=%d) alt_dA=%.4f (rank=%d) | gap_B=%.4f (top2=%d) alt_dB=%.4f (rank=%d) -> %s\n",
-                tag, ta, tb, match ? "MATCH" : "NEAR-TIE",
+                tag, ta, tb, match ? "MATCH" : (tie_ok ? "NEAR-TIE" : "DIFF"),
                 ga.gap, ga.top2_id, ga.other_delta, ga.other_rank,
                 gb.gap, gb.top2_id, gb.other_delta, gb.other_rank,
                 tie_ok ? "OK" : "FAIL");
@@ -556,8 +561,9 @@ inline int run_sparse_parity_suite(
         if (rag_rollout[0][0] != pf_rollout[0]) {
             auto gp = inspect_logit_gap(logits_pf_s0, rag_rollout[0][0]);
             const bool ok_r = (gp.gap <= kMaxAllowedFlipMinGap && gp.other_delta <= kMaxAllowedFlipMinDelta);
-            std::printf("[SPARSE-LOGITS] %-22s | tok=%d vs %d (NEAR-TIE) | gap_pf=%.4f alt_d=%.4f (rank=%d) -> %s\n",
-                        "step0  rag vs pf", pf_rollout[0], rag_rollout[0][0], gp.gap, gp.other_delta, gp.other_rank,
+            std::printf("[SPARSE-LOGITS] %-22s | tok=%d vs %d (%s) | gap_pf=%.4f alt_d=%.4f (rank=%d) -> %s\n",
+                        "step0  rag vs pf", pf_rollout[0], rag_rollout[0][0],
+                        ok_r ? "NEAR-TIE" : "DIFF", gp.gap, gp.other_delta, gp.other_rank,
                         ok_r ? "OK" : "FAIL");
             tok_ok = tok_ok && ok_r;
         }
@@ -581,7 +587,7 @@ inline int run_sparse_parity_suite(
 
         // Exact invariants + explicit regression tripwires:
         //  Exact: GPU top-512 radix selector == CPU reference 512/512 and sink/local blocks fixed 1e30f;
-        //         token flips allowed only on sub-0.35 logit near-ties (alt within 0.50 logits).
+        //         token flips allowed only when min_gap <= 0.50, max_gap <= 1.00, and alt delta <= 0.50.
         //  Regression tripwires (empirical noise-floor guards, not theoretical bounds):
         //         idx_k_pool cos_mean >= 0.98, cos_min >= 0.80, boundary_cos_min >= interior_cos_min - 0.05,
         //         and candidate score rms_rel_diff < 0.10.
@@ -595,6 +601,7 @@ inline int run_sparse_parity_suite(
                          (r_rrep.rms_rel_diff < 0.10);
         if (strict_det_repeat) {
             if (r_rrep.exact_ordered != kIdxTopBlocks || r_rrep.max_score_diff > 0.0 || rag_rp_m != kRolloutSteps) {
+                std::fflush(stdout);
                 std::fprintf(stderr, "FAIL [%s]: strict deterministic repeat violated (exact=%d/512, max_d=%.6f, rollout=%d/%d)\n",
                              np.name.c_str(), r_rrep.exact_ordered, r_rrep.max_score_diff, rag_rp_m, kRolloutSteps);
                 prompt_ok = false;
@@ -604,11 +611,147 @@ inline int run_sparse_parity_suite(
     }
 
     if (!all_pass) {
-        std::fprintf(stderr, "[FAIL] REAL-ENGINE SPARSE PARITY SUITE FAILED (%s / %s)\n", engine_label, quant_label);
+        std::fflush(stdout);
+        std::fprintf(stderr, "\n[FAIL] REAL-ENGINE SPARSE PARITY SUITE FAILED (%s / %s)\n", engine_label, quant_label);
         return 5;
     }
     std::printf("\n[PASS] REAL-ENGINE SPARSE PARITY SUITE PASSED (%s / %s, %zu prompts)!\n",
                 engine_label, quant_label, prompts.size());
+    return 0;
+}
+
+struct PinnedLayerTrace {
+    LayerTraceSink sink;
+    float* buf = nullptr;
+    PinnedLayerTrace() = default;
+    ~PinnedLayerTrace() { if (buf) cudaFreeHost(buf); }
+    PinnedLayerTrace(const PinnedLayerTrace&) = delete;
+    PinnedLayerTrace& operator=(const PinnedLayerTrace&) = delete;
+    void init(int watch_t) {
+        if (!buf) {
+            constexpr size_t kPerLayer = 8192 + 256 + 8192;
+            Q4_CUDA_CHECK(cudaHostAlloc(&buf, 40 * kPerLayer * sizeof(float), cudaHostAllocDefault));
+            for (int il = 0; il < 40; ++il) {
+                float* base = buf + size_t(il) * kPerLayer;
+                sink.attn_res[il]  = base;
+                sink.router_lg[il] = base + 8192;
+                sink.moe_res[il]   = base + 8192 + 256;
+            }
+        }
+        sink.watch_t = watch_t;
+    }
+};
+
+inline void print_layer_trace_diff(const char* title, const LayerTraceSink& a, const LayerTraceSink& b) {
+    auto vec_stats = [](const float* u, const float* v, size_t n) -> std::pair<double, double> {
+        double max_d = 0.0, dot = 0.0, nu = 0.0, nv = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            double x = double(u[i]), y = double(v[i]);
+            max_d = std::max(max_d, std::abs(x - y));
+            dot += x * y; nu += x * x; nv += y * y;
+        }
+        return {max_d, dot / (std::sqrt(nu * nv) + 1e-12)};
+    };
+    auto top8_diff = [](const float* la, const float* lb) -> std::pair<double, int> {
+        double max_d = 0.0;
+        for (size_t i = 0; i < 256; ++i) max_d = std::max(max_d, std::abs(double(la[i]) - double(lb[i])));
+        std::vector<int> oa(256), ob(256);
+        std::iota(oa.begin(), oa.end(), 0);
+        std::iota(ob.begin(), ob.end(), 0);
+        std::partial_sort(oa.begin(), oa.begin() + 8, oa.end(), [&](int i, int j) { return la[i] > la[j]; });
+        std::partial_sort(ob.begin(), ob.begin() + 8, ob.end(), [&](int i, int j) { return lb[i] > lb[j]; });
+        std::unordered_set<int> sa(oa.begin(), oa.begin() + 8);
+        int diff = 0;
+        for (int k = 0; k < 8; ++k) if (!sa.count(ob[k])) diff++;
+        return {max_d, diff};
+    };
+    std::printf("\n=== LAYER BISECT: %s ===\n", title);
+    int first_nonzero = -1, first_exp_flip = -1;
+    for (int il = 0; il < 40; ++il) {
+        auto [ad, ac] = vec_stats(a.attn_res[il], b.attn_res[il], 8192);
+        auto [rd, ed] = top8_diff(a.router_lg[il], b.router_lg[il]);
+        auto [md, mc] = vec_stats(a.moe_res[il],  b.moe_res[il], 8192);
+        if (first_nonzero < 0 && (ad > 1e-6 || rd > 1e-6 || md > 1e-6)) first_nonzero = il;
+        if (first_exp_flip < 0 && ed > 0) first_exp_flip = il;
+        std::printf("  L%02d (%s) | attn: max_d=%8.5f cos=%.6f | router: max_d=%8.5f exp_diff=%d/8 | moe: max_d=%8.5f cos=%.6f\n",
+                    il, Qwen4Config::is_qsa(il) ? "QSA" : (il == 1 ? "PLE" : "GDN"),
+                    ad, ac, rd, ed, md, mc);
+    }
+    std::printf("  SUMMARY: first_nonzero_diff_layer=%d | first_expert_flip_layer=%d\n", first_nonzero, first_exp_flip);
+}
+
+template <typename EngineT, typename PrefillFn, typename StepFn>
+inline int run_layer_bisect(
+    EngineT& eng,
+    const char* engine_label,
+    const char* quant_label,
+    const std::vector<int32_t>& prompt,
+    PrefillFn&& do_prefill,
+    StepFn&& do_step
+) {
+    std::printf("========================================================================\n"
+                "[LAYER-BISECT] engine=%s quant=%s git_commit=%s git_dirty=%d f32_router=%d moe_hw16=%d\n"
+                "========================================================================\n",
+                engine_label, quant_label, SILEX_GIT_COMMIT, SILEX_GIT_DIRTY,
+                int(silex_f32_router()), int(silex_moe_hw16()));
+
+    const int big_T = (prompt.size() >= 64) ? 64 : static_cast<int>(prompt.size());
+    PinnedLayerTrace s_t1_0, s_t8_0, s_tb_0, s_rag_0;
+    PinnedLayerTrace s_t1_7, s_t8_7, s_tb_7;
+    s_t1_0.init(0); s_t8_0.init(0); s_tb_0.init(0); s_rag_0.init(0);
+    s_t1_7.init(0); s_t8_7.init(7); s_tb_7.init(7);
+
+    // 1. T=1 step_token for tokens 0..7 (capture token 0 and token 7)
+    eng.reset_sequence();
+    SparseParityProbe::set_trace_sink(eng, &s_t1_0.sink);
+    do_step(prompt[0], true, nullptr);
+    SparseParityProbe::set_trace_sink(eng, nullptr);
+    for (int i = 1; i < 7; ++i) do_step(prompt[static_cast<size_t>(i)], false, nullptr);
+    SparseParityProbe::set_trace_sink(eng, &s_t1_7.sink);
+    do_step(prompt[7], true, nullptr);
+    SparseParityProbe::set_trace_sink(eng, nullptr);
+
+    // 2. T=8 batch prefill (capture row 0 and row 7)
+    eng.reset_sequence();
+    SparseParityProbe::set_trace_sink(eng, &s_t8_0.sink);
+    do_prefill(prompt.data(), 8, nullptr);
+    eng.reset_sequence();
+    SparseParityProbe::set_trace_sink(eng, &s_t8_7.sink);
+    do_prefill(prompt.data(), 8, nullptr);
+    SparseParityProbe::set_trace_sink(eng, nullptr);
+
+    // 3. T=64 batch prefill (capture row 0 and row 7)
+    eng.reset_sequence();
+    SparseParityProbe::set_trace_sink(eng, &s_tb_0.sink);
+    do_prefill(prompt.data(), big_T, nullptr);
+    eng.reset_sequence();
+    SparseParityProbe::set_trace_sink(eng, &s_tb_7.sink);
+    do_prefill(prompt.data(), big_T, nullptr);
+    SparseParityProbe::set_trace_sink(eng, nullptr);
+
+    // 4. Ragged B=2 at pos=0 (slot 0 = prompt[0], slot 1 = prompt[1])
+    eng.reset_sequence();
+    int sl0 = eng.alloc_slot();
+    int sl1 = eng.alloc_slot();
+    eng.ensure_slot_pages(sl0, 128);
+    eng.ensure_slot_pages(sl1, 128);
+    SamplingParams sp_g; sp_g.temperature = 0.0f;
+    FastRng rngs[2] = {FastRng(1), FastRng(2)};
+    SamplingParams sps[2] = {sp_g, sp_g};
+    int sids[2] = {sl0, sl1};
+    int32_t rtoks[2] = {prompt[0], prompt[1]};
+    int32_t rout[2] = {-1, -1};
+    SparseParityProbe::set_trace_sink(eng, &s_rag_0.sink);
+    eng.decode_slots_ragged(sids, rtoks, 2, sps, rngs, rout);
+    SparseParityProbe::set_trace_sink(eng, nullptr);
+    eng.free_slot(sl0);
+    eng.free_slot(sl1);
+
+    print_layer_trace_diff("pos=0: T=1 vs T=8 (row 0)", s_t1_0.sink, s_t8_0.sink);
+    print_layer_trace_diff("pos=0: T=1 vs T=64 (row 0)", s_t1_0.sink, s_tb_0.sink);
+    print_layer_trace_diff("pos=0: T=1 vs Ragged B=2 (slot 0)", s_t1_0.sink, s_rag_0.sink);
+    print_layer_trace_diff("pos=7: T=1 vs T=8 (row 7)", s_t1_7.sink, s_t8_7.sink);
+    print_layer_trace_diff("pos=7: T=1 vs T=64 (row 7)", s_t1_7.sink, s_tb_7.sink);
     return 0;
 }
 

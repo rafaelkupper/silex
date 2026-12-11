@@ -17,7 +17,7 @@ ifneq ($(MAKECMDGOALS),clean)
 _UPDATE_STAMP := $(shell mkdir -p $(BUILD_DIR) && [ "$$(cat $(GIT_STAMP) 2>/dev/null)" = "$(GIT_COMMIT):$(GIT_DIRTY)" ] || printf '%s\n' "$(GIT_COMMIT):$(GIT_DIRTY)" > $(GIT_STAMP))
 endif
 
-.PHONY: all daemons tests test-cpu m0 m1 m2b m3 m4 m5 clean
+.PHONY: all daemons tests test-cpu verify-sparse m0 m1 m2b m3 m4 m5 clean
 
 all: daemons tests
 
@@ -53,16 +53,19 @@ test-cpu: $(BUILD_DIR)/test_host_unit $(BUILD_DIR)/test_scheduler_unit
 	$(BUILD_DIR)/test_scheduler_unit
 	$(PYTHON) -m unittest discover -s tests -p 'test_*_unit.py' -v
 
+verify-sparse: $(BUILD_DIR)/test_m3_longctx $(BUILD_DIR)/test_m5_1gpu
+	bash tests/run_sparse_parity.sh
+
 $(BUILD_DIR)/bench_pcie_allreduce: tests/bench_pcie_allreduce.cu src/comm_pcie.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -o $@ tests/bench_pcie_allreduce.cu -lpthread
 
 $(BUILD_DIR)/test_gguf_inspect: tests/test_gguf_inspect.cpp src/gguf.cpp src/gguf.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -o $@ tests/test_gguf_inspect.cpp src/gguf.cpp
 
-$(BUILD_DIR)/test_m1_parity: tests/test_m1_parity.cu $(CORE_SRCS) $(CORE_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_m1_parity: tests/test_m1_parity.cu $(CORE_SRCS) $(CORE_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -o $@ tests/test_m1_parity.cu $(CORE_SRCS) -lpthread
 
-$(BUILD_DIR)/test_m2b_spec: tests/test_m2b_spec.cu $(CORE_SRCS) $(CORE_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_m2b_spec: tests/test_m2b_spec.cu $(CORE_SRCS) $(CORE_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -o $@ tests/test_m2b_spec.cu $(CORE_SRCS) -lpthread
 
 $(BUILD_DIR)/test_m3_longctx: tests/test_m3_longctx.cu tests/sparse_parity_common.hpp $(CORE_SRCS) $(CORE_HDRS) $(GIT_STAMP) | $(BUILD_DIR)

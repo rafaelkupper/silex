@@ -17,8 +17,8 @@
 #include <string>
 #include <vector>
 
-static int run_sparse_parity(int argc, char** argv) {
-    // Usage: test_m3_longctx --sparse-parity <trunk.gguf> <ple.gguf> [--prompt-file name:path.bin ...] [--prompt-len 2560]
+static int run_sparse_parity(int argc, char** argv, bool bisect_only = false) {
+    // Usage: test_m3_longctx (--sparse-parity | --bisect-layers) <trunk.gguf> <ple.gguf> [--prompt-file name:path.bin ...] [--prompt-len 2560]
     std::string trunk = argv[2];
     std::string ple   = argv[3];
     int default_len = 2560;
@@ -66,14 +66,26 @@ static int run_sparse_parity(int argc, char** argv) {
     const char* qlabel = is_q8 ? "Q8_0" : "UD-IQ4_XS";
     const bool strict_det = is_q8 || !q4::silex_moe_hw16();
 
-    int rc = q4::run_sparse_parity_suite(
-        eng, "2gpu", qlabel, "TC_prefill(256)", /*gpu_id=*/0, /*chunk_size=*/q4::kMaxPrefillT, strict_det, prompts,
-        [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
-            return eng.prefill_tokens(toks, n, /*compute_last_logits=*/true, out_logits).next_token;
-        },
-        [&](int32_t tok, bool compute_logits, float* out_logits) -> int32_t {
-            return eng.step_token(tok, compute_logits, out_logits).next_token;
-        });
+    int rc = 0;
+    if (bisect_only) {
+        rc = q4::run_layer_bisect(
+            eng, "2gpu", qlabel, prompts[0].tokens,
+            [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
+                return eng.prefill_tokens(toks, n, /*compute_last_logits=*/true, out_logits).next_token;
+            },
+            [&](int32_t tok, bool compute_logits, float* out_logits) -> int32_t {
+                return eng.step_token(tok, compute_logits, out_logits).next_token;
+            });
+    } else {
+        rc = q4::run_sparse_parity_suite(
+            eng, "2gpu", qlabel, "TC_prefill(256)", /*gpu_id=*/0, /*chunk_size=*/q4::kMaxPrefillT, strict_det, prompts,
+            [&](const int32_t* toks, int n, float* out_logits) -> int32_t {
+                return eng.prefill_tokens(toks, n, /*compute_last_logits=*/true, out_logits).next_token;
+            },
+            [&](int32_t tok, bool compute_logits, float* out_logits) -> int32_t {
+                return eng.step_token(tok, compute_logits, out_logits).next_token;
+            });
+    }
 
     eng.destroy();
     model.destroy();
@@ -92,7 +104,10 @@ static std::vector<int32_t> read_bin_ids(const std::string& path) {
 
 int main(int argc, char** argv) {
     if (argc >= 4 && std::string(argv[1]) == "--sparse-parity") {
-        return run_sparse_parity(argc, argv);
+        return run_sparse_parity(argc, argv, false);
+    }
+    if (argc >= 4 && std::string(argv[1]) == "--bisect-layers") {
+        return run_sparse_parity(argc, argv, true);
     }
     if (argc < 6) {
         std::fprintf(stderr, "Usage: %s <trunk.gguf> <ple.gguf> <dflash2.pack> <max_seq> --stdin\n"
