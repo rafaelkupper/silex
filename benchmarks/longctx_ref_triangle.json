@@ -1,0 +1,1154 @@
+{
+  "_meta": {
+    "git_commit": "7f110ce",
+    "timestamp_utc": "2026-12-11T06:43:33Z",
+    "reference_engine": "strata-qwen4-sm86",
+    "strata_q8_model": "qwen4-35b-a3b-q8-2gpu",
+    "strata_iq4_model": "qwen4-35b-a3b",
+    "fixtures": [
+      {
+        "name": "real_cpp_2560",
+        "path": "/data/silex/tests/fixtures/real_cpp_2560.bin",
+        "len": 2560,
+        "re_len": 2560,
+        "roundtrip_exact": true,
+        "sha256_16": "16dec7b89c8c6c9c"
+      },
+      {
+        "name": "real_prose_2563",
+        "path": "/data/silex/tests/fixtures/real_prose_2563.bin",
+        "len": 2563,
+        "re_len": 2563,
+        "roundtrip_exact": true,
+        "sha256_16": "7a455867dc354fbc"
+      },
+      {
+        "name": "real_python_2601",
+        "path": "/data/silex/tests/fixtures/real_python_2601.bin",
+        "len": 2601,
+        "re_len": 2601,
+        "roundtrip_exact": true,
+        "sha256_16": "18a401ab1f756228"
+      },
+      {
+        "name": "kl_01_pcie_2512",
+        "path": "/data/silex/tests/fixtures/kl_01_pcie_2512.bin",
+        "len": 2512,
+        "re_len": 2512,
+        "roundtrip_exact": true,
+        "sha256_16": "0c11f320e522264d"
+      },
+      {
+        "name": "kl_02_kvcache_2527",
+        "path": "/data/silex/tests/fixtures/kl_02_kvcache_2527.bin",
+        "len": 2527,
+        "re_len": 2527,
+        "roundtrip_exact": true,
+        "sha256_16": "11a90729cb6759da"
+      },
+      {
+        "name": "len_8192",
+        "path": "/data/silex/tests/fixtures/len_8192.bin",
+        "len": 8192,
+        "re_len": 8192,
+        "roundtrip_exact": true,
+        "sha256_16": "be239c4929874f98"
+      }
+    ]
+  },
+  "comparisons_all": {
+    "strata_iq4_vs_strata_q8 (quant floor)": {
+      "top1_hits": 3,
+      "top1_total": 6,
+      "mean_kl": 1.312148,
+      "median_kl": 1.830165,
+      "max_kl": 1.981785,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.720676
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.718551
+        },
+        "real_python_2601": {
+          "top1_match": false,
+          "ref_top1": "(",
+          "cand_top1": "The",
+          "kl": 1.926374
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": false,
+          "ref_top1": "The",
+          "cand_top1": "Let",
+          "kl": 0.695334
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 1.981785
+        },
+        "len_8192": {
+          "top1_match": false,
+          "ref_top1": "The",
+          "cand_top1": "Let",
+          "kl": 1.830165
+        }
+      }
+    },
+    "silex_2gpu_q8_PF_vs_strata_q8": {
+      "top1_hits": 6,
+      "top1_total": 6,
+      "mean_kl": 0.34784,
+      "median_kl": 0.259785,
+      "max_kl": 0.977871,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.204427
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.122228
+        },
+        "real_python_2601": {
+          "top1_match": true,
+          "ref_top1": "(",
+          "cand_top1": "(",
+          "kl": 0.259785
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.241138
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.281588
+        },
+        "len_8192": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.977871
+        }
+      }
+    },
+    "silex_2gpu_q8_T1_vs_strata_q8": {
+      "top1_hits": 6,
+      "top1_total": 6,
+      "mean_kl": 0.404011,
+      "median_kl": 0.3615,
+      "max_kl": 0.94894,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.310775
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.124794
+        },
+        "real_python_2601": {
+          "top1_match": true,
+          "ref_top1": "(",
+          "cand_top1": "(",
+          "kl": 0.114424
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.3615
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.563633
+        },
+        "len_8192": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.94894
+        }
+      }
+    },
+    "silex_2gpu_q8_PF_vs_T1": {
+      "top1_hits": 6,
+      "top1_total": 6,
+      "mean_kl": 0.434719,
+      "median_kl": 0.340957,
+      "max_kl": 0.947944,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.200556
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.235789
+        },
+        "real_python_2601": {
+          "top1_match": true,
+          "ref_top1": "(",
+          "cand_top1": "(",
+          "kl": 0.340957
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.155125
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.947944
+        },
+        "len_8192": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.727942
+        }
+      }
+    },
+    "silex_2gpu_iq4_PF_vs_strata_iq4": {
+      "top1_hits": 4,
+      "top1_total": 6,
+      "mean_kl": 0.633661,
+      "median_kl": 0.398739,
+      "max_kl": 2.417366,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.236025
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.398739
+        },
+        "real_python_2601": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 2.417366
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": false,
+          "ref_top1": "Let",
+          "cand_top1": "The",
+          "kl": 0.273334
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.036916
+        },
+        "len_8192": {
+          "top1_match": false,
+          "ref_top1": "Let",
+          "cand_top1": "The",
+          "kl": 0.439588
+        }
+      }
+    },
+    "silex_2gpu_iq4_T1_vs_strata_iq4": {
+      "top1_hits": 5,
+      "top1_total": 6,
+      "mean_kl": 0.472309,
+      "median_kl": 0.450907,
+      "max_kl": 1.074724,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.290947
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.440473
+        },
+        "real_python_2601": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 1.074724
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": false,
+          "ref_top1": "Let",
+          "cand_top1": "The",
+          "kl": 0.450907
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.055622
+        },
+        "len_8192": {
+          "top1_match": true,
+          "ref_top1": "Let",
+          "cand_top1": "Let",
+          "kl": 0.521178
+        }
+      }
+    },
+    "silex_2gpu_iq4_PF_vs_strata_q8": {
+      "top1_hits": 5,
+      "top1_total": 6,
+      "mean_kl": 0.871995,
+      "median_kl": 1.134121,
+      "max_kl": 1.477894,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.469483
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.661097
+        },
+        "real_python_2601": {
+          "top1_match": false,
+          "ref_top1": "(",
+          "cand_top1": "The",
+          "kl": 1.477894
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.265826
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 1.223552
+        },
+        "len_8192": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 1.134121
+        }
+      }
+    },
+    "silex_2gpu_iq4_PF_vs_T1": {
+      "top1_hits": 5,
+      "top1_total": 6,
+      "mean_kl": 0.249054,
+      "median_kl": 0.329164,
+      "max_kl": 0.507073,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.059834
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.431056
+        },
+        "real_python_2601": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.507073
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.084095
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.083101
+        },
+        "len_8192": {
+          "top1_match": false,
+          "ref_top1": "Let",
+          "cand_top1": "The",
+          "kl": 0.329164
+        }
+      }
+    },
+    "silex_1gpu_iq4_PF_vs_strata_iq4": {
+      "top1_hits": 4,
+      "top1_total": 6,
+      "mean_kl": 0.733836,
+      "median_kl": 0.6205,
+      "max_kl": 1.632962,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.599996
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.915405
+        },
+        "real_python_2601": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 1.632962
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": false,
+          "ref_top1": "Let",
+          "cand_top1": "The",
+          "kl": 0.590262
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.043891
+        },
+        "len_8192": {
+          "top1_match": false,
+          "ref_top1": "Let",
+          "cand_top1": "The",
+          "kl": 0.6205
+        }
+      }
+    },
+    "silex_1gpu_iq4_T1_vs_strata_iq4": {
+      "top1_hits": 3,
+      "top1_total": 6,
+      "mean_kl": 0.869345,
+      "median_kl": 0.579376,
+      "max_kl": 2.496459,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.24914
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.370051
+        },
+        "real_python_2601": {
+          "top1_match": false,
+          "ref_top1": "The",
+          "cand_top1": "(",
+          "kl": 2.496459
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": false,
+          "ref_top1": "Let",
+          "cand_top1": "The",
+          "kl": 0.579376
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.229061
+        },
+        "len_8192": {
+          "top1_match": false,
+          "ref_top1": "Let",
+          "cand_top1": "This",
+          "kl": 1.291984
+        }
+      }
+    },
+    "silex_1gpu_iq4_PF_vs_T1": {
+      "top1_hits": 4,
+      "top1_total": 6,
+      "mean_kl": 0.651848,
+      "median_kl": 0.452541,
+      "max_kl": 1.877506,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.233621
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.452541
+        },
+        "real_python_2601": {
+          "top1_match": false,
+          "ref_top1": "(",
+          "cand_top1": "The",
+          "kl": 1.877506
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.231403
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.426463
+        },
+        "len_8192": {
+          "top1_match": false,
+          "ref_top1": "This",
+          "cand_top1": "The",
+          "kl": 0.689551
+        }
+      }
+    }
+  },
+  "comparisons_2k6": {
+    "strata_iq4_vs_strata_q8 (quant floor)": {
+      "top1_hits": 3,
+      "top1_total": 5,
+      "mean_kl": 1.208544,
+      "median_kl": 0.720676,
+      "max_kl": 1.981785,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.720676
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.718551
+        },
+        "real_python_2601": {
+          "top1_match": false,
+          "ref_top1": "(",
+          "cand_top1": "The",
+          "kl": 1.926374
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": false,
+          "ref_top1": "The",
+          "cand_top1": "Let",
+          "kl": 0.695334
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 1.981785
+        }
+      }
+    },
+    "silex_2gpu_q8_PF_vs_strata_q8": {
+      "top1_hits": 5,
+      "top1_total": 5,
+      "mean_kl": 0.221833,
+      "median_kl": 0.241138,
+      "max_kl": 0.281588,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.204427
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.122228
+        },
+        "real_python_2601": {
+          "top1_match": true,
+          "ref_top1": "(",
+          "cand_top1": "(",
+          "kl": 0.259785
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.241138
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.281588
+        }
+      }
+    },
+    "silex_2gpu_q8_T1_vs_strata_q8": {
+      "top1_hits": 5,
+      "top1_total": 5,
+      "mean_kl": 0.295025,
+      "median_kl": 0.310775,
+      "max_kl": 0.563633,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.310775
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.124794
+        },
+        "real_python_2601": {
+          "top1_match": true,
+          "ref_top1": "(",
+          "cand_top1": "(",
+          "kl": 0.114424
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.3615
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.563633
+        }
+      }
+    },
+    "silex_2gpu_q8_PF_vs_T1": {
+      "top1_hits": 5,
+      "top1_total": 5,
+      "mean_kl": 0.376074,
+      "median_kl": 0.235789,
+      "max_kl": 0.947944,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.200556
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.235789
+        },
+        "real_python_2601": {
+          "top1_match": true,
+          "ref_top1": "(",
+          "cand_top1": "(",
+          "kl": 0.340957
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.155125
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.947944
+        }
+      }
+    },
+    "silex_2gpu_iq4_PF_vs_strata_iq4": {
+      "top1_hits": 4,
+      "top1_total": 5,
+      "mean_kl": 0.672476,
+      "median_kl": 0.273334,
+      "max_kl": 2.417366,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.236025
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.398739
+        },
+        "real_python_2601": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 2.417366
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": false,
+          "ref_top1": "Let",
+          "cand_top1": "The",
+          "kl": 0.273334
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.036916
+        }
+      }
+    },
+    "silex_2gpu_iq4_T1_vs_strata_iq4": {
+      "top1_hits": 4,
+      "top1_total": 5,
+      "mean_kl": 0.462535,
+      "median_kl": 0.440473,
+      "max_kl": 1.074724,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.290947
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.440473
+        },
+        "real_python_2601": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 1.074724
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": false,
+          "ref_top1": "Let",
+          "cand_top1": "The",
+          "kl": 0.450907
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.055622
+        }
+      }
+    },
+    "silex_2gpu_iq4_PF_vs_strata_q8": {
+      "top1_hits": 4,
+      "top1_total": 5,
+      "mean_kl": 0.81957,
+      "median_kl": 0.661097,
+      "max_kl": 1.477894,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.469483
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.661097
+        },
+        "real_python_2601": {
+          "top1_match": false,
+          "ref_top1": "(",
+          "cand_top1": "The",
+          "kl": 1.477894
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.265826
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 1.223552
+        }
+      }
+    },
+    "silex_2gpu_iq4_PF_vs_T1": {
+      "top1_hits": 5,
+      "top1_total": 5,
+      "mean_kl": 0.233032,
+      "median_kl": 0.084095,
+      "max_kl": 0.507073,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.059834
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.431056
+        },
+        "real_python_2601": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.507073
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.084095
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.083101
+        }
+      }
+    },
+    "silex_1gpu_iq4_PF_vs_strata_iq4": {
+      "top1_hits": 4,
+      "top1_total": 5,
+      "mean_kl": 0.756503,
+      "median_kl": 0.599996,
+      "max_kl": 1.632962,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.599996
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.915405
+        },
+        "real_python_2601": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 1.632962
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": false,
+          "ref_top1": "Let",
+          "cand_top1": "The",
+          "kl": 0.590262
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.043891
+        }
+      }
+    },
+    "silex_1gpu_iq4_T1_vs_strata_iq4": {
+      "top1_hits": 3,
+      "top1_total": 5,
+      "mean_kl": 0.784817,
+      "median_kl": 0.370051,
+      "max_kl": 2.496459,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.24914
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.370051
+        },
+        "real_python_2601": {
+          "top1_match": false,
+          "ref_top1": "The",
+          "cand_top1": "(",
+          "kl": 2.496459
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": false,
+          "ref_top1": "Let",
+          "cand_top1": "The",
+          "kl": 0.579376
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.229061
+        }
+      }
+    },
+    "silex_1gpu_iq4_PF_vs_T1": {
+      "top1_hits": 4,
+      "top1_total": 5,
+      "mean_kl": 0.644307,
+      "median_kl": 0.426463,
+      "max_kl": 1.877506,
+      "per_prompt": {
+        "real_cpp_2560": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.233621
+        },
+        "real_prose_2563": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.452541
+        },
+        "real_python_2601": {
+          "top1_match": false,
+          "ref_top1": "(",
+          "cand_top1": "The",
+          "kl": 1.877506
+        },
+        "kl_01_pcie_2512": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.231403
+        },
+        "kl_02_kvcache_2527": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.426463
+        }
+      }
+    }
+  },
+  "comparisons_8k": {
+    "strata_iq4_vs_strata_q8 (quant floor)": {
+      "top1_hits": 0,
+      "top1_total": 1,
+      "mean_kl": 1.830165,
+      "median_kl": 1.830165,
+      "max_kl": 1.830165,
+      "per_prompt": {
+        "len_8192": {
+          "top1_match": false,
+          "ref_top1": "The",
+          "cand_top1": "Let",
+          "kl": 1.830165
+        }
+      }
+    },
+    "silex_2gpu_q8_PF_vs_strata_q8": {
+      "top1_hits": 1,
+      "top1_total": 1,
+      "mean_kl": 0.977871,
+      "median_kl": 0.977871,
+      "max_kl": 0.977871,
+      "per_prompt": {
+        "len_8192": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.977871
+        }
+      }
+    },
+    "silex_2gpu_q8_T1_vs_strata_q8": {
+      "top1_hits": 1,
+      "top1_total": 1,
+      "mean_kl": 0.94894,
+      "median_kl": 0.94894,
+      "max_kl": 0.94894,
+      "per_prompt": {
+        "len_8192": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.94894
+        }
+      }
+    },
+    "silex_2gpu_q8_PF_vs_T1": {
+      "top1_hits": 1,
+      "top1_total": 1,
+      "mean_kl": 0.727942,
+      "median_kl": 0.727942,
+      "max_kl": 0.727942,
+      "per_prompt": {
+        "len_8192": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 0.727942
+        }
+      }
+    },
+    "silex_2gpu_iq4_PF_vs_strata_iq4": {
+      "top1_hits": 0,
+      "top1_total": 1,
+      "mean_kl": 0.439588,
+      "median_kl": 0.439588,
+      "max_kl": 0.439588,
+      "per_prompt": {
+        "len_8192": {
+          "top1_match": false,
+          "ref_top1": "Let",
+          "cand_top1": "The",
+          "kl": 0.439588
+        }
+      }
+    },
+    "silex_2gpu_iq4_T1_vs_strata_iq4": {
+      "top1_hits": 1,
+      "top1_total": 1,
+      "mean_kl": 0.521178,
+      "median_kl": 0.521178,
+      "max_kl": 0.521178,
+      "per_prompt": {
+        "len_8192": {
+          "top1_match": true,
+          "ref_top1": "Let",
+          "cand_top1": "Let",
+          "kl": 0.521178
+        }
+      }
+    },
+    "silex_2gpu_iq4_PF_vs_strata_q8": {
+      "top1_hits": 1,
+      "top1_total": 1,
+      "mean_kl": 1.134121,
+      "median_kl": 1.134121,
+      "max_kl": 1.134121,
+      "per_prompt": {
+        "len_8192": {
+          "top1_match": true,
+          "ref_top1": "The",
+          "cand_top1": "The",
+          "kl": 1.134121
+        }
+      }
+    },
+    "silex_2gpu_iq4_PF_vs_T1": {
+      "top1_hits": 0,
+      "top1_total": 1,
+      "mean_kl": 0.329164,
+      "median_kl": 0.329164,
+      "max_kl": 0.329164,
+      "per_prompt": {
+        "len_8192": {
+          "top1_match": false,
+          "ref_top1": "Let",
+          "cand_top1": "The",
+          "kl": 0.329164
+        }
+      }
+    },
+    "silex_1gpu_iq4_PF_vs_strata_iq4": {
+      "top1_hits": 0,
+      "top1_total": 1,
+      "mean_kl": 0.6205,
+      "median_kl": 0.6205,
+      "max_kl": 0.6205,
+      "per_prompt": {
+        "len_8192": {
+          "top1_match": false,
+          "ref_top1": "Let",
+          "cand_top1": "The",
+          "kl": 0.6205
+        }
+      }
+    },
+    "silex_1gpu_iq4_T1_vs_strata_iq4": {
+      "top1_hits": 0,
+      "top1_total": 1,
+      "mean_kl": 1.291984,
+      "median_kl": 1.291984,
+      "max_kl": 1.291984,
+      "per_prompt": {
+        "len_8192": {
+          "top1_match": false,
+          "ref_top1": "Let",
+          "cand_top1": "This",
+          "kl": 1.291984
+        }
+      }
+    },
+    "silex_1gpu_iq4_PF_vs_T1": {
+      "top1_hits": 0,
+      "top1_total": 1,
+      "mean_kl": 0.689551,
+      "median_kl": 0.689551,
+      "max_kl": 0.689551,
+      "per_prompt": {
+        "len_8192": {
+          "top1_match": false,
+          "ref_top1": "This",
+          "cand_top1": "The",
+          "kl": 0.689551
+        }
+      }
+    }
+  }
+}

@@ -18,8 +18,10 @@ import hashlib
 import json
 import math
 import os
+import signal
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -56,7 +58,88 @@ def kl_div(p_lp, q_lp, eps=1e-6):
     return sum(ps[k] * math.log(ps[k] / qs[k]) for k in vocab)
 
 
-def query_strata_top20(base_url: str, model: str, prompt_text: str, timeout: int = 300):
+def wait_health(base_url: str, timeout_s: int = 180):
+    t0 = time.time()
+    url = f"{base_url.rstrip('/')}/health"
+    while time.time() - t0 < timeout_s:
+        try:
+            with urllib.request.urlopen(url, timeout=5) as r:
+                if r.status == 200:
+                    return
+        except Exception:
+            pass
+        time.sleep(1.0)
+    raise RuntimeError(f"Timed out waiting for {url} after {timeout_s}s")
+
+
+def stop_proc(proc):
+    if proc is None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=20)
+    except Exception:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            proc.kill()
+        proc.wait(timeout=10)
+    time.sleep(2.0)
+
+
+def query_strata_cli_top20(strata_bin: str, base_args: list, id_list: list, tmp_dir: Path, tag: str, tok):
+    tok_file = tmp_dir / f"{tag}_tokens.txt"
+    logits_file = tmp_dir / f"{tag}_logits.bin"
+    if logits_file.exists():
+        logits_file.unlink()
+    tok_file.write_text(",".join(str(x) for x in id_list) + "\n", encoding="utf-8")
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = "/opt/ninfer-2026-12-03:/app/venv/lib/python3.12/site-packages/nvidia/cu13/lib"
+    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    env["STRATA_NO_ARENA_THP"] = "1"
+    env["STRATA_DUMP_FIRST_LOGITS"] = str(logits_file)
+    cmd = [strata_bin, "--tokens-file", str(tok_file), "--max-new", "1"] + base_args
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    if res.returncode != 0 or not logits_file.exists():
+        raise RuntimeError(f"Strata CLI failed rc={res.returncode} for {tag}: {res.stderr[-400:]}")
+    raw = logits_file.read_bytes()
+    logits = array.array("f")
+    logits.frombytes(raw)
+    vocab = len(logits)
+    if vocab < 100000:
+        raise RuntimeError(f"Unexpected logits len {vocab} in {logits_file}")
+    # Compute exact full-vocab log_softmax and extract top-20 (identical semantics to Silex --dump-top20)
+    m = max(logits)
+    z = 0.0
+    for v in logits:
+        z += math.exp(float(v) - float(m))
+    lse = float(m) + math.log(z)
+    # Find top-20 indices efficiently
+    import heapq
+    top20 = heapq.nlargest(20, range(vocab), key=logits.__getitem__)
+    top_lp = {}
+    top1 = None
+    for idx in top20:
+        s_tok = tok.decode([idx])
+        if top1 is None:
+            top1 = s_tok
+        top_lp[s_tok] = float(logits[idx]) - lse
+    return {
+        "top1": top1,
+        "top1_id": int(top20[0]),
+        "top_lp": top_lp,
+        "prompt_tokens": len(id_list),
+        "vocab": vocab,
+    }
+
+
+def query_strata_top20(base_url: str, model: str, prompt_text: str, timeout: int = 300, api_key: str = ""):
     payload = json.dumps({
         "model": model,
         "prompt": prompt_text,
@@ -64,10 +147,13 @@ def query_strata_top20(base_url: str, model: str, prompt_text: str, timeout: int
         "temperature": 0.0,
         "logprobs": 20,
     }).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/v1/completions",
         data=payload,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
@@ -137,7 +223,14 @@ def compare_sets(ref_map, cand_map, names):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     mdir = os.environ.get("MODELS_DIR", "./models/Qwen4-35B-A3B")
+    ap.add_argument("--strata-cli", action="store_true", help="Invoke Strata binary directly with STRATA_DUMP_FIRST_LOGITS on exact token IDs")
+    ap.add_argument("--strata-bin", default="/opt/strata-qwen4-sm86/bin/strata")
+    ap.add_argument("--strata-models-dir", default="/data/Strata-data/models/Qwen4-35B-A3B")
     ap.add_argument("--strata-url", default="http://127.0.0.1:18020")
+    ap.add_argument("--strata-q8-url", default="", help="Override URL for Strata Q8_0 server")
+    ap.add_argument("--strata-iq4-url", default="", help="Override URL for Strata UD-IQ4_XS server")
+    ap.add_argument("--strata-q8-cmd", default="", help="Optional command to launch Strata Q8_0 server temporarily")
+    ap.add_argument("--strata-iq4-cmd", default="", help="Optional command to launch Strata UD-IQ4_XS server temporarily")
     ap.add_argument("--strata-q8-model", default="qwen4-35b-a3b-q8-2gpu")
     ap.add_argument("--strata-iq4-model", default="qwen4-35b-a3b")
     ap.add_argument("--tokenizer", default=os.environ.get("SILEX_TOKENIZER", f"{mdir}/tokenizer.json"))
@@ -168,6 +261,7 @@ def main():
             "re_len": len(re_ids),
             "roundtrip_exact": (re_ids == id_list),
             "sha256_16": sha,
+            "ids": id_list,
             "text": text,
         })
         print(f"[FIXTURE] {name:18s} len={len(id_list):5d} re_len={len(re_ids):5d} roundtrip={re_ids == id_list} sha={sha}")
@@ -176,30 +270,100 @@ def main():
     strata_q8 = {}
     strata_iq4 = {}
     cache_path = Path(args.strata_only_cache) if args.strata_only_cache else None
+    api_key = os.environ.get("STRATA_API_KEY", "").strip()
     if cache_path and cache_path.exists():
         cached = json.loads(cache_path.read_text(encoding="utf-8"))
         strata_q8 = cached["strata_q8"]
         strata_iq4 = cached["strata_iq4"]
         print(f"Loaded cached Strata references from {cache_path}")
-    else:
-        print(f"\n>>> Querying Strata Q8_0 ({args.strata_q8_model}) ...")
-        for fx in fixtures:
-            r = query_strata_top20(args.strata_url, args.strata_q8_model, fx["text"])
-            strata_q8[fx["name"]] = r
-            print(f"  strata_q8  {fx['name']:18s} prompt_tok={r['prompt_tokens']} top1={r['top1']!r}")
-        print(f"\n>>> Querying Strata UD-IQ4_XS ({args.strata_iq4_model}) ...")
-        for fx in fixtures:
-            r = query_strata_top20(args.strata_url, args.strata_iq4_model, fx["text"])
-            strata_iq4[fx["name"]] = r
-            print(f"  strata_iq4 {fx['name']:18s} prompt_tok={r['prompt_tokens']} top1={r['top1']!r}")
+    elif args.strata_cli:
+        import tempfile
+        b = args.strata_models_dir
+        q8_args = [
+            "--gpu", str(args.gpu1_id),
+            "--pack", f"{b}/pack-Q8_0-trunk40",
+            "--native", f"{b}/qwen4-35b-a3b-Q8_0-trunk40.gguf",
+            "--native-dense-gguf", f"{b}/qwen4-35b-a3b-Q8_0-trunk40.gguf",
+            "--ple-gguf", f"{b}/Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+            "--ple-io", "ram", "--expert-profile", f"{b}/expert-profile.bin", "--expert-cache", "auto",
+            "--prefill", "2048", "--max-context", "16384", "--kv", "int8", "--vram-reserve-mib", "512", "--spec", "2",
+        ]
+        iq4_args = [
+            "--gpu", str(args.gpu1_id),
+            "--pack", f"{b}/pack-UD-IQ4_XS-trunk40",
+            "--native", f"{b}/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf",
+            "--native-dense-gguf", f"{b}/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf",
+            "--ple-gguf", f"{b}/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+            "--ple-io", "ram", "--expert-profile", f"{b}/expert-profile.bin", "--expert-cache", "auto",
+            "--prefill", "2048", "--max-context", "16384", "--kv", "int8", "--vram-reserve-mib", "512", "--spec", "2",
+        ]
+        with tempfile.TemporaryDirectory(prefix="strata_ref_") as td:
+            td_p = Path(td)
+            print(f"\n>>> Querying Strata CLI Q8_0 (2-GPU) ...")
+            for fx in fixtures:
+                r = query_strata_cli_top20(args.strata_bin, q8_args, fx["ids"], td_p, f"q8_{fx['name']}", tok)
+                strata_q8[fx["name"]] = r
+                print(f"  strata_q8  {fx['name']:18s} len={r['prompt_tokens']} top1_id={r['top1_id']} top1={r['top1']!r}", flush=True)
+            print(f"\n>>> Querying Strata CLI UD-IQ4_XS (1-GPU) ...")
+            for fx in fixtures:
+                r = query_strata_cli_top20(args.strata_bin, iq4_args, fx["ids"], td_p, f"iq4_{fx['name']}", tok)
+                strata_iq4[fx["name"]] = r
+                print(f"  strata_iq4 {fx['name']:18s} len={r['prompt_tokens']} top1_id={r['top1_id']} top1={r['top1']!r}", flush=True)
         if cache_path:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             cache_path.write_text(json.dumps({"strata_q8": strata_q8, "strata_iq4": strata_iq4}, indent=2))
-        # Unload llama-swap models so Silex has full clean GPUs!
+    else:
+        q8_url = args.strata_q8_url or args.strata_url
+        iq4_url = args.strata_iq4_url or args.strata_url
+
+        proc_q8 = None
         try:
-            urllib.request.urlopen(f"{args.strata_url.rstrip('/')}/unload", timeout=30).read()
-        except Exception:
-            pass
+            if args.strata_q8_cmd:
+                print(f"\n>>> Starting Strata Q8_0 via {args.strata_q8_cmd} ...")
+                proc_q8 = subprocess.Popen(
+                    ["bash", "-lc", args.strata_q8_cmd],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    preexec_fn=os.setsid,
+                )
+                wait_health(q8_url, timeout_s=240)
+            print(f"\n>>> Querying Strata Q8_0 ({args.strata_q8_model}) @ {q8_url} ...")
+            for fx in fixtures:
+                r = query_strata_top20(q8_url, args.strata_q8_model, fx["text"], api_key=api_key)
+                strata_q8[fx["name"]] = r
+                print(f"  strata_q8  {fx['name']:18s} prompt_tok={r['prompt_tokens']} top1={r['top1']!r}")
+        finally:
+            stop_proc(proc_q8)
+
+        proc_iq4 = None
+        try:
+            if args.strata_iq4_cmd:
+                print(f"\n>>> Starting Strata UD-IQ4_XS via {args.strata_iq4_cmd} ...")
+                proc_iq4 = subprocess.Popen(
+                    ["bash", "-lc", args.strata_iq4_cmd],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    preexec_fn=os.setsid,
+                )
+                wait_health(iq4_url, timeout_s=240)
+            print(f"\n>>> Querying Strata UD-IQ4_XS ({args.strata_iq4_model}) @ {iq4_url} ...")
+            for fx in fixtures:
+                r = query_strata_top20(iq4_url, args.strata_iq4_model, fx["text"], api_key=api_key)
+                strata_iq4[fx["name"]] = r
+                print(f"  strata_iq4 {fx['name']:18s} prompt_tok={r['prompt_tokens']} top1={r['top1']!r}")
+        finally:
+            stop_proc(proc_iq4)
+
+        if cache_path:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(json.dumps({"strata_q8": strata_q8, "strata_iq4": strata_iq4}, indent=2))
+        if not args.strata_q8_cmd and not args.strata_iq4_cmd:
+            try:
+                u_hdr = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+                u_req = urllib.request.Request(f"{args.strata_url.rstrip('/')}/unload", headers=u_hdr)
+                urllib.request.urlopen(u_req, timeout=30).read()
+            except Exception:
+                pass
 
     # 2. Run Silex --dump-top20 on all 3 engines (both PF and T1)
     args_2gpu = []
@@ -243,7 +407,7 @@ def main():
             "reference_engine": "strata-qwen4-sm86",
             "strata_q8_model": args.strata_q8_model,
             "strata_iq4_model": args.strata_iq4_model,
-            "fixtures": [{k: v for k, v in fx.items() if k != "text"} for fx in fixtures],
+            "fixtures": [{k: v for k, v in fx.items() if k not in ("text", "ids")} for fx in fixtures],
         },
         "comparisons_all": {},
         "comparisons_2k6": {},

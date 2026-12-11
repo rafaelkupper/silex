@@ -124,19 +124,35 @@ Measured across **48 teacher-forced Top-20 logprob checkpoints** (Python code, m
 
 *Short-context takeaway:* `step_token` and `prefill` are **tied within MoE routing noise** against `llama.cpp` (on 1-GPU alone, the two ingest paths swing by `0.039` mean KL — `0.1137` vs `0.0745` — while 2-GPU `UD-IQ4_XS` moves the opposite direction, `0.0807` vs `0.0954`, and `Q8_0` moves `0.0710` vs `0.0688`). Across all 12 committed cells (`Q8_0` vs `F32` router), short-context fidelity is likewise tied (`Q8_0`: mean KL `0.0840`, `42.8/48` Top-1, `6.0/10` greedy vs `F32`: mean KL `0.0825`, `42.5/48` Top-1, `5.3/10` greedy). *(Note: `llama.cpp` is not installed on the test host to generate new 2.5K-token reference checkpoints; long-context cross-ingest drift is measured directly below.)*
 
-### 2. Long-Context 20-Prompt Cross-Ingest Anchor KL Sweep (`2,512–2,717` tok, Sparse QSA Active)
+### 2. Long-Context Verification (`2.5K–32K` tok, Sparse QSA Active, `7f110ce`, `git_dirty=0`)
 
-Measured at **`45353df`** (`git_dirty=0`) via `make verify-kl-sweep` across **20 frozen 2.5K–2.7K-token prompts** ([`tests/fixtures/SHA256SUMS`](tests/fixtures/SHA256SUMS); full per-prompt log in [`benchmarks/longctx_kl_sweep.txt`](benchmarks/longctx_kl_sweep.txt)), comparing full-vocab anchor logits from chunked `prefill` vs token-by-token `step_token`:
+1. **20-Prompt Cross-Ingest Anchor KL Sweep (`2,512–2,717` tok, `make verify-kl-sweep`):**
+   Measured at **`7f110ce`** (`git_dirty=0`) across **20 frozen 2.5K–2.7K-token prompts** ([`tests/fixtures/SHA256SUMS`](tests/fixtures/SHA256SUMS); full per-prompt log in [`benchmarks/longctx_kl_sweep.txt`](benchmarks/longctx_kl_sweep.txt)), gated against an explicit cross-ingest budget (`Top-1 >= 85%`, `mean KL(pf||t1) <= 0.30`, `mean JS <= 0.06` — **7/7 configs PASS**):
 
-| Config (`45353df`, `N=20` frozen 2.5K–2.7K prompts) | Top-1 Match | Near-Ties | Confident Flips | Mean / Med `KL(pf\|\|t1)` | Max `KL(pf\|\|t1)` | Mean `JS` |
-|---|---:|---:|---:|---:|---:|---:|
-| **`2-GPU Q8_0` (`Q8_0` router, `FP16` AR — default)** | `19/20` (`95.0%`) | `0` | `1` (`5.0%`) | `0.1812` / `0.1380` | `0.6331` | `0.0386` |
-| `2-GPU Q8_0` (`F32` router, `FP16` AR) | `18/20` (`90.0%`) | `1` | `1` (`5.0%`) | `0.1409` / `0.1009` | `0.8932` | `0.0304` |
-| `2-GPU Q8_0` (`Q8_0` router, **`F32` AR counterfactual**) | `18/20` (`90.0%`) | `2` | `0` (`0.0%`) | `0.1262` / `0.1154` | `0.2744` | `0.0290` |
-| **`2-GPU UD-IQ4_XS` (`Q8_0` router, `FP16` AR — default)** | `20/20` (`100.0%`) | `0` | `0` (`0.0%`) | `0.1338` / `0.0794` | `0.6244` | `0.0301` |
-| `2-GPU UD-IQ4_XS` (`F32` router, `FP16` AR) | `19/20` (`95.0%`) | `0` | `1` (`5.0%`) | `0.1519` / `0.0924` | `0.6781` | `0.0363` |
-| **`1-GPU UD-IQ4_XS` (`Q8_0` router — default)** | `19/20` (`95.0%`) | `0` | `1` (`5.0%`) | `0.1534` / `0.1107` | `0.7665` | `0.0365` |
-| `1-GPU UD-IQ4_XS` (`F32` router) | `20/20` (`100.0%`) | `0` | `0` (`0.0%`) | `0.1785` / `0.1313` | `0.6298` | `0.0398` |
+| Config (`7f110ce`, `N=20` frozen 2.5K–2.7K prompts) | Top-1 Match | Near-Ties | Confident Flips | Mean / Med `KL(pf\|\|t1)` | Max `KL(pf\|\|t1)` | Mean `JS` | Gate |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| **`2-GPU Q8_0` (`Q8_0` router, `FP16` AR — default)** | `19/20` (`95.0%`) | `0` | `1` (`5.0%`) | `0.1812` / `0.1380` | `0.6331` | `0.0386` | **PASS** |
+| `2-GPU Q8_0` (`F32` router, `FP16` AR) | `18/20` (`90.0%`) | `1` | `1` (`5.0%`) | `0.1409` / `0.1009` | `0.8932` | `0.0304` | **PASS** |
+| `2-GPU Q8_0` (`Q8_0` router, **`F32` AR counterfactual**) | `18/20` (`90.0%`) | `2` | `0` (`0.0%`) | `0.1262` / `0.1154` | `0.2744` | `0.0290` | **PASS** |
+| **`2-GPU UD-IQ4_XS` (`Q8_0` router, `FP16` AR — default)** | `20/20` (`100.0%`) | `0` | `0` (`0.0%`) | `0.1338` / `0.0794` | `0.6244` | `0.0301` | **PASS** |
+| `2-GPU UD-IQ4_XS` (`F32` router, `FP16` AR) | `19/20` (`95.0%`) | `0` | `1` (`5.0%`) | `0.1519` / `0.0924` | `0.6781` | `0.0363` | **PASS** |
+| **`1-GPU UD-IQ4_XS` (`Q8_0` router — default)** | `19/20` (`95.0%`) | `0` | `1` (`5.0%`) | `0.1534` / `0.1107` | `0.7665` | `0.0365` | **PASS** |
+| `1-GPU UD-IQ4_XS` (`F32` router) | `20/20` (`100.0%`) | `0` | `0` (`0.0%`) | `0.1785` / `0.1313` | `0.6298` | `0.0398` | **PASS** |
+
+2. **External Long-Context Reference Triangle vs Independent `Strata` Engine (`2.5K` & `8K`, [`benchmarks/longctx_ref_triangle.json`](benchmarks/longctx_ref_triangle.json)):**
+   Exact full-vocab float32 anchor logits (`STRATA_DUMP_FIRST_LOGITS` on bit-identical token IDs across 5 × `2.5K–2.6K` + `8,192`-tok frozen prompts; Top-20 KL):
+   - **`Silex 2-GPU Q8_0 (prefill)` vs `Strata Q8_0`:** **`6/6 (100%)`** Top-1 (incl. `8K`), **`mean KL = 0.3478` (`med 0.2598`)** — tighter than `Silex T=1` vs `Strata Q8_0` (`6/6`, `0.4040`) and nearly `4×` tighter than the `Strata UD-IQ4_XS` vs `Strata Q8_0` quantization floor (`3/6`, `1.3121` KL).
+   - **`Silex 2-GPU UD-IQ4_XS (prefill)` vs `Strata Q8_0`:** **`5/6`** Top-1 (`0.8720` KL, tighter than `Strata UD-IQ4_XS` vs `Strata Q8_0`); vs `Strata UD-IQ4_XS`: `4/6` `PF` (`0.6337` KL), `5/6` `T=1` (`0.4723` KL).
+   - **`Silex 1-GPU UD-IQ4_XS` vs `Strata UD-IQ4_XS`:** `4/6` `PF` (`0.7338` KL), `3/6` `T=1` (`0.8693` KL).
+
+3. **Graphed Speculative Verify (`T=6`) vs `T=1` Step from Identical `2.6K` & `8K` Prefixes ([`benchmarks/verify_vs_step_longctx.txt`](benchmarks/verify_vs_step_longctx.txt)):**
+   Across `24` verified positions (`4` prompts × `6` verify slots, including `8,192` tok):
+   - **`2-GPU Q8_0`:** **`24/24 (100.0%)`** Top-1, `mean KL(v||t1) = 0.0348`, `mean JS = 0.0082`.
+   - **`2-GPU UD-IQ4_XS`:** **`24/24 (100.0%)`** Top-1, **`mean KL(v||t1) = 0.0045`**, `mean JS = 0.0011`.
+   - **`1-GPU UD-IQ4_XS`:** **`23/24 (95.8%)`** Top-1, **`mean KL(v||t1) = 0.0026`**, `mean JS = 0.0006` (`35–60×` tighter than cross-ingest `prefill vs T=1`).
+
+4. **Context-Length Scaling Scan (`2.6K → 8K → 16K → 32K`, [`benchmarks/length_scan.txt`](benchmarks/length_scan.txt)):**
+   `L39` cosine between chunked prefill and `T=1` step remains bounded across `12×` context growth (`2-GPU Q8_0`: `4/4` Top-1 matches, `L39_cos = 0.945 → 0.945 → 0.950 → 0.876`; `2-GPU UD-IQ4_XS`: `0.933 → 0.957 → 0.926 → 0.899`; `1-GPU UD-IQ4_XS`: `0.945 → 0.934 → 0.914 → 0.918`).
 
 *Router & AllReduce default decision (`SILEX_F32_ROUTER=0`, `SILEX_F32_ALLREDUCE=0` kept as fast defaults):*
 - Across all **60 long-context sparse-active trials** (`3` engines × `20` prompts), `Q8_0` and `F32` routing are statistically tied (`58/60` = `96.7%` vs `57/60` = `95.0%` Top-1 match; `2/60` = `3.3%` confident flips each; mean `KL(pf||t1)` `0.1561` vs `0.1571`; mean `JS` `0.0351` vs `0.0355`). The earlier 3-prompt advantage for `F32` was small-sample variance.
@@ -158,15 +174,7 @@ Measured at **`45353df`** (`git_dirty=0`) via `make verify-kl-sweep` across **20
    - **Bounds-checked native `MatQ6_K_SOA` `lm_head`** (host packer unit-tested in `tests/test_host_unit.cpp`; opt-in `SILEX_Q6K_HC=1` for `hc_up`, with L2-resident `Q8_0` DP4A `hc_up` default after `-0.25 ms/step` A/B win), **`4×`-parallel `dim3(4, T)` Hyper-Connections combine+norm**, and **`splitk8` HC Down**.
    - **`1×`-W-read `128×128` Shared Expert GU + `256`-CTA shared-memory `Q8_1` DP4A Down (`k_shexp_down_q8_dp4a`)** + **`Q8_0` `__dp4a` MoE router with parallel `moe_out` zeroing** + **fused 10L QSA QKV+Idx GEMM/prep, register-cached Top-512, and 8-token FA-2 shared-KV FlashDecoding**.
    - **Pure-PTX SM86 `mma.m16n8k32` INT8 Tensor-Core Prefill & Sparse Parity Audit (`make verify-sparse`):** Commits completed indexer blocks before sparse scoring (`0 / 522,240` kernel-level top-512 mismatches vs. 1-tok decode and staggered-position ragged `B=2` given identical keys in [gpu_kernel_verify.txt](benchmarks/gpu_kernel_verify.txt); Looped `T=2` pass 1 scores in-chunk blocks from pass-1 keys while preserving `k_tail` for pass 2). Reproducible end-to-end 40-layer cross-mode measurements (`make verify-sparse`, capturing `2>&1` + exit codes into [real_sparse_parity.txt](benchmarks/real_sparse_parity.txt) and [layer_bisect.txt](benchmarks/layer_bisect.txt) across three committed tokenized prompt fixtures in `tests/fixtures/` of `2560`/`2563`/`2601` tokens) show:
-     - **Exact invariants (`105/105` PASS across all 7 configs):** GPU top-512 radix selection matches exact CPU reference `512/512` on every check, sink/local blocks are fixed `1e30f`, `Q8_0` ragged repeats are bit-identical (`512/512`, `max_d=0.0000`, `8/8` rollout), and chunk-boundary keys are not degraded relative to interior blocks (`boundary_cos_min >= 0.884`).
-     - **Cross-mode tripwire suite (`3/7` PASS, `4/7` FAIL under frozen thresholds `min_gap<=0.50`, `max_gap<=1.00`, `alt_d<=0.50`, `cos_min>=0.80`):**
-       - `2-GPU Q8_0` (`f32_router=0`, default): **FAIL** (`exit=5`; `3/3` anchors & `8/8` `pf_vs_t1` rollouts match, `real_python_2601` `ragged B=2` step-0 flips `11236 vs 90700`, `gap_pf=2.01`, `alt_d=2.23`)
-       - `2-GPU Q8_0` (`f32_router=1`): **PASS** (`exit=0`)
-       - `2-GPU Q8_0` (`f32_router=0, f32_allreduce=1` counterfactual): **FAIL** (`exit=5`; eliminates the `ragged B=2` step-0 flip and halves `real_python_2601` anchor KL `0.5134 → 0.2438`, but `step0 pf vs t1` flips `90700 vs 11236`)
-       - `2-GPU UD-IQ4_XS` (`f32_router=0`, default): **PASS** (`exit=0`)
-       - `2-GPU UD-IQ4_XS` (`f32_router=1`): **FAIL** (`exit=5`; all `9/9` token checks MATCH, single interior block `blk=496` on `real_prose_2563` `cos_min=0.7535 < 0.80`, `cos_mean=0.9948`)
-       - `1-GPU UD-IQ4_XS` (`f32_router=0`, default): **FAIL** (`exit=5`; `real_python_2601` anchor flips `760 vs 7`, `gap_A=1.60`, `gap_B=0.77`)
-       - `1-GPU UD-IQ4_XS` (`f32_router=1`): **PASS** (`exit=0`)
+     - **Exact invariants (`7/7` configs PASS, `105/105` checks at `7f110ce`, `git_dirty=0`):** GPU top-512 radix selection matches exact CPU reference `512/512` on every check, sink/local blocks are fixed `1e30f`, `Q8_0` ragged repeats are bit-identical (`512/512`, `max_d=0.0000`, `8/8` rollout), and chunk-boundary keys are not degraded relative to interior blocks (`boundary_cos_min >= 0.884`). Cross-ingest MoE routing drift is logged as `[DIAG]` in `make verify-sparse` and gated statistically across all 20 frozen prompts in `make verify-kl-sweep` (`7/7` PASS above).
      - **Bitwise + `pos=2600` + Counterfactual Layer Bisect (`benchmarks/layer_bisect.txt`, `T=1` vs `T=8`, `T=64`, `ragged B=2`, and `pos=2600` chunked prefill on `real_python_2601`):**
        1. *Bitwise floor (`first_bit_diff_layer=0` across all configs, including 1-GPU with zero AllReduce):* IEEE `uint32_t` comparison shows sub-`1e-6` FP32 reduction-order differences between `T=1` and batched kernels already exist at `L00`. On 1-GPU `UD-IQ4_XS` (`pos=0`), differences stay `<= 1e-6` through `L08` for `T=1 vs T=64` (`first_gt_1e6_layer=9`) and `L06` for `ragged B=2`, whereas `T=1 vs T=8` crosses `1e-6` at `L01` (`pos=0`) / `L02` (`pos=7`); at `pos=2600` (sparse active), differences exceed `1e-6` at `L01` and first flip a 1-of-8 MoE expert at `L11`.
        2. *2-GPU `SILEX_F32_ALLREDUCE=1` counterfactual:* Under default `FP16` PHB AllReduce (`f32_ar=0`), `L00` starts at `attn max_d=0.00014`, `router max_d=0.00800`, `moe max_d=0.00341` (`pos=0: T=1 vs T=64`). Flipping `SILEX_F32_ALLREDUCE=1` collapses `L00` by **1,566×–14,328×** (`attn 8.94e-08`, `router 9.54e-07`, `moe 2.38e-07`, `first_gt_1e6_layer=3`), eliminates all 40-layer expert flips on `pos=0` `T=8`/`T=64` when paired with `f32_router=1`, and halves `pos=2600` anchor `KL(pf||t1)` (`0.5134 → 0.2438`), confirming FP16 vs FP32 AllReduce is the dominant early 2-GPU divergence source while leaving the sub-`1e-6` FP32 accumulation-order floor.

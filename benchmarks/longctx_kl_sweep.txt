@@ -1,15 +1,15 @@
 # Silex 20-Prompt Long-Context Cross-Ingest Anchor KL Sweep (2.5K-2.7K tok)
-# UTC: 2026-12-11T02:55:16Z
+# UTC: 2026-12-11T05:39:06Z
 # Prompts: 20
 
 ########################################################################
 # SWEEP: 2gpu_Q8_0_f32_router=0_f32_ar=0
 ########################################################################
 [silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
-[silex] Loaded Q8_0 SOA TP=2/EP=2 (116/140 experts, 0 shared [116..116)) in 45.19 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
+[silex] Loaded Q8_0 SOA TP=2/EP=2 (116/140 experts, 0 shared [116..116)) in 19.99 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
 [silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
 ========================================================================
-[KL-SWEEP-HEADER] engine=2gpu quant=Q8_0 git_commit=unknown git_dirty=0 utc=2026-12-11T02:56:02Z
+[KL-SWEEP-HEADER] engine=2gpu quant=Q8_0 git_commit=7f110ce git_dirty=0 utc=2026-12-11T05:39:27Z
 [KL-SWEEP-HEADER] chunk_size=256 moe_hw16=1 f32_router=0 f32_allreduce=0 prompts=20
 ========================================================================
 [KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.2786 gap_t1=0.8303 alt_min=0.0000 | KL_pf_t1=0.072598 KL_t1_pf=0.089129 JS=0.019136 max_d=3.7620
@@ -39,16 +39,17 @@
 [KL-STAT] KL(t1||pf)   | mean=0.169139 median=0.123043 p95=0.328145 max=0.715115
 [KL-STAT] JS(pf,t1)    | mean=0.038551 median=0.027175 p95=0.091983 max=0.128916
 [KL-STAT] max_d_logit  | mean=4.364914 median=4.098967 p95=5.726792 max=7.477310
+[KL-GATE] budget(top1>=85%, mean_KL<=0.30, mean_JS<=0.06) -> PASS
 [EXIT=0] 2gpu_Q8_0_f32_router=0_f32_ar=0
 
 ########################################################################
 # SWEEP: 2gpu_Q8_0_f32_router=1_f32_ar=0
 ########################################################################
 [silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
-[silex] Loaded Q8_0 SOA TP=2/EP=2 (116/140 experts, 0 shared [116..116)) in 10.12 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
+[silex] Loaded Q8_0 SOA TP=2/EP=2 (116/140 experts, 0 shared [116..116)) in 24.91 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
 [silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
 ========================================================================
-[KL-SWEEP-HEADER] engine=2gpu quant=Q8_0 git_commit=unknown git_dirty=0 utc=2026-12-11T03:01:43Z
+[KL-SWEEP-HEADER] engine=2gpu quant=Q8_0 git_commit=7f110ce git_dirty=0 utc=2026-12-11T05:45:25Z
 [KL-SWEEP-HEADER] chunk_size=256 moe_hw16=1 f32_router=1 f32_allreduce=0 prompts=20
 ========================================================================
 [KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.6748 gap_t1=1.8537 alt_min=0.0000 | KL_pf_t1=0.087583 KL_t1_pf=0.075669 JS=0.019384 max_d=3.0726
@@ -78,16 +79,17 @@
 [KL-STAT] KL(t1||pf)   | mean=0.125896 median=0.078581 p95=0.292999 max=0.778411
 [KL-STAT] JS(pf,t1)    | mean=0.030385 median=0.019797 p95=0.063581 max=0.187559
 [KL-STAT] max_d_logit  | mean=3.848793 median=3.859240 p95=5.007505 max=6.232610
+[KL-GATE] budget(top1>=85%, mean_KL<=0.30, mean_JS<=0.06) -> PASS
 [EXIT=0] 2gpu_Q8_0_f32_router=1_f32_ar=0
 
 ########################################################################
 # SWEEP: 2gpu_Q8_0_f32_router=0_f32_ar=1
 ########################################################################
 [silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
-[silex] Loaded Q8_0 SOA TP=2/EP=2 (116/140 experts, 0 shared [116..116)) in 10.15 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
+[silex] Loaded Q8_0 SOA TP=2/EP=2 (116/140 experts, 0 shared [116..116)) in 25.83 s | GPU0=15.93/19.25 GiB clean, GPU1=18.92/22.56 GiB clean
 [silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
 ========================================================================
-[KL-SWEEP-HEADER] engine=2gpu quant=Q8_0 git_commit=unknown git_dirty=0 utc=2026-12-11T03:07:30Z
+[KL-SWEEP-HEADER] engine=2gpu quant=Q8_0 git_commit=7f110ce git_dirty=0 utc=2026-12-11T05:51:34Z
 [KL-SWEEP-HEADER] chunk_size=128 moe_hw16=1 f32_router=0 f32_allreduce=1 prompts=20
 ========================================================================
 [KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.9635 gap_t1=0.8303 alt_min=0.0000 | KL_pf_t1=0.050043 KL_t1_pf=0.054064 JS=0.012088 max_d=3.7247
@@ -117,16 +119,17 @@
 [KL-STAT] KL(t1||pf)   | mean=0.128213 median=0.111466 p95=0.266573 max=0.324373
 [KL-STAT] JS(pf,t1)    | mean=0.028964 median=0.026083 p95=0.058118 max=0.062853
 [KL-STAT] max_d_logit  | mean=3.960072 median=3.929914 p95=5.099320 max=6.207957
+[KL-GATE] budget(top1>=85%, mean_KL<=0.30, mean_JS<=0.06) -> PASS
 [EXIT=0] 2gpu_Q8_0_f32_router=0_f32_ar=1
 
 ########################################################################
 # SWEEP: 2gpu_UD-IQ4_XS_f32_router=0
 ########################################################################
 [silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
-[silex] Loaded UD-IQ4_XS SOA TP=2/EP=2 (172/224 experts, 140 shared [32..172)) in 104.61 s | GPU0=13.20/19.25 GiB clean, GPU1=16.76/22.56 GiB clean
+[silex] Loaded UD-IQ4_XS SOA TP=2/EP=2 (172/224 experts, 140 shared [32..172)) in 47.40 s | GPU0=13.20/19.25 GiB clean, GPU1=16.76/22.56 GiB clean
 [silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
 ========================================================================
-[KL-SWEEP-HEADER] engine=2gpu quant=UD-IQ4_XS git_commit=unknown git_dirty=0 utc=2026-12-11T03:15:01Z
+[KL-SWEEP-HEADER] engine=2gpu quant=UD-IQ4_XS git_commit=7f110ce git_dirty=0 utc=2026-12-11T05:58:15Z
 [KL-SWEEP-HEADER] chunk_size=256 moe_hw16=1 f32_router=0 f32_allreduce=0 prompts=20
 ========================================================================
 [KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.0982 gap_t1=1.8023 alt_min=0.0000 | KL_pf_t1=0.060728 KL_t1_pf=0.054305 JS=0.014140 max_d=2.4241
@@ -156,16 +159,17 @@
 [KL-STAT] KL(t1||pf)   | mean=0.142650 median=0.069589 p95=0.341274 max=0.398209
 [KL-STAT] JS(pf,t1)    | mean=0.030063 median=0.017132 p95=0.073146 max=0.094019
 [KL-STAT] max_d_logit  | mean=4.114635 median=3.800903 p95=5.466807 max=6.417283
+[KL-GATE] budget(top1>=85%, mean_KL<=0.30, mean_JS<=0.06) -> PASS
 [EXIT=0] 2gpu_UD-IQ4_XS_f32_router=0
 
 ########################################################################
 # SWEEP: 2gpu_UD-IQ4_XS_f32_router=1
 ########################################################################
 [silex] GPU0 VRAM guard: quarantined 41 bad 64 MiB slabs (2.56 GiB); 19.25 GiB clean
-[silex] Loaded UD-IQ4_XS SOA TP=2/EP=2 (172/224 experts, 140 shared [32..172)) in 37.54 s | GPU0=13.20/19.25 GiB clean, GPU1=16.76/22.56 GiB clean
+[silex] Loaded UD-IQ4_XS SOA TP=2/EP=2 (172/224 experts, 140 shared [32..172)) in 48.72 s | GPU0=13.20/19.25 GiB clean, GPU1=16.76/22.56 GiB clean
 [silex] Captured per-GPU CUDA Graphs (T=1 + T=2..8/16 verify + T=256 TC prefill + commit[1..8], 40L)
 ========================================================================
-[KL-SWEEP-HEADER] engine=2gpu quant=UD-IQ4_XS git_commit=unknown git_dirty=0 utc=2026-12-11T03:20:50Z
+[KL-SWEEP-HEADER] engine=2gpu quant=UD-IQ4_XS git_commit=7f110ce git_dirty=0 utc=2026-12-11T06:04:17Z
 [KL-SWEEP-HEADER] chunk_size=256 moe_hw16=1 f32_router=1 f32_allreduce=0 prompts=20
 ========================================================================
 [KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.0836 gap_t1=1.1400 alt_min=0.0000 | KL_pf_t1=0.036348 KL_t1_pf=0.033442 JS=0.008340 max_d=3.2719
@@ -186,24 +190,25 @@
 [KL-ROW] kl_16_pytests_2535     len=2535 | tok=   760 vs   1919 (FLIP    ) | gap_pf=1.9201 gap_t1=0.2488 alt_min=0.2488 | KL_pf_t1=0.551493 KL_t1_pf=0.723703 JS=0.139540 max_d=7.4321
 [KL-ROW] kl_17_json_2591        len=2591 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.0391 gap_t1=2.0522 alt_min=0.0000 | KL_pf_t1=0.048812 KL_t1_pf=0.044477 JS=0.011255 max_d=3.1384
 [KL-ROW] real_cpp_2560          len=2560 | tok=   760 vs    760 (MATCH   ) | gap_pf=2.4306 gap_t1=1.4085 alt_min=0.0000 | KL_pf_t1=0.197557 KL_t1_pf=0.268681 JS=0.052073 max_d=4.1199
-[KL-ROW] real_prose_2563        len=2563 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.3814 gap_t1=0.1090 alt_min=0.0000 | KL_pf_t1=0.366199 KL_t1_pf=0.423501 JS=0.090252 max_d=3.9230
+[KL-ROW] real_prose_2563        len=2563 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.4395 gap_t1=0.1090 alt_min=0.0000 | KL_pf_t1=0.385535 KL_t1_pf=0.465361 JS=0.096061 max_d=4.0491
 [KL-ROW] real_python_2601       len=2601 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.4219 gap_t1=0.9322 alt_min=0.0000 | KL_pf_t1=0.678066 KL_t1_pf=0.769083 JS=0.153440 max_d=5.1813
 
 === KL SWEEP SUMMARY (2gpu / UD-IQ4_XS, f32_router=1, f32_allreduce=0, N=20) ===
 [KL-STAT] Top-1 match  | 19/20 (95.0%) | near_ties=0 | confident_flips=1 (5.0%)
-[KL-STAT] KL(pf||t1)   | mean=0.151850 median=0.092396 p95=0.551493 max=0.678066
-[KL-STAT] KL(t1||pf)   | mean=0.175240 median=0.108464 p95=0.723703 max=0.769083
-[KL-STAT] JS(pf,t1)    | mean=0.036250 median=0.024697 p95=0.139540 max=0.153440
-[KL-STAT] max_d_logit  | mean=4.017876 median=3.923042 p95=5.539201 max=7.432069
+[KL-STAT] KL(pf||t1)   | mean=0.152817 median=0.092396 p95=0.551493 max=0.678066
+[KL-STAT] KL(t1||pf)   | mean=0.177333 median=0.108464 p95=0.723703 max=0.769083
+[KL-STAT] JS(pf,t1)    | mean=0.036541 median=0.024697 p95=0.139540 max=0.153440
+[KL-STAT] max_d_logit  | mean=4.024176 median=4.049056 p95=5.539201 max=7.432069
+[KL-GATE] budget(top1>=85%, mean_KL<=0.30, mean_JS<=0.06) -> PASS
 [EXIT=0] 2gpu_UD-IQ4_XS_f32_router=1
 
 ########################################################################
 # SWEEP: 1gpu_UD-IQ4_XS_f32_router=0
 ########################################################################
-[silex-1gpu] Loaded UD-IQ4_XS EP=1/TP=1 on GPU1 in 14.07 s | weights=19.79 GiB, free=3.28 GiB | q6k_lm=1 q6k_hc=0
+[silex-1gpu] Loaded UD-IQ4_XS EP=1/TP=1 on GPU1 in 17.77 s | weights=19.79 GiB, free=3.28 GiB | q6k_lm=1 q6k_hc=0
 [silex-1gpu] Captured CUDA Graphs on GPU1 (T=1 + T=2..8 greedy/stoch + T=16 verify + commit[1..8], 40L, ZERO AllReduce!)
 ========================================================================
-[KL-SWEEP-HEADER] engine=1gpu quant=UD-IQ4_XS git_commit=unknown git_dirty=0 utc=2026-12-11T03:26:18Z
+[KL-SWEEP-HEADER] engine=1gpu quant=UD-IQ4_XS git_commit=7f110ce git_dirty=0 utc=2026-12-11T06:09:51Z
 [KL-SWEEP-HEADER] chunk_size=64 moe_hw16=1 f32_router=0 f32_allreduce=0 prompts=20
 ========================================================================
 [KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.2852 gap_t1=0.4351 alt_min=0.0000 | KL_pf_t1=0.086414 KL_t1_pf=0.096852 JS=0.019310 max_d=5.0663
@@ -224,24 +229,25 @@
 [KL-ROW] kl_16_pytests_2535     len=2535 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.3630 gap_t1=0.3575 alt_min=0.0000 | KL_pf_t1=0.204453 KL_t1_pf=0.176649 JS=0.044522 max_d=4.9539
 [KL-ROW] kl_17_json_2591        len=2591 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.4655 gap_t1=1.6927 alt_min=0.0000 | KL_pf_t1=0.077408 KL_t1_pf=0.074988 JS=0.018385 max_d=2.9233
 [KL-ROW] real_cpp_2560          len=2560 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.6416 gap_t1=2.2337 alt_min=0.0000 | KL_pf_t1=0.124497 KL_t1_pf=0.142822 JS=0.030623 max_d=5.0952
-[KL-ROW] real_prose_2563        len=2563 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.2713 gap_t1=0.9108 alt_min=0.0000 | KL_pf_t1=0.392987 KL_t1_pf=0.228769 JS=0.063992 max_d=4.7735
+[KL-ROW] real_prose_2563        len=2563 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.2501 gap_t1=0.9108 alt_min=0.0000 | KL_pf_t1=0.359827 KL_t1_pf=0.217079 JS=0.059700 max_d=4.5993
 [KL-ROW] real_python_2601       len=2601 | tok=   760 vs      7 (FLIP    ) | gap_pf=1.6011 gap_t1=0.7707 alt_min=0.7707 | KL_pf_t1=0.766480 KL_t1_pf=1.606196 JS=0.200323 max_d=4.8574
 
 === KL SWEEP SUMMARY (1gpu / UD-IQ4_XS, f32_router=0, f32_allreduce=0, N=20) ===
 [KL-STAT] Top-1 match  | 19/20 (95.0%) | near_ties=0 | confident_flips=1 (5.0%)
-[KL-STAT] KL(pf||t1)   | mean=0.153367 median=0.110702 p95=0.392987 max=0.766480
-[KL-STAT] KL(t1||pf)   | mean=0.209036 median=0.103624 p95=0.369232 max=1.606196
-[KL-STAT] JS(pf,t1)    | mean=0.036538 median=0.024685 p95=0.063992 max=0.200323
-[KL-STAT] max_d_logit  | mean=4.131679 median=4.157727 p95=5.241062 max=6.137789
+[KL-STAT] KL(pf||t1)   | mean=0.151709 median=0.110702 p95=0.359827 max=0.766480
+[KL-STAT] KL(t1||pf)   | mean=0.208451 median=0.103624 p95=0.369232 max=1.606196
+[KL-STAT] JS(pf,t1)    | mean=0.036324 median=0.024685 p95=0.059700 max=0.200323
+[KL-STAT] max_d_logit  | mean=4.122967 median=4.157727 p95=5.241062 max=6.137789
+[KL-GATE] budget(top1>=85%, mean_KL<=0.30, mean_JS<=0.06) -> PASS
 [EXIT=0] 1gpu_UD-IQ4_XS_f32_router=0
 
 ########################################################################
 # SWEEP: 1gpu_UD-IQ4_XS_f32_router=1
 ########################################################################
-[silex-1gpu] Loaded UD-IQ4_XS EP=1/TP=1 on GPU1 in 14.03 s | weights=19.79 GiB, free=3.28 GiB | q6k_lm=1 q6k_hc=0
+[silex-1gpu] Loaded UD-IQ4_XS EP=1/TP=1 on GPU1 in 15.81 s | weights=19.79 GiB, free=3.28 GiB | q6k_lm=1 q6k_hc=0
 [silex-1gpu] Captured CUDA Graphs on GPU1 (T=1 + T=2..8 greedy/stoch + T=16 verify + commit[1..8], 40L, ZERO AllReduce!)
 ========================================================================
-[KL-SWEEP-HEADER] engine=1gpu quant=UD-IQ4_XS git_commit=unknown git_dirty=0 utc=2026-12-11T03:32:29Z
+[KL-SWEEP-HEADER] engine=1gpu quant=UD-IQ4_XS git_commit=7f110ce git_dirty=0 utc=2026-12-11T06:16:04Z
 [KL-SWEEP-HEADER] chunk_size=64 moe_hw16=1 f32_router=1 f32_allreduce=0 prompts=20
 ========================================================================
 [KL-ROW] kl_01_pcie_2512        len=2512 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.9718 gap_t1=0.5421 alt_min=0.0000 | KL_pf_t1=0.105181 KL_t1_pf=0.126549 JS=0.026832 max_d=4.3485
@@ -262,13 +268,14 @@
 [KL-ROW] kl_16_pytests_2535     len=2535 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.4378 gap_t1=1.7162 alt_min=0.0000 | KL_pf_t1=0.403404 KL_t1_pf=0.299004 JS=0.079543 max_d=4.2221
 [KL-ROW] kl_17_json_2591        len=2591 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.1778 gap_t1=1.9246 alt_min=0.0000 | KL_pf_t1=0.077315 KL_t1_pf=0.067254 JS=0.017650 max_d=2.1344
 [KL-ROW] real_cpp_2560          len=2560 | tok=   760 vs    760 (MATCH   ) | gap_pf=1.1840 gap_t1=2.3868 alt_min=0.0000 | KL_pf_t1=0.242276 KL_t1_pf=0.205297 JS=0.052954 max_d=2.8804
-[KL-ROW] real_prose_2563        len=2563 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.2811 gap_t1=1.3037 alt_min=0.0000 | KL_pf_t1=0.248991 KL_t1_pf=0.170896 JS=0.045864 max_d=4.8095
+[KL-ROW] real_prose_2563        len=2563 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.5891 gap_t1=1.3037 alt_min=0.0000 | KL_pf_t1=0.194160 KL_t1_pf=0.163597 JS=0.040774 max_d=5.1560
 [KL-ROW] real_python_2601       len=2601 | tok=   760 vs    760 (MATCH   ) | gap_pf=0.4133 gap_t1=0.3726 alt_min=0.0000 | KL_pf_t1=0.629806 KL_t1_pf=1.061683 JS=0.146009 max_d=5.6733
 
 === KL SWEEP SUMMARY (1gpu / UD-IQ4_XS, f32_router=1, f32_allreduce=0, N=20) ===
 [KL-STAT] Top-1 match  | 20/20 (100.0%) | near_ties=0 | confident_flips=0 (0.0%)
-[KL-STAT] KL(pf||t1)   | mean=0.178519 median=0.131344 p95=0.537444 max=0.629806
-[KL-STAT] KL(t1||pf)   | mean=0.194668 median=0.126549 p95=0.749527 max=1.061683
-[KL-STAT] JS(pf,t1)    | mean=0.039765 median=0.029789 p95=0.141479 max=0.146009
-[KL-STAT] max_d_logit  | mean=4.102860 median=4.222126 p95=5.400713 max=5.673331
+[KL-STAT] KL(pf||t1)   | mean=0.175777 median=0.131344 p95=0.537444 max=0.629806
+[KL-STAT] KL(t1||pf)   | mean=0.194303 median=0.126549 p95=0.749527 max=1.061683
+[KL-STAT] JS(pf,t1)    | mean=0.039511 median=0.029789 p95=0.141479 max=0.146009
+[KL-STAT] max_d_logit  | mean=4.120181 median=4.222126 p95=5.400713 max=5.673331
+[KL-GATE] budget(top1>=85%, mean_KL<=0.30, mean_JS<=0.06) -> PASS
 [EXIT=0] 1gpu_UD-IQ4_XS_f32_router=1
