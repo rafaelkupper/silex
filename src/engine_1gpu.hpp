@@ -136,7 +136,7 @@ struct Qwen4Model1GPU {
     void lookup_ple_embd(int32_t tok_cur, int32_t tok_prev1, int32_t tok_prev2, float* out_f32) const;
 };
 
-static constexpr int kMaxChunkT1GPU = 512;
+static constexpr int kMaxChunkT1GPU = 2048;
 
 struct alignas(16) Batch1GPUPacket {
     int32_t pos;
@@ -333,8 +333,13 @@ private:
     float*   b_ple_gated_    = nullptr;
     float*   b_ple_normed_   = nullptr;
 
-    float*   b_gdn_in_[30]   = {}; // [0]: [64, 12352], [1..29]: [16, 12352]
-    float*   b_gdn_qkv_[30]  = {}; // [0]: [64, 8192],  [1..29]: [16, 8192]
+    float*   b_stage_pool_   = nullptr; // Aliased stage scratch for PLE / GDN-pf / QSA / MoE (~288 MiB @ T=2048!)
+    float*   b_gdn_in_pf_    = nullptr; // alias inside b_stage_pool_
+    float*   b_gdn_qkv_pf_   = nullptr; // alias inside b_stage_pool_
+    float*   b_idx_k_save_pf_= nullptr; // alias inside b_stage_pool_
+
+    float*   b_gdn_in_[30]   = {}; // [0..29]: [kMaxVerifyT, 12352]
+    float*   b_gdn_qkv_[30]  = {}; // [0..29]: [kMaxVerifyT, 8192]
     float*   b_gdn_rec_      = nullptr; // [64, 4096]
     int8_t*  b_attn_in_qs_   = nullptr; // [64, 4096]
     float*   b_attn_in_d_    = nullptr; // [64, 128]
@@ -362,6 +367,10 @@ private:
     int32_t* b_moe_uniq_e_   = nullptr; // [256]
     int32_t* b_moe_uniq_off_ = nullptr; // [257]
     int32_t* b_moe_n_uniq_   = nullptr; // [1]
+    int32_t* b_moe_tile_e_   = nullptr; // [512] parallel 64-tok tiles (zero MoE stragglers!)
+    int32_t* b_moe_tile_p0_  = nullptr; // [512]
+    int32_t* b_moe_tile_nt_  = nullptr; // [512]
+    int32_t* b_moe_n_tiles_  = nullptr; // [1]
     int32_t* b_moe_pair_tok_ = nullptr; // [512]
     int32_t* b_moe_s2p_      = nullptr; // [512]
     float*   b_moe_pair_hid_ = nullptr; // [512, 512]

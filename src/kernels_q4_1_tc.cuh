@@ -666,12 +666,26 @@ static __global__ __launch_bounds__(128, 4) void k_gemm_q4_1_tc_prefill(
     const int t0     = sub * 2 + 0;
     const int t1     = sub * 2 + 1;
 
-    const int tile_m = blockIdx.x * 4 + wid;
+    // L2-friendly CTA swizzle: iterate T-blocks inside groups of 8 M-blocks so
+    // each 512-row Q4_1 weight slab stays hot in L2 across all T/64 token tiles!
+    constexpr int GROUP_M = 8;
+    const int num_m   = gridDim.x;
+    const int num_n   = gridDim.y;
+    const int lin     = blockIdx.y * num_m + blockIdx.x;
+    const int grp_sz  = GROUP_M * num_n;
+    const int grp_id  = lin / grp_sz;
+    const int rem     = lin - grp_id * grp_sz;
+    const int first_m = grp_id * GROUP_M;
+    const int gm      = min(GROUP_M, num_m - first_m);
+    const int m_blk   = first_m + (rem % gm);
+    const int n_blk   = rem / gm;
+
+    const int tile_m = m_blk * 4 + wid;
     const int row0   = tile_m * 16;
     const bool valid_m = (row0 < N);
-    const int tok0   = blockIdx.y * 64;
+    const int tok0   = n_blk * 64;
 
-    __shared__ __align__(16) int8_t s_B[2][64][32]; // 4 KB
+    __shared__ __align__(16) int8_t s_B[2][64][48]; // 6 KB (stride 48B -> 0 bank conflicts!)
     __shared__ float s_Bd[2][64];                   // 512 B
     __shared__ float s_Bs[2][64];                   // 512 B
 
@@ -710,7 +724,7 @@ static __global__ __launch_bounds__(128, 4) void k_gemm_q4_1_tc_prefill(
         __syncthreads();
 
         if (valid_m) {
-            const uint4 p = __ldcs(wp + size_t(bp) * 32);
+            const uint4 p = __ldg(wp + size_t(bp) * 32);
             #pragma unroll
             for (int u = 0; u < 2; ++u) {
                 const int b = b0_idx + u;

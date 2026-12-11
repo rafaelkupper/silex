@@ -32,8 +32,8 @@ namespace q4 {
 //  - Split-phase API (push_async + wait_add) allows overlapping the PCIe transfer with
 //    local GPU compute (e.g. moe_shared_exp) on compute_stream!
 struct PhbAllReduce2 {
-    static constexpr int kSlots = 128; // > 80 allreduces/step (40 attn + 40 MoE): zero slot reuse within a forward pass!
-    static constexpr int kMaxElems = 512 * 2048; // up to T=512 prefill chunks x 2048 hidden (2 MB FP16/slot in host RAM)
+    static constexpr int kSlots = 16; // Power-of-2 ring (>2x ABA-safe; 256 MiB pinned host RAM @ T=2048!)
+    static constexpr int kMaxElems = 2048 * 2048; // up to T=2048 prefill chunks x 2048 hidden (8 MB FP16/slot in host RAM)
 
     // Pinned host-mapped memory visible to both GPUs (NUMA 0 PHB)
     // Layout: buf[slot][gpu][elem]

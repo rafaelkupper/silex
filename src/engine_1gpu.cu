@@ -490,73 +490,87 @@ bool Qwen4Engine1GPU::init(Qwen4Model1GPU* model, int max_seq, bool use_graphs, 
         for (int sid = 1; sid < max_slots_; ++sid) {
             alloc_dev(&slot_idx_tail_[sid][q], 4 * 128);
         }
-        size_t cap = (q == 0) ? kMaxChunkT : kMaxVerifyT;
-        alloc_dev(&b_idx_k_save_[q], cap * 128);
+        alloc_dev(&b_idx_k_save_[q], size_t(kMaxVerifyT) * 128);
     }
-    alloc_dev(&b_idx_qk_out_,     size_t(kMaxChunkT) * Qwen4Config::kQsaIdxQK);
     alloc_dev(&b_idx_q_qs_,       size_t(kMaxChunkT) * 4 * 128);
     alloc_dev(&b_idx_q_d_,        size_t(kMaxChunkT) * 4 * 4);
     alloc_dev(&b_idx_scores_,     size_t(64) * max_idx_blocks_);
     alloc_dev(&b_idx_sel_blocks_, size_t(kMaxChunkT) * kIdxTopBlocks);
 
-    alloc_dev(&b_res_hc_,    kMaxChunkT * 8192);
-    alloc_dev(&b_hc_xn_,     kMaxChunkT * 8192);
-    alloc_dev(&b_hc_xn_qs_,  kMaxChunkT * 8192);
-    alloc_dev(&b_hc_xn_d_,   kMaxChunkT * 256);
-    alloc_dev(&b_hc_lo_inj_, kMaxChunkT * 260);
-    alloc_dev(&b_cur_,       kMaxChunkT * 2048);
-    alloc_dev(&b_cur_qs_,    kMaxChunkT * 2048);
-    alloc_dev(&b_cur_d_,     kMaxChunkT * 64);
-    alloc_dev(&b_cur_s_,     kMaxChunkT * 64);
-    alloc_dev(&b_attn_out_,  kMaxChunkT * 2048);
+    alloc_dev(&b_res_hc_,    size_t(kMaxChunkT) * 8192);
+    alloc_dev(&b_hc_xn_,     size_t(kMaxChunkT) * 8192);
+    alloc_dev(&b_hc_xn_qs_,  size_t(kMaxChunkT) * 8192);
+    alloc_dev(&b_hc_xn_d_,   size_t(kMaxChunkT) * 256);
+    alloc_dev(&b_hc_lo_inj_, size_t(kMaxChunkT) * 260);
+    alloc_dev(&b_cur_,       size_t(kMaxChunkT) * 2048);
+    alloc_dev(&b_cur_qs_,    size_t(kMaxChunkT) * 2048);
+    alloc_dev(&b_cur_d_,     size_t(kMaxChunkT) * 64);
+    alloc_dev(&b_cur_s_,     size_t(kMaxChunkT) * 64);
+    alloc_dev(&b_attn_out_,  size_t(kMaxChunkT) * 2048);
 
-    alloc_dev(&b_ple_emb_qs_, kMaxChunkT * 2048);
-    alloc_dev(&b_ple_emb_d_,  kMaxChunkT * 64);
-    alloc_dev(&b_ple_kv_out_, kMaxChunkT * 10240);
-    alloc_dev(&b_ple_kn_,     kMaxChunkT * 8192);
-    alloc_dev(&b_ple_qn_,     kMaxChunkT * 8192);
-    alloc_dev(&b_ple_gated_,  kMaxChunkT * 8192);
-    alloc_dev(&b_ple_normed_, kMaxChunkT * 8192);
+    alloc_dev(&b_ple_emb_qs_, size_t(kMaxChunkT) * 2048);
+    alloc_dev(&b_ple_emb_d_,  size_t(kMaxChunkT) * 64);
+    alloc_dev(&b_ple_normed_, size_t(kMaxVerifyT) * 8192); // verify-only persistence for commit_batch
 
+    // Single aliased stage pool for mutually-exclusive PLE / GDN-prefill / QSA / MoE scratch (~288 MiB @ T=2048)
+    alloc_dev(&b_stage_pool_, size_t(kMaxChunkT) * 36864);
+    const size_t Tcap = size_t(kMaxChunkT);
+
+    // Stage A: Layer-1 PLE (+ b_ple_kn_ used as HC_Up gate scratch before GDN/QSA/MoE)
+    b_ple_kv_out_ = b_stage_pool_ + 0;
+    b_ple_kn_     = b_stage_pool_ + Tcap * 10240;
+    b_ple_qn_     = b_stage_pool_ + Tcap * 18432;
+    b_ple_gated_  = b_stage_pool_ + Tcap * 26624;
+
+    // Stage B: GDN prefill (commit_immediately==true) + tiny per-layer verify buffers
     for (int g = 0; g < 30; ++g) {
-        size_t cap = (g == 0) ? kMaxChunkT : kMaxVerifyT;
-        alloc_dev(&b_gdn_in_[g],  cap * 12352);
-        alloc_dev(&b_gdn_qkv_[g], cap * 8192);
+        alloc_dev(&b_gdn_in_[g],  size_t(kMaxVerifyT) * 12352);
+        alloc_dev(&b_gdn_qkv_[g], size_t(kMaxVerifyT) * 8192);
     }
-    alloc_dev(&b_gdn_rec_,    kMaxChunkT * 4096);
-    alloc_dev(&b_attn_in_qs_, kMaxChunkT * 4096);
-    alloc_dev(&b_attn_in_d_,  kMaxChunkT * 128);
-    alloc_dev(&b_attn_in_s_,  kMaxChunkT * 128);
+    b_gdn_in_pf_  = b_stage_pool_ + 0;
+    b_gdn_qkv_pf_ = b_stage_pool_ + Tcap * 12352;
+    b_gdn_rec_    = b_stage_pool_ + Tcap * 20544;
+    alloc_dev(&b_attn_in_qs_, size_t(kMaxChunkT) * 4096);
+    alloc_dev(&b_attn_in_d_,  size_t(kMaxChunkT) * 128);
+    alloc_dev(&b_attn_in_s_,  size_t(kMaxChunkT) * 128);
 
-    alloc_dev(&b_qsa_qkv_,       kMaxChunkT * 9856);
-    alloc_dev(&b_qsa_q_,         kMaxChunkT * 4096);
-    alloc_dev(&b_qsa_gate_,      kMaxChunkT * 4096);
-    const size_t qsa_split_cap = std::max(size_t(kMaxVerifyT) * kQsaSplitK, size_t(kMaxChunkT) * 4);
+    // Stage C: QSA + Indexer (T>=64 uses fused SPLIT_K=1, so split buffers only need kMaxVerifyT!)
+    b_qsa_qkv_       = b_stage_pool_ + 0;
+    b_qsa_q_         = b_stage_pool_ + Tcap * 9856;
+    b_qsa_gate_      = b_stage_pool_ + Tcap * 13952;
+    b_idx_qk_out_    = b_stage_pool_ + Tcap * 18048;
+    b_idx_k_save_pf_ = b_stage_pool_ + Tcap * 18688;
+    const size_t qsa_split_cap = std::max(size_t(kMaxVerifyT) * kQsaSplitK, size_t(64) * 16);
     alloc_dev(&b_qsa_split_acc_, qsa_split_cap * 16 * 256);
     alloc_dev(&b_qsa_split_m_,   qsa_split_cap * 16);
     alloc_dev(&b_qsa_split_l_,   qsa_split_cap * 16);
 
-    alloc_dev(&b_moe_logits_,   kMaxChunkT * 256);
-    alloc_dev(&b_moe_top_e_,    kMaxChunkT * 8);
-    alloc_dev(&b_moe_top_w_,    kMaxChunkT * 8);
-    alloc_dev(&b_moe_n_loc_,    kMaxChunkT);
+    // Stage D: MoE routed pairs (b_moe_out_f_ stays outside pool so shexp can reuse b_qsa_qkv_ safely!)
+    alloc_dev(&b_moe_logits_,   size_t(kMaxChunkT) * 256);
+    alloc_dev(&b_moe_top_e_,    size_t(kMaxChunkT) * 8);
+    alloc_dev(&b_moe_top_w_,    size_t(kMaxChunkT) * 8);
+    alloc_dev(&b_moe_n_loc_,    size_t(kMaxChunkT));
     alloc_dev(&b_moe_uniq_e_,   256);
     alloc_dev(&b_moe_uniq_off_, 257);
     alloc_dev(&b_moe_n_uniq_,   1);
-    alloc_dev(&b_moe_pair_tok_, kMaxChunkT * 8);
-    alloc_dev(&b_moe_s2p_,      kMaxChunkT * 8);
-    alloc_dev(&b_moe_pair_hid_, kMaxChunkT * 8 * 512);
-    alloc_dev(&b_moe_pair_qs_,  kMaxChunkT * 8 * 512);
-    alloc_dev(&b_moe_pair_d_,   kMaxChunkT * 8 * 16);
-    alloc_dev(&b_moe_pair_s_,   kMaxChunkT * 8 * 16);
-    alloc_dev(&b_moe_pair_out_, kMaxChunkT * 8 * 2048);
-    alloc_dev(&b_moe_out_f_,    kMaxChunkT * 2048);
+    alloc_dev(&b_moe_tile_e_,   512);
+    alloc_dev(&b_moe_tile_p0_,  512);
+    alloc_dev(&b_moe_tile_nt_,  512);
+    alloc_dev(&b_moe_n_tiles_,  1);
+    alloc_dev(&b_moe_pair_tok_, size_t(kMaxChunkT) * 8);
+    alloc_dev(&b_moe_s2p_,      size_t(kMaxChunkT) * 8);
+    b_moe_pair_hid_ = b_stage_pool_ + 0;
+    b_moe_pair_out_ = b_stage_pool_ + Tcap * 4096;
+    b_moe_pair_qs_  = reinterpret_cast<int8_t*>(b_stage_pool_ + Tcap * 20480);
+    b_moe_pair_d_   = b_stage_pool_ + Tcap * 21504;
+    b_moe_pair_s_   = b_stage_pool_ + Tcap * 21632;
+    alloc_dev(&b_moe_out_f_,    size_t(kMaxChunkT) * 2048);
 
-    alloc_dev(&b_shexp_mid_f_,  kMaxChunkT * 512);
-    alloc_dev(&b_shexp_mid_qs_, kMaxChunkT * 512);
-    alloc_dev(&b_shexp_mid_d_,  kMaxChunkT * 16);
-    alloc_dev(&b_shexp_gate_s_, kMaxChunkT);
-    alloc_dev(&b_shexp_out_f_,  kMaxChunkT * 2048);
+    alloc_dev(&b_shexp_mid_f_,  size_t(kMaxChunkT) * 512);
+    alloc_dev(&b_shexp_mid_qs_, size_t(kMaxChunkT) * 512);
+    alloc_dev(&b_shexp_mid_d_,  size_t(kMaxChunkT) * 16);
+    alloc_dev(&b_shexp_gate_s_, size_t(kMaxChunkT));
+    alloc_dev(&b_shexp_out_f_,  size_t(kMaxChunkT) * 2048);
 
     const int lm_blocks = (Qwen4Config::kVocab + 7) / 8;
     alloc_dev(&b_lm_logits_,   size_t(kMaxVerifyT) * Qwen4Config::kVocab);
@@ -575,6 +589,14 @@ bool Qwen4Engine1GPU::init(Qwen4Model1GPU* model, int max_seq, bool use_graphs, 
     alloc_dev(&b_samp_c_se_,  kMaxVerifyT * kLogitsChunks);
     alloc_dev(&b_samp_c_tv_,  kMaxVerifyT * kLogitsChunks * kLogitsChunkTopK);
     alloc_dev(&b_samp_c_ti_,  kMaxVerifyT * kLogitsChunks * kLogitsChunkTopK);
+
+    // Unlock 100 KB SMEM/SM carveout on SM86 for 2-3 CTAs/SM occupancy in WY GDN & N_TILE=64 MoE TC!
+    cudaFuncSetAttribute(k_gdn_chunkwise_wy_prefill<1>,
+                         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(k_moe_prefill_tc_gate_up_iq4_xs,
+                         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(k_moe_prefill_tc_down_q4_k,
+                         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
 
     reset_sequence();
     if (use_graphs_) capture_graphs();
@@ -624,15 +646,23 @@ void Qwen4Engine1GPU::destroy() {
         cf(qsa_k_qs_[q]); cf(qsa_k_d_[q]); cf(qsa_v_qs_[q]); cf(qsa_v_d_[q]);
         cf(idx_k_pool_qs_[q]); cf(idx_k_pool_d_[q]); cf(idx_k_tail_[q]); cf(b_idx_k_save_[q]);
     }
-    cf(b_idx_qk_out_); cf(b_idx_q_qs_); cf(b_idx_q_d_); cf(b_idx_scores_); cf(b_idx_sel_blocks_);
+    cf(b_stage_pool_);
+    b_ple_kv_out_ = b_ple_kn_ = b_ple_qn_ = b_ple_gated_ = nullptr;
+    b_gdn_in_pf_ = b_gdn_qkv_pf_ = b_gdn_rec_ = nullptr;
+    b_qsa_qkv_ = b_qsa_q_ = b_qsa_gate_ = b_idx_qk_out_ = b_idx_k_save_pf_ = nullptr;
+    b_moe_pair_hid_ = b_moe_pair_out_ = b_moe_pair_d_ = b_moe_pair_s_ = nullptr;
+    b_moe_pair_qs_ = nullptr;
+    cf(b_idx_q_qs_); cf(b_idx_q_d_); cf(b_idx_scores_); cf(b_idx_sel_blocks_);
     cf(b_res_hc_); cf(b_hc_xn_); cf(b_hc_xn_qs_); cf(b_hc_xn_d_); cf(b_hc_lo_inj_);
     cf(b_cur_); cf(b_cur_qs_); cf(b_cur_d_); cf(b_cur_s_); cf(b_attn_out_);
-    cf(b_ple_emb_qs_); cf(b_ple_emb_d_); cf(b_ple_kv_out_); cf(b_ple_kn_); cf(b_ple_qn_); cf(b_ple_gated_); cf(b_ple_normed_);
-    cf(b_gdn_rec_); cf(b_attn_in_qs_); cf(b_attn_in_d_); cf(b_attn_in_s_);
-    cf(b_qsa_qkv_); cf(b_qsa_q_); cf(b_qsa_gate_); cf(b_qsa_split_acc_); cf(b_qsa_split_m_); cf(b_qsa_split_l_);
+    cf(b_ple_emb_qs_); cf(b_ple_emb_d_); cf(b_ple_normed_);
+    cf(b_attn_in_qs_); cf(b_attn_in_d_); cf(b_attn_in_s_);
+    cf(b_qsa_split_acc_); cf(b_qsa_split_m_); cf(b_qsa_split_l_);
     cf(b_moe_logits_); cf(b_moe_top_e_); cf(b_moe_top_w_); cf(b_moe_n_loc_);
-    cf(b_moe_uniq_e_); cf(b_moe_uniq_off_); cf(b_moe_n_uniq_); cf(b_moe_pair_tok_); cf(b_moe_s2p_);
-    cf(b_moe_pair_hid_); cf(b_moe_pair_qs_); cf(b_moe_pair_d_); cf(b_moe_pair_s_); cf(b_moe_pair_out_); cf(b_moe_out_f_);
+    cf(b_moe_uniq_e_); cf(b_moe_uniq_off_); cf(b_moe_n_uniq_);
+    cf(b_moe_tile_e_); cf(b_moe_tile_p0_); cf(b_moe_tile_nt_); cf(b_moe_n_tiles_);
+    cf(b_moe_pair_tok_); cf(b_moe_s2p_);
+    cf(b_moe_out_f_);
     cf(b_shexp_mid_f_); cf(b_shexp_mid_qs_); cf(b_shexp_mid_d_); cf(b_shexp_gate_s_); cf(b_shexp_out_f_);
     cf(b_lm_logits_); cf(b_lm_blk_val_); cf(b_lm_blk_idx_); cf(b_lm_best_val_); cf(b_lm_best_idx_);
     cf(b_draft_ids_); cf(b_samp_max_); cf(b_samp_se_); cf(b_samp_dl_); cf(b_samp_tv_); cf(b_samp_ti_);
@@ -765,9 +795,11 @@ void Qwen4Engine1GPU::record_batch(
             k_gemm_q8_tc_m16n8k32<8192><<<dim3((down_rows + 63) / 64, (Tc + 63) / 64), 128, 0, stream_>>>(
                 w_down_inj, b_hc_xn_qs_, b_hc_xn_d_, b_hc_lo_inj_, down_rows, Tc);
             if (w_up_q6k.qs != nullptr) {
-                k_hc_up_mix_quant_q6k_batch<<<dim3(64, (Tc + 3) / 4), 256, 0, stream_>>>(
-                    w_up_q6k, b_hc_lo_inj_, down_rows, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, Tc,
-                    tap_dst, tap_idx, b_cur_s_ptr);
+                // SM86 FP16 Tensor-Core Q6_K HC_Up (exact 16-elem half-block scales -> 4x faster @ T>=32!)
+                k_hc_up_q6k_tc_prefill<<<dim3(8192 / 64, (Tc + 63) / 64), 128, 0, stream_>>>(
+                    w_up_q6k, b_hc_lo_inj_, down_rows, b_ple_kn_, Tc);
+                k_hc_mix_from_gates_quant_tc<<<dim3(64, Tc), 32, 0, stream_>>>(
+                    b_ple_kn_, b_hc_xn_, b_cur_, b_cur_qs_, b_cur_d_, tap_dst, tap_idx, b_cur_s_ptr);
             } else {
                 // SM86 INT8 Tensor-Core HC_Up (SiLU+Q8 -> TC GEMM [8192,256] -> mix+Q8, 4x faster @ T>=32!)
                 k_hc_lo_silu_quant_tc<<<Tc, 256, 0, stream_>>>(
@@ -843,10 +875,11 @@ void Qwen4Engine1GPU::record_batch(
             k_hc_rms_norm_quant_batch<<<dim3(4, T), 256, 0, stream_>>>(d_pk, lw.ple_norm_key, b_ple_kn_, nullptr, nullptr, Qwen4Config::kRmsEps);
             k_hc_rms_norm_quant_batch<<<dim3(4, T), 256, 0, stream_>>>(b_res_hc_, lw.ple_norm_query, b_ple_qn_, nullptr, nullptr, Qwen4Config::kRmsEps);
             k_ple_gate_value_batch<<<dim3(4, T), 256, 0, stream_>>>(b_ple_kn_, b_ple_qn_, d_pv, b_ple_gated_);
-            k_hc_rms_norm_quant_batch<<<dim3(4, T), 256, 0, stream_>>>(b_ple_gated_, lw.ple_norm_conv, b_ple_normed_, nullptr, nullptr, Qwen4Config::kRmsEps);
-            k_ple_dilated_conv_add_batch<<<dim3(32, T), 256, 0, stream_>>>(b_res_hc_, b_ple_gated_, b_ple_normed_, ple_hist_, lw.ple_conv1d, d_pkt_);
+            float* ple_normed = commit_immediately ? b_ple_kn_ : b_ple_normed_;
+            k_hc_rms_norm_quant_batch<<<dim3(4, T), 256, 0, stream_>>>(b_ple_gated_, lw.ple_norm_conv, ple_normed, nullptr, nullptr, Qwen4Config::kRmsEps);
+            k_ple_dilated_conv_add_batch<<<dim3(32, T), 256, 0, stream_>>>(b_res_hc_, b_ple_gated_, ple_normed, ple_hist_, lw.ple_conv1d, d_pkt_);
             if (commit_immediately) {
-                k_ple_commit_hist<<<32, 256, 0, stream_>>>(b_ple_normed_, ple_hist_, d_pkt_, 0, T);
+                k_ple_commit_hist<<<32, 256, 0, stream_>>>(ple_normed, ple_hist_, d_pkt_, 0, T);
             }
         }
 
@@ -858,13 +891,20 @@ void Qwen4Engine1GPU::record_batch(
 
         if (!Qwen4Config::is_qsa(il)) {
             const int gi = Qwen4Config::gdn_idx(il);
-            float* gdn_in  = commit_immediately ? b_gdn_in_[0]  : b_gdn_in_[gi];
-            float* gdn_qkv = commit_immediately ? b_gdn_qkv_[0] : b_gdn_qkv_[gi];
+            float* gdn_in  = commit_immediately ? b_gdn_in_pf_  : b_gdn_in_[gi];
+            float* gdn_qkv = commit_immediately ? b_gdn_qkv_pf_ : b_gdn_qkv_[gi];
             launch_proj(std::integral_constant<int, 2048>{}, lw.gdn_in_proj, lw.gdn_in_proj_q41,
                         b_cur_qs_, b_cur_d_, b_cur_s_ptr, gdn_in, 12352);
             k_gdn_conv1d_silu_l2_batch<1><<<dim3(64, T), 128, 0, stream_>>>(
                 gdn_in, gdn_conv_[gi], lw.ssm_conv, gdn_qkv, Qwen4Config::kRmsEps);
-            if (T > 16) {
+            static const bool kGdnScalar = []() {
+                const char* e = std::getenv("SILEX_GDN_SCALAR");
+                return e && e[0] == '1';
+            }();
+            if (T >= 32 && !kGdnScalar) {
+                k_gdn_chunkwise_wy_prefill<1><<<dim3(32, 4), 128, 0, stream_>>>(
+                    gdn_qkv, gdn_in, lw.ssm_a, lw.ssm_dt, gdn_ssm_[gi], b_gdn_rec_, T, commit_immediately);
+            } else if (T > 16) {
                 k_gdn_recurrent_prefill_batch<1><<<dim3(32, 16), dim3(32, 8), 0, stream_>>>(
                     gdn_qkv, gdn_in, lw.ssm_a, lw.ssm_dt, gdn_ssm_[gi], b_gdn_rec_, T, commit_immediately);
             } else {
@@ -880,7 +920,7 @@ void Qwen4Engine1GPU::record_batch(
                         b_attn_in_qs_, b_attn_in_d_, b_attn_s_ptr, b_attn_out_, 2048);
         } else {
             const int qi = Qwen4Config::qsa_idx(il);
-            float* idx_k_buf = commit_immediately ? b_idx_k_save_[0] : b_idx_k_save_[qi];
+            float* idx_k_buf = commit_immediately ? b_idx_k_save_pf_ : b_idx_k_save_[qi];
             if (max_seq_ > 2048 && T <= 8) {
                 // Fused QSA QKV[9216] + Indexer QK[640] = 1 GEMM + 1 Prep kernel (-20 launches across 10L!)
                 launch_proj(std::integral_constant<int, 2048>{}, lw.qsa_qkv_idx_proj, lw.qsa_qkv_idx_proj_q41,
@@ -927,12 +967,10 @@ void Qwen4Engine1GPU::record_batch(
                 }
             }
             if (T >= 64) {
-                k_qsa_flash_paged_int8_tc_batch<4, 1><<<dim3(T * 2, 4), 128, 0, stream_>>>(
+                k_qsa_flash_paged_int8_tc_fused_batch<1, Batch1GPUPacket><<<dim3(T, 2), 128, 0, stream_>>>(
                     b_qsa_q_, qsa_k_qs_[qi], qsa_k_d_[qi], qsa_v_qs_[qi], qsa_v_d_[qi],
                     d_page_table_, (max_seq_ > 2048) ? b_idx_sel_blocks_ : nullptr,
-                    b_qsa_split_acc_, b_qsa_split_m_, b_qsa_split_l_, d_pkt_);
-                k_qsa_flash_reduce_gated_quant_batch<4, 1><<<dim3(16, T), 256, 0, stream_>>>(
-                    b_qsa_split_acc_, b_qsa_split_m_, b_qsa_split_l_, b_qsa_gate_, b_attn_in_qs_, b_attn_in_d_, b_attn_s_ptr);
+                    b_qsa_gate_, b_attn_in_qs_, b_attn_in_d_, b_attn_s_ptr, d_pkt_);
             } else if (T >= 4) {
                 k_qsa_flash_paged_int8_splitk_batch<16, 1><<<dim3(T * 2, 16), 256, 0, stream_>>>(
                     b_qsa_q_, qsa_k_qs_[qi], qsa_k_d_[qi], qsa_v_qs_[qi], qsa_v_d_[qi],
@@ -1025,7 +1063,11 @@ void Qwen4Engine1GPU::record_batch(
                     b_moe_logits_, b_moe_top_e_, b_moe_top_w_, b_moe_n_loc_, 0, 256);
                 k_moe_group_experts_batch<<<1, 256, 0, stream_>>>(
                     b_moe_top_e_, b_moe_n_loc_, T, 256,
-                    b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_, b_moe_s2p_);
+                    b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_, b_moe_s2p_,
+                    use_tc ? b_moe_tile_e_  : nullptr,
+                    use_tc ? b_moe_tile_p0_ : nullptr,
+                    use_tc ? b_moe_tile_nt_ : nullptr,
+                    use_tc ? b_moe_n_tiles_ : nullptr);
             }
             if (trace_sink_ && trace_sink_->watch_t >= 0 && trace_sink_->watch_t < T) {
                 Q4_CUDA_CHECK(cudaMemcpyAsync(trace_sink_->router_lg[il],
@@ -1033,15 +1075,17 @@ void Qwen4Engine1GPU::record_batch(
                                               256 * sizeof(float), cudaMemcpyDeviceToHost, stream_));
             }
             if (use_tc) {
-                k_moe_prefill_tc_gate_up_iq4_xs<<<dim3(512 / 32, max_u), 128, 0, stream_>>>(
+                const int max_tiles = std::min(512, 256 + (T * 8 + 63) / 64);
+                k_moe_prefill_tc_gate_up_iq4_xs<<<dim3(512 / 32, max_tiles), 256, 0, stream_>>>(
                     lw.moe_gate_up_iq4, b_cur_qs_, b_cur_d_,
-                    b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_tok_, b_moe_pair_hid_);
+                    b_moe_tile_e_, b_moe_tile_p0_, b_moe_tile_nt_, b_moe_n_tiles_,
+                    b_moe_pair_tok_, b_moe_pair_hid_);
                 k_quant_moe_pairs_to_q8<<<T * 8, 128, 0, stream_>>>(
                     b_moe_pair_hid_, b_moe_uniq_off_, b_moe_n_uniq_,
                     b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_);
-                k_moe_prefill_tc_down_q4_k<<<dim3(2048 / 64, max_u), 128, 0, stream_>>>(
+                k_moe_prefill_tc_down_q4_k<<<dim3(2048 / 64, max_tiles), 256, 0, stream_>>>(
                     lw.moe_down_q4k, b_moe_pair_qs_, b_moe_pair_d_, b_moe_pair_s_,
-                    b_moe_uniq_e_, b_moe_uniq_off_, b_moe_n_uniq_, b_moe_pair_out_);
+                    b_moe_tile_e_, b_moe_tile_p0_, b_moe_tile_nt_, b_moe_n_tiles_, b_moe_pair_out_);
                 k_moe_reduce_det_batch<<<dim3(2048 / 256, T), 256, 0, stream_>>>(
                     b_moe_pair_out_, b_moe_s2p_, b_moe_top_w_, b_moe_n_loc_, b_moe_out_f_);
             } else {

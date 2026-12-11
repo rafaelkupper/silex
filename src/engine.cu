@@ -182,75 +182,96 @@ bool Qwen4Engine::init(Qwen4Model* model, int max_seq, bool use_graphs, int max_
         alloc_dev(&s.lm_best_val, 1);
         alloc_dev(&s.lm_best_idx, 1);
 
-        // Batched T=1..256 prefill & T=1..64 speculative verify scratch
-        alloc_dev(&s.b_res_hc, kMaxPrefillT * Qwen4Config::kHCDim);
-        alloc_dev(&s.b_hc_xn, kMaxPrefillT * Qwen4Config::kHCDim);
-        alloc_dev(&s.b_hc_xn_qs, kMaxPrefillT * Qwen4Config::kHCDim);
-        alloc_dev(&s.b_hc_xn_d, kMaxPrefillT * (Qwen4Config::kHCDim / 32));
-        alloc_dev(&s.b_hc_lo_inj, kMaxPrefillT * 260);
-        alloc_dev(&s.b_cur, kMaxPrefillT * Qwen4Config::kEmbd);
-        alloc_dev(&s.b_cur_qs, kMaxPrefillT * Qwen4Config::kEmbd);
-        alloc_dev(&s.b_cur_d, kMaxPrefillT * (Qwen4Config::kEmbd / 32));
-        alloc_dev(&s.b_cur_s, kMaxPrefillT * (Qwen4Config::kEmbd / 32));
-        alloc_dev(&s.b_attn_partial, kMaxPrefillT * Qwen4Config::kEmbd);
+        // Batched T=1..2048 prefill & T=1..64 speculative verify scratch (aliased stage pool!)
+        const size_t Tcap = size_t(kMaxPrefillT);
+        alloc_dev(&s.b_res_hc, Tcap * Qwen4Config::kHCDim);
+        alloc_dev(&s.b_hc_xn, Tcap * Qwen4Config::kHCDim);
+        alloc_dev(&s.b_hc_xn_qs, Tcap * Qwen4Config::kHCDim);
+        alloc_dev(&s.b_hc_xn_d, Tcap * (Qwen4Config::kHCDim / 32));
+        alloc_dev(&s.b_hc_lo_inj, Tcap * 260);
+        alloc_dev(&s.b_cur, Tcap * Qwen4Config::kEmbd);
+        alloc_dev(&s.b_cur_qs, Tcap * Qwen4Config::kEmbd);
+        alloc_dev(&s.b_cur_d, Tcap * (Qwen4Config::kEmbd / 32));
+        alloc_dev(&s.b_cur_s, Tcap * (Qwen4Config::kEmbd / 32));
+        alloc_dev(&s.b_attn_partial, Tcap * Qwen4Config::kEmbd);
 
-        alloc_dev(&s.b_ple_emb_qs, kMaxPrefillT * Qwen4Config::kEmbd);
-        alloc_dev(&s.b_ple_emb_d, kMaxPrefillT * (Qwen4Config::kEmbd / 32));
-        alloc_dev(&s.b_ple_kv_out, kMaxPrefillT * 10240);
-        alloc_dev(&s.b_ple_kn, kMaxPrefillT * Qwen4Config::kHCDim);
-        alloc_dev(&s.b_ple_qn, kMaxPrefillT * Qwen4Config::kHCDim);
-        alloc_dev(&s.b_ple_gated, kMaxPrefillT * Qwen4Config::kHCDim);
-        alloc_dev(&s.b_ple_normed, kMaxPrefillT * Qwen4Config::kHCDim);
+        alloc_dev(&s.b_ple_emb_qs, Tcap * Qwen4Config::kEmbd);
+        alloc_dev(&s.b_ple_emb_d, Tcap * (Qwen4Config::kEmbd / 32));
+        alloc_dev(&s.b_ple_normed, size_t(kMaxVerifyT) * Qwen4Config::kHCDim); // verify-only persistence
+
+        // Aliased stage pool (~288 MiB @ T=2048 covering disjoint PLE / GDN-pf / QSA / MoE!)
+        alloc_dev(&s.b_stage_pool, Tcap * 36864);
+        s.b_ple_kv_out = s.b_stage_pool + 0;
+        s.b_ple_kn     = s.b_stage_pool + Tcap * 10240;
+        s.b_ple_qn     = s.b_stage_pool + Tcap * 18432;
+        s.b_ple_gated  = s.b_stage_pool + Tcap * 26624;
 
         for (int g = 0; g < 30; ++g) {
-            const size_t cap = (g == 0) ? kMaxPrefillT : kMaxVerifyT;
-            alloc_dev(&s.b_gdn_in_out[g],  cap * Qwen4Config::kGdnLocalInProj);
-            alloc_dev(&s.b_gdn_qkv_out[g], cap * Qwen4Config::kGdnLocalQKV);
+            alloc_dev(&s.b_gdn_in_out[g],  size_t(kMaxVerifyT) * Qwen4Config::kGdnLocalInProj);
+            alloc_dev(&s.b_gdn_qkv_out[g], size_t(kMaxVerifyT) * Qwen4Config::kGdnLocalQKV);
         }
-        alloc_dev(&s.b_gdn_rec_out, kMaxPrefillT * Qwen4Config::kEmbd);
-        alloc_dev(&s.b_attn_out_qs, kMaxPrefillT * Qwen4Config::kEmbd);
-        alloc_dev(&s.b_attn_out_d,  kMaxPrefillT * (Qwen4Config::kEmbd / 32));
-        alloc_dev(&s.b_attn_out_s,  kMaxPrefillT * (Qwen4Config::kEmbd / 32));
+        s.b_gdn_in_pf   = s.b_stage_pool + 0;
+        s.b_gdn_qkv_pf  = s.b_stage_pool + Tcap * Qwen4Config::kGdnLocalInProj;
+        s.b_gdn_rec_out = s.b_stage_pool + Tcap * (Qwen4Config::kGdnLocalInProj + Qwen4Config::kGdnLocalQKV);
+        alloc_dev(&s.b_attn_out_qs, Tcap * Qwen4Config::kEmbd);
+        alloc_dev(&s.b_attn_out_d,  Tcap * (Qwen4Config::kEmbd / 32));
+        alloc_dev(&s.b_attn_out_s,  Tcap * (Qwen4Config::kEmbd / 32));
 
-        alloc_dev(&s.b_qsa_qkv_out,   kMaxPrefillT * Qwen4Config::kQsaLocalQKVIdx);
-        alloc_dev(&s.b_qsa_q,         kMaxPrefillT * Qwen4Config::kEmbd);
-        alloc_dev(&s.b_qsa_gate,      kMaxPrefillT * Qwen4Config::kEmbd);
-        const size_t qsa_split_cap = std::max(size_t(kMaxVerifyT) * kQsaSplitK, size_t(kMaxPrefillT) * 4);
+        s.b_qsa_qkv_out   = s.b_stage_pool + 0;
+        s.b_qsa_q         = s.b_stage_pool + Tcap * Qwen4Config::kQsaLocalQKVIdx;
+        s.b_qsa_gate      = s.b_stage_pool + Tcap * (Qwen4Config::kQsaLocalQKVIdx + Qwen4Config::kEmbd);
+        s.b_idx_qk_out    = s.b_stage_pool + Tcap * (Qwen4Config::kQsaLocalQKVIdx + 2 * Qwen4Config::kEmbd);
+        s.b_idx_k_save_pf = s.b_stage_pool + Tcap * (Qwen4Config::kQsaLocalQKVIdx + 2 * Qwen4Config::kEmbd + Qwen4Config::kQsaIdxQK);
+        const size_t qsa_split_cap = std::max(size_t(kMaxVerifyT) * kQsaSplitK, size_t(64) * 16);
         alloc_dev(&s.b_qsa_split_acc, qsa_split_cap * Qwen4Config::kQsaLocalQHeads * Qwen4Config::kHeadDim);
         alloc_dev(&s.b_qsa_split_m,   qsa_split_cap * Qwen4Config::kQsaLocalQHeads);
         alloc_dev(&s.b_qsa_split_l,   qsa_split_cap * Qwen4Config::kQsaLocalQHeads);
 
-        alloc_dev(&s.b_idx_qk_out,     kMaxPrefillT * Qwen4Config::kQsaIdxQK);
-        alloc_dev(&s.b_idx_q_qs,       kMaxPrefillT * kIdxHeads * kIdxDim);
-        alloc_dev(&s.b_idx_q_d,        kMaxPrefillT * kIdxHeads * (kIdxDim / 32));
+        alloc_dev(&s.b_idx_q_qs,       Tcap * kIdxHeads * kIdxDim);
+        alloc_dev(&s.b_idx_q_d,        Tcap * kIdxHeads * (kIdxDim / 32));
         for (int q = 0; q < 10; ++q) {
-            const size_t cap = (q == 0) ? kMaxPrefillT : kMaxVerifyT;
-            alloc_dev(&s.b_idx_k_save[q], cap * kIdxDim);
+            alloc_dev(&s.b_idx_k_save[q], size_t(kMaxVerifyT) * kIdxDim);
         }
         alloc_dev(&s.b_idx_scores,     size_t(64) * n_idx_blocks);
-        alloc_dev(&s.b_idx_sel_blocks, size_t(kMaxPrefillT) * kIdxTopBlocks);
+        alloc_dev(&s.b_idx_sel_blocks, Tcap * kIdxTopBlocks);
 
-        alloc_dev(&s.b_moe_logits,   kMaxPrefillT * Qwen4Config::kExperts);
-        alloc_dev(&s.b_moe_local_e,  kMaxPrefillT * 8);
-        alloc_dev(&s.b_moe_local_w,  kMaxPrefillT * 8);
-        alloc_dev(&s.b_moe_n_local,  kMaxPrefillT);
-        alloc_dev(&s.b_moe_uniq_e,   256);
-        alloc_dev(&s.b_moe_uniq_off, 257);
-        alloc_dev(&s.b_moe_n_uniq,   1);
-        alloc_dev(&s.b_moe_pair_tok,  kMaxPrefillT * 8);
-        alloc_dev(&s.b_moe_slot2pair, kMaxPrefillT * 8);
-        alloc_dev(&s.b_moe_pair_hid,  kMaxPrefillT * 8 * Qwen4Config::kExpFF);
-        alloc_dev(&s.b_moe_pair_qs,   kMaxPrefillT * 8 * Qwen4Config::kExpFF);
-        alloc_dev(&s.b_moe_pair_d,    kMaxPrefillT * 8 * (Qwen4Config::kExpFF / 32));
-        alloc_dev(&s.b_moe_pair_s,    kMaxPrefillT * 8 * (Qwen4Config::kExpFF / 32));
-        alloc_dev(&s.b_moe_pair_out,  kMaxPrefillT * 8 * Qwen4Config::kEmbd);
-        alloc_dev(&s.b_moe_partial_f, kMaxPrefillT * Qwen4Config::kEmbd);
+        alloc_dev(&s.b_moe_logits,    Tcap * Qwen4Config::kExperts);
+        alloc_dev(&s.b_moe_local_e,   Tcap * 8);
+        alloc_dev(&s.b_moe_local_w,   Tcap * 8);
+        alloc_dev(&s.b_moe_n_local,   Tcap);
+        alloc_dev(&s.b_moe_uniq_e,    256);
+        alloc_dev(&s.b_moe_uniq_off,  257);
+        alloc_dev(&s.b_moe_n_uniq,    1);
+        alloc_dev(&s.b_moe_tile_e,    512);
+        alloc_dev(&s.b_moe_tile_p0,   512);
+        alloc_dev(&s.b_moe_tile_nt,   512);
+        alloc_dev(&s.b_moe_n_tiles,   1);
+        alloc_dev(&s.b_moe_pair_tok,  Tcap * 8);
+        alloc_dev(&s.b_moe_slot2pair, Tcap * 8);
+        s.b_moe_pair_hid  = s.b_stage_pool + 0;
+        s.b_moe_pair_out  = s.b_stage_pool + Tcap * 8 * Qwen4Config::kExpFF;
+        s.b_moe_pair_qs   = reinterpret_cast<int8_t*>(s.b_stage_pool + Tcap * 8 * (Qwen4Config::kExpFF + Qwen4Config::kEmbd));
+        s.b_moe_pair_d    = s.b_stage_pool + Tcap * 8 * (Qwen4Config::kExpFF + Qwen4Config::kEmbd) + Tcap * 2 * Qwen4Config::kExpFF;
+        s.b_moe_pair_s    = s.b_moe_pair_d + Tcap * 8 * (Qwen4Config::kExpFF / 32);
+        alloc_dev(&s.b_moe_partial_f, Tcap * Qwen4Config::kEmbd);
 
-        alloc_dev(&s.b_shexp_mid_f32, kMaxPrefillT * Qwen4Config::kExpFF);
-        alloc_dev(&s.b_shexp_mid_qs,  kMaxPrefillT * Qwen4Config::kExpFF);
-        alloc_dev(&s.b_shexp_mid_d,   kMaxPrefillT * (Qwen4Config::kExpFF / 32));
-        alloc_dev(&s.b_shexp_gate_s,  kMaxPrefillT);
-        alloc_dev(&s.b_shexp_out_f,   kMaxPrefillT * Qwen4Config::kEmbd);
+        alloc_dev(&s.b_shexp_mid_f32, Tcap * Qwen4Config::kExpFF);
+        alloc_dev(&s.b_shexp_mid_qs,  Tcap * Qwen4Config::kExpFF);
+        alloc_dev(&s.b_shexp_mid_d,   Tcap * (Qwen4Config::kExpFF / 32));
+        alloc_dev(&s.b_shexp_gate_s,  Tcap);
+        alloc_dev(&s.b_shexp_out_f,   Tcap * Qwen4Config::kEmbd);
+
+        // Unlock 100 KB SMEM/SM carveout on SM86 for WY GDN & N_TILE=64 MoE TC!
+        cudaFuncSetAttribute(k_gdn_chunkwise_wy_prefill<2>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(k_moe_prefill_tc_gate_up_iq4_xs,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(k_moe_prefill_tc_down_q4_k,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(k_moe_prefill_tc_gate_up,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(k_moe_prefill_tc_down,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
 
         alloc_dev(&s.b_lm_logits,   size_t(kMaxVerifyT) * (Qwen4Config::kVocab / 2));
         alloc_dev(&s.b_lm_blk_val,  size_t(kMaxVerifyT) * lm_blocks);
@@ -338,7 +359,13 @@ void Qwen4Engine::destroy() {
             cf(s.idx_k_pool_qs[q]); cf(s.idx_k_pool_d[q]); cf(s.idx_k_tail[q]);
             cf(s.b_idx_k_save[q]);
         }
-        cf(s.b_idx_qk_out); cf(s.b_idx_q_qs); cf(s.b_idx_q_d);
+        cf(s.b_stage_pool);
+        s.b_ple_kv_out = s.b_ple_kn = s.b_ple_qn = s.b_ple_gated = nullptr;
+        s.b_gdn_in_pf = s.b_gdn_qkv_pf = s.b_gdn_rec_out = nullptr;
+        s.b_qsa_qkv_out = s.b_qsa_q = s.b_qsa_gate = s.b_idx_qk_out = s.b_idx_k_save_pf = nullptr;
+        s.b_moe_pair_hid = s.b_moe_pair_out = s.b_moe_pair_d = s.b_moe_pair_s = nullptr;
+        s.b_moe_pair_qs = nullptr;
+        cf(s.b_idx_q_qs); cf(s.b_idx_q_d);
         cf(s.b_idx_scores); cf(s.b_idx_sel_blocks);
         cf(s.res_hc); cf(s.hc_xn); cf(s.hc_xn_qs); cf(s.hc_xn_d);
         cf(s.hc_lo_inj); cf(s.cur); cf(s.cur_qs); cf(s.cur_d); cf(s.cur_s); cf(s.attn_partial);
@@ -357,15 +384,13 @@ void Qwen4Engine::destroy() {
 
         cf(s.b_res_hc); cf(s.b_hc_xn); cf(s.b_hc_xn_qs); cf(s.b_hc_xn_d);
         cf(s.b_hc_lo_inj); cf(s.b_cur); cf(s.b_cur_qs); cf(s.b_cur_d); cf(s.b_cur_s); cf(s.b_attn_partial);
-        cf(s.b_ple_emb_qs); cf(s.b_ple_emb_d); cf(s.b_ple_kv_out);
-        cf(s.b_ple_kn); cf(s.b_ple_qn); cf(s.b_ple_gated); cf(s.b_ple_normed);
-        cf(s.b_gdn_rec_out); cf(s.b_attn_out_qs); cf(s.b_attn_out_d); cf(s.b_attn_out_s);
-        cf(s.b_qsa_qkv_out); cf(s.b_qsa_q); cf(s.b_qsa_gate);
+        cf(s.b_ple_emb_qs); cf(s.b_ple_emb_d); cf(s.b_ple_normed);
+        cf(s.b_attn_out_qs); cf(s.b_attn_out_d); cf(s.b_attn_out_s);
         cf(s.b_qsa_split_acc); cf(s.b_qsa_split_m); cf(s.b_qsa_split_l);
         cf(s.b_moe_logits); cf(s.b_moe_local_e); cf(s.b_moe_local_w); cf(s.b_moe_n_local);
         cf(s.b_moe_uniq_e); cf(s.b_moe_uniq_off); cf(s.b_moe_n_uniq);
-        cf(s.b_moe_pair_tok); cf(s.b_moe_slot2pair); cf(s.b_moe_pair_hid);
-        cf(s.b_moe_pair_qs); cf(s.b_moe_pair_d); cf(s.b_moe_pair_s); cf(s.b_moe_pair_out); cf(s.b_moe_partial_f);
+        cf(s.b_moe_tile_e); cf(s.b_moe_tile_p0); cf(s.b_moe_tile_nt); cf(s.b_moe_n_tiles);
+        cf(s.b_moe_pair_tok); cf(s.b_moe_slot2pair); cf(s.b_moe_partial_f);
         cf(s.b_shexp_mid_f32); cf(s.b_shexp_mid_qs); cf(s.b_shexp_mid_d);
         cf(s.b_shexp_gate_s); cf(s.b_shexp_out_f);
         cf(s.b_lm_logits); cf(s.b_lm_blk_val); cf(s.b_lm_blk_idx);
@@ -905,9 +930,10 @@ void Qwen4Engine::record_batch_rank(
             k_gemm_q8_tc_m16n8k32<8192><<<dim3((down_rows + 63) / 64, (T_cur + 63) / 64), 128, 0, s.comp_s>>>(
                 w_down_inj, s.b_hc_xn_qs, s.b_hc_xn_d, s.b_hc_lo_inj, down_rows, T_cur);
             if (w_up_q6k.qs != nullptr) {
-                k_hc_up_mix_quant_q6k_batch<<<dim3(64, (T_cur + 3) / 4), 256, 0, s.comp_s>>>(
-                    w_up_q6k, s.b_hc_lo_inj, down_rows, s.b_hc_xn, s.b_cur, s.b_cur_qs, s.b_cur_d, T_cur,
-                    tap_dst, tap_idx, b_cur_s_ptr);
+                k_hc_up_q6k_tc_prefill<<<dim3(8192 / 64, (T_cur + 63) / 64), 128, 0, s.comp_s>>>(
+                    w_up_q6k, s.b_hc_lo_inj, down_rows, s.b_ple_kn, T_cur);
+                k_hc_mix_from_gates_quant_tc<<<dim3(64, T_cur), 32, 0, s.comp_s>>>(
+                    s.b_ple_kn, s.b_hc_xn, s.b_cur, s.b_cur_qs, s.b_cur_d, tap_dst, tap_idx, b_cur_s_ptr);
             } else {
                 // SM86 INT8 Tensor-Core HC_Up (SiLU+Q8 -> TC GEMM [8192,256] -> mix+Q8, 4x faster @ T>=32!)
                 k_hc_lo_silu_quant_tc<<<T_cur, 256, 0, s.comp_s>>>(
@@ -950,9 +976,10 @@ void Qwen4Engine::record_batch_rank(
             k_hc_down_batch_splitk4_t8<<<dim3(down_rows, ny_c), 128, 0, s.comp_s>>>(
                 w_down_inj, s.b_hc_xn_qs, s.b_hc_xn_d, s.b_hc_lo_inj, down_rows, T_cur);
             if (w_up_q6k.qs != nullptr) {
-                k_hc_up_mix_quant_q6k_batch<<<dim3(64, (T_cur + 3) / 4), 256, 0, s.comp_s>>>(
-                    w_up_q6k, s.b_hc_lo_inj, down_rows, s.b_hc_xn, s.b_cur, s.b_cur_qs, s.b_cur_d, T_cur,
-                    tap_dst, tap_idx, b_cur_s_ptr);
+                k_hc_up_q6k_tc_prefill<<<dim3(8192 / 64, (T_cur + 63) / 64), 128, 0, s.comp_s>>>(
+                    w_up_q6k, s.b_hc_lo_inj, down_rows, s.b_ple_kn, T_cur);
+                k_hc_mix_from_gates_quant_tc<<<dim3(64, T_cur), 32, 0, s.comp_s>>>(
+                    s.b_ple_kn, s.b_hc_xn, s.b_cur, s.b_cur_qs, s.b_cur_d, tap_dst, tap_idx, b_cur_s_ptr);
             } else {
                 // SM86 INT8 Tensor-Core HC_Up (SiLU+Q8 -> TC GEMM [8192,256] -> mix+Q8, 4x faster @ T>=32!)
                 k_hc_lo_silu_quant_tc<<<T_cur, 256, 0, s.comp_s>>>(
@@ -993,12 +1020,13 @@ void Qwen4Engine::record_batch_rank(
                 s.b_res_hc, lw.ple_norm_query, s.b_ple_qn, nullptr, nullptr, Qwen4Config::kRmsEps);
             k_ple_gate_value_batch<<<dim3(4, T), 256, 0, s.comp_s>>>(
                 s.b_ple_kn, s.b_ple_qn, d_pv, s.b_ple_gated);
+            float* ple_normed = commit_immediately ? s.b_ple_kn : s.b_ple_normed;
             k_hc_rms_norm_quant_batch<<<dim3(4, T), 256, 0, s.comp_s>>>(
-                s.b_ple_gated, lw.ple_norm_conv, s.b_ple_normed, nullptr, nullptr, Qwen4Config::kRmsEps);
+                s.b_ple_gated, lw.ple_norm_conv, ple_normed, nullptr, nullptr, Qwen4Config::kRmsEps);
             k_ple_dilated_conv_add_batch<<<dim3(32, T), 256, 0, s.comp_s>>>(
-                s.b_res_hc, s.b_ple_gated, s.b_ple_normed, s.ple_hist, lw.ple_conv1d, s.d_bpkt);
+                s.b_res_hc, s.b_ple_gated, ple_normed, s.ple_hist, lw.ple_conv1d, s.d_bpkt);
             if (commit_immediately) {
-                k_ple_commit_hist<<<32, 256, 0, s.comp_s>>>(s.b_ple_normed, s.ple_hist, s.d_bpkt, 0, T);
+                k_ple_commit_hist<<<32, 256, 0, s.comp_s>>>(ple_normed, s.ple_hist, s.d_bpkt, 0, T);
             }
         }
 
@@ -1012,13 +1040,21 @@ void Qwen4Engine::record_batch_rank(
 
         if (!Qwen4Config::is_qsa(il)) {
             const int gi = Qwen4Config::gdn_idx(il);
-            float* gdn_in  = commit_immediately ? s.b_gdn_in_out[0]  : s.b_gdn_in_out[gi];
-            float* gdn_qkv = commit_immediately ? s.b_gdn_qkv_out[0] : s.b_gdn_qkv_out[gi];
+            float* gdn_in  = commit_immediately ? s.b_gdn_in_pf  : s.b_gdn_in_out[gi];
+            float* gdn_qkv = commit_immediately ? s.b_gdn_qkv_pf : s.b_gdn_qkv_out[gi];
             launch_proj(std::integral_constant<int, 2048>{}, lw.gdn_in_proj, lw.gdn_in_proj_q41,
                         s.b_cur_qs, s.b_cur_d, b_cur_s_ptr, gdn_in, Qwen4Config::kGdnLocalInProj);
             k_gdn_conv1d_silu_l2_batch<2><<<dim3(32, T), 128, 0, s.comp_s>>>(
                 gdn_in, s.gdn_conv_hist[gi], lw.ssm_conv1d_local, gdn_qkv, Qwen4Config::kRmsEps);
-            if (T > 16) {
+            static const bool kGdnScalar = []() {
+                const char* e = std::getenv("SILEX_GDN_SCALAR");
+                return e && e[0] == '1';
+            }();
+            if (T >= 32 && !kGdnScalar) {
+                k_gdn_chunkwise_wy_prefill<2><<<dim3(16, 4), 128, 0, s.comp_s>>>(
+                    gdn_qkv, gdn_in, lw.ssm_a_local, lw.ssm_dt_local,
+                    s.gdn_ssm_state[gi], s.b_gdn_rec_out, T, commit_state_now);
+            } else if (T > 16) {
                 k_gdn_recurrent_prefill_batch<2><<<dim3(16, 16), dim3(32, 8), 0, s.comp_s>>>(
                     gdn_qkv, gdn_in, lw.ssm_a_local, lw.ssm_dt_local,
                     s.gdn_ssm_state[gi], s.b_gdn_rec_out, T, commit_state_now);
@@ -1036,7 +1072,7 @@ void Qwen4Engine::record_batch_rank(
                         s.b_attn_out_qs, s.b_attn_out_d, b_attn_s_ptr, s.b_attn_partial, 2048);
         } else {
             const int qi = Qwen4Config::qsa_idx(il);
-            float* idx_k_buf = commit_immediately ? s.b_idx_k_save[0] : s.b_idx_k_save[qi];
+            float* idx_k_buf = commit_immediately ? s.b_idx_k_save_pf : s.b_idx_k_save[qi];
             if (max_seq_ > 2048 && T <= 8) {
                 // Fused QSA QKV[4608] + Indexer QK[640] = 1 GEMM + 1 Prep kernel (-20 launches across 10L!)
                 launch_proj(std::integral_constant<int, 2048>{}, lw.qsa_qkv_idx_proj, lw.qsa_qkv_idx_proj_q41,
@@ -1090,14 +1126,11 @@ void Qwen4Engine::record_batch_rank(
             }
 
             if (T >= 64) {
-                // SM86 Tensor-Core Split-K=4 QSA Prefill (INT8 QK + FP16 PV, ~3x faster than scalar!)
-                k_qsa_flash_paged_int8_tc_batch<4><<<dim3(T, 4), 128, 0, s.comp_s>>>(
+                // Fused Single-Pass (SPLIT_K=1) SM86 Tensor-Core Paged INT8 QSA Prefill!
+                k_qsa_flash_paged_int8_tc_fused_batch<2, BatchInputPacket><<<dim3(T, 1), 128, 0, s.comp_s>>>(
                     s.b_qsa_q, s.qsa_k_qs[qi], s.qsa_k_d[qi], s.qsa_v_qs[qi], s.qsa_v_d[qi],
-                    s.d_page_table, s.b_idx_sel_blocks,
-                    s.b_qsa_split_acc, s.b_qsa_split_m, s.b_qsa_split_l, s.d_bpkt);
-                k_qsa_flash_reduce_gated_quant_batch<4, 2><<<dim3(8, T), 256, 0, s.comp_s>>>(
-                    s.b_qsa_split_acc, s.b_qsa_split_m, s.b_qsa_split_l, s.b_qsa_gate,
-                    s.b_attn_out_qs, s.b_attn_out_d, b_attn_s_ptr);
+                    s.d_page_table, (max_seq_ > 2048) ? s.b_idx_sel_blocks : nullptr,
+                    s.b_qsa_gate, s.b_attn_out_qs, s.b_attn_out_d, b_attn_s_ptr, s.d_bpkt);
             } else if (T >= 4) {
                 // Split-K=16 for T>=4 (64..128 CTAs fills 82 SMs, HALVES split_acc traffic & reduce iterations!)
                 k_qsa_flash_paged_int8_splitk_batch<16><<<dim3(T, 16), 256, 0, s.comp_s>>>(
@@ -1205,7 +1238,11 @@ void Qwen4Engine::record_batch_rank(
                 gm.exp_base, gm.exp_count, gm.exp_own_base, gm.exp_own_count);
             k_moe_group_experts_batch<<<1, 256, 0, s.comp_s>>>(
                 s.b_moe_local_e, s.b_moe_n_local, T, gm.exp_count,
-                s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_tok, s.b_moe_slot2pair);
+                s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_tok, s.b_moe_slot2pair,
+                use_tc ? s.b_moe_tile_e  : nullptr,
+                use_tc ? s.b_moe_tile_p0 : nullptr,
+                use_tc ? s.b_moe_tile_nt : nullptr,
+                use_tc ? s.b_moe_n_tiles : nullptr);
         }
         if (trace_sink_ && r == 0 && trace_sink_->watch_t >= 0 && trace_sink_->watch_t < T) {
             Q4_CUDA_CHECK(cudaMemcpyAsync(trace_sink_->router_lg[il],
@@ -1213,18 +1250,20 @@ void Qwen4Engine::record_batch_rank(
                                           256 * sizeof(float), cudaMemcpyDeviceToHost, s.comp_s));
         }
 
+        const int max_tiles = std::min(512, gm.exp_count + (T * 8 + 63) / 64);
         if (model_->is_q4_moe) {
             if (use_tc) {
-                // 64B-coalesced SM86 INT8 Tensor-Core MoE Prefill (IQ4_XS Gate/Up + Q4_K Down, bit-exact!)
-                k_moe_prefill_tc_gate_up_iq4_xs<<<dim3(512 / 32, max_u), 128, 0, s.comp_s>>>(
+                // 64B-coalesced SM86 INT8 Tensor-Core MoE Prefill (parallel 64-tok tiles, 256 threads!)
+                k_moe_prefill_tc_gate_up_iq4_xs<<<dim3(512 / 32, max_tiles), 256, 0, s.comp_s>>>(
                     lw.ffn_gate_up_exps_iq4, s.b_cur_qs, s.b_cur_d,
-                    s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_tok, s.b_moe_pair_hid);
+                    s.b_moe_tile_e, s.b_moe_tile_p0, s.b_moe_tile_nt, s.b_moe_n_tiles,
+                    s.b_moe_pair_tok, s.b_moe_pair_hid);
                 k_quant_moe_pairs_to_q8<<<T * 8, 128, 0, s.comp_s>>>(
                     s.b_moe_pair_hid, s.b_moe_uniq_off, s.b_moe_n_uniq,
                     s.b_moe_pair_qs, s.b_moe_pair_d, s.b_moe_pair_s);
-                k_moe_prefill_tc_down_q4_k<<<dim3(2048 / 64, max_u), 128, 0, s.comp_s>>>(
+                k_moe_prefill_tc_down_q4_k<<<dim3(2048 / 64, max_tiles), 256, 0, s.comp_s>>>(
                     lw.ffn_down_exps_q4k, s.b_moe_pair_qs, s.b_moe_pair_d, s.b_moe_pair_s,
-                    s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_out);
+                    s.b_moe_tile_e, s.b_moe_tile_p0, s.b_moe_tile_nt, s.b_moe_n_tiles, s.b_moe_pair_out);
                 k_moe_reduce_det_batch<<<dim3(2048 / 256, T), 256, 0, s.comp_s>>>(
                     s.b_moe_pair_out, s.b_moe_slot2pair, s.b_moe_local_w, s.b_moe_n_local, s.b_moe_partial_f);
             } else {
@@ -1254,14 +1293,15 @@ void Qwen4Engine::record_batch_rank(
                 }
             }
         } else if (use_tc) {
-            k_moe_prefill_tc_gate_up<<<dim3(512 / 32, max_u), 128, 0, s.comp_s>>>(
+            k_moe_prefill_tc_gate_up<<<dim3(512 / 32, max_tiles), 256, 0, s.comp_s>>>(
                 lw.ffn_gate_up_exps_local, s.b_cur_qs, s.b_cur_d,
-                s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_tok, s.b_moe_pair_hid);
+                s.b_moe_tile_e, s.b_moe_tile_p0, s.b_moe_tile_nt, s.b_moe_n_tiles,
+                s.b_moe_pair_tok, s.b_moe_pair_hid);
             k_quant_moe_pairs_to_q8<<<T * 8, 128, 0, s.comp_s>>>(
                 s.b_moe_pair_hid, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_qs, s.b_moe_pair_d);
-            k_moe_prefill_tc_down<<<dim3(2048 / 64, max_u), 128, 0, s.comp_s>>>(
+            k_moe_prefill_tc_down<<<dim3(2048 / 64, max_tiles), 256, 0, s.comp_s>>>(
                 lw.ffn_down_exps_local, s.b_moe_pair_qs, s.b_moe_pair_d,
-                s.b_moe_uniq_e, s.b_moe_uniq_off, s.b_moe_n_uniq, s.b_moe_pair_out);
+                s.b_moe_tile_e, s.b_moe_tile_p0, s.b_moe_tile_nt, s.b_moe_n_tiles, s.b_moe_pair_out);
             k_moe_reduce_det_batch<<<dim3(2048 / 256, T), 256, 0, s.comp_s>>>(
                 s.b_moe_pair_out, s.b_moe_slot2pair, s.b_moe_local_w, s.b_moe_n_local, s.b_moe_partial_f);
         } else {

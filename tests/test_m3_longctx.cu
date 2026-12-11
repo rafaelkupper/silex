@@ -68,7 +68,7 @@ static int run_sparse_parity(int argc, char** argv, int mode = 0) {
     const char* qlabel = is_q8 ? "Q8_0" : "UD-IQ4_XS";
     const bool strict_det = is_q8 || !q4::silex_moe_hw16();
     const int chunk_sz = q4::silex_f32_allreduce() ? (q4::kMaxPrefillT / 2) : q4::kMaxPrefillT;
-    const char* pf_label = q4::silex_f32_allreduce() ? "TC_prefill(256)" : "TC_prefill(512)";
+    const char* pf_label = q4::silex_f32_allreduce() ? "TC_prefill(1024)" : "TC_prefill(2048)";
 
     int rc = 0;
     if (mode == 1) {

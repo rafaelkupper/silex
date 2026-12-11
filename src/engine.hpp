@@ -149,9 +149,15 @@ struct RankStateGPU {
     float*   b_ple_gated      = nullptr; // [64, 8192]
     float*   b_ple_normed     = nullptr; // [64, 8192] (preserved for commit!)
 
+    // Aliased stage scratch pool for mutually-exclusive PLE / GDN-pf / QSA / MoE (~288 MiB @ T=2048!)
+    float*   b_stage_pool      = nullptr;
+    float*   b_gdn_in_pf       = nullptr;
+    float*   b_gdn_qkv_pf      = nullptr;
+    float*   b_idx_k_save_pf   = nullptr;
+
     // Per-layer saved GDN inputs/qkv for exact rollback-safe commit!
-    float*   b_gdn_in_out[30]  = {};     // each [64, 6176]
-    float*   b_gdn_qkv_out[30] = {};     // each [64, 4096]
+    float*   b_gdn_in_out[30]  = {};     // each [kMaxVerifyT, 6176]
+    float*   b_gdn_qkv_out[30] = {};     // each [kMaxVerifyT, 4096]
     float*   b_gdn_rec_out     = nullptr;// [64, 2048]
     int8_t*  b_attn_out_qs     = nullptr;// [64, 2048]
     float*   b_attn_out_d      = nullptr;// [64, 64]
@@ -179,6 +185,10 @@ struct RankStateGPU {
     int32_t* b_moe_uniq_e     = nullptr; // [256]
     int32_t* b_moe_uniq_off   = nullptr; // [257]
     int32_t* b_moe_n_uniq     = nullptr; // [1]
+    int32_t* b_moe_tile_e     = nullptr; // [512] parallel 64-tok tiles (zero MoE stragglers!)
+    int32_t* b_moe_tile_p0    = nullptr; // [512]
+    int32_t* b_moe_tile_nt    = nullptr; // [512]
+    int32_t* b_moe_n_tiles    = nullptr; // [1]
     int32_t* b_moe_pair_tok   = nullptr; // [512]
     int32_t* b_moe_slot2pair  = nullptr; // [512]
     float*   b_moe_pair_hid   = nullptr; // [512, 512]
