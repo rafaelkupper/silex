@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 376" width="1200" height="376" role="img" aria-labelledby="t d">
+  <title id="t">Silex single-stream decode speed on the C++ coding prompt</title>
+  <desc id="d">Tokens per second, 5-run averages on strata_code_cpp_512: 2x 3090 NVFP4+FP8 567, 2x 3090 UD-IQ4_XS 547, 1x 3090 NVFP4+FP8 468, 1x 3090 UD-IQ4_XS 468, 2x 3090 True Q8_0 445, Strata on 1x 3090 322.</desc>
+  <defs>
+    <linearGradient id="amber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#b8591a"/>
+      <stop offset="1" stop-color="#f59a45"/>
+    </linearGradient>
+    <linearGradient id="hair" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#f59a45" stop-opacity="0"/>
+      <stop offset="0.35" stop-color="#f59a45" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#f59a45" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="card"><rect width="1200" height="376" rx="18"/></clipPath>
+  </defs>
+
+  <g clip-path="url(#card)">
+    <rect width="1200" height="376" fill="#0c0e11"/>
+    <rect width="1200" height="2" fill="url(#hair)"/>
+  </g>
+  <rect x="0.5" y="0.5" width="1199" height="375" rx="17.5" fill="none" stroke="#23272e"/>
+
+  <g font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace">
+    <text x="36" y="50" font-size="15" letter-spacing="2.2" fill="#8b929c">SINGLE-STREAM DECODE · C++ CODING PROMPT</text>
+    <text x="1164" y="50" font-size="15" letter-spacing="2.2" fill="#8b929c" text-anchor="end">TOK/S</text>
+
+    <!-- gridlines: x = 320 + value * 1.2 -->
+    <g stroke="#1b1f25" stroke-width="1">
+      <path d="M320 74V314M560 74V314M800 74V314M1040 74V314"/>
+    </g>
+
+    <!-- tracks -->
+    <g fill="#15181d">
+      <rect x="320" y="86" width="720" height="18" rx="4"/>
+      <rect x="320" y="124" width="720" height="18" rx="4"/>
+      <rect x="320" y="162" width="720" height="18" rx="4"/>
+      <rect x="320" y="200" width="720" height="18" rx="4"/>
+      <rect x="320" y="238" width="720" height="18" rx="4"/>
+      <rect x="320" y="284" width="720" height="18" rx="4"/>
+    </g>
+
+    <!-- bars -->
+    <g fill="url(#amber)">
+      <rect x="320" y="86" width="680.3" height="18" rx="4"/>
+      <rect x="320" y="124" width="656.8" height="18" rx="4"/>
+      <rect x="320" y="162" width="561.7" height="18" rx="4"/>
+      <rect x="320" y="200" width="561.4" height="18" rx="4"/>
+      <rect x="320" y="238" width="534.5" height="18" rx="4"/>
+    </g>
+    <rect x="320" y="284" width="385.9" height="18" rx="4" fill="#4a505a"/>
+
+    <!-- labels -->
+    <g font-size="17" fill="#c9cdd3">
+      <text x="36" y="101">2× 3090 · NVFP4+FP8</text>
+      <text x="36" y="139">2× 3090 · UD-IQ4_XS</text>
+      <text x="36" y="177">1× 3090 · NVFP4+FP8</text>
+      <text x="36" y="215">1× 3090 · UD-IQ4_XS</text>
+      <text x="36" y="253">2× 3090 · True Q8_0</text>
+      <text x="36" y="299" fill="#8b929c">1× 3090 · Strata</text>
+    </g>
+
+    <!-- values -->
+    <g font-size="19" font-weight="700" fill="#ffffff" text-anchor="end">
+      <text x="1164" y="102" fill="#f59a45">567</text>
+      <text x="1164" y="140">547</text>
+      <text x="1164" y="178">468</text>
+      <text x="1164" y="216">468</text>
+      <text x="1164" y="254">445</text>
+      <text x="1164" y="300" fill="#8b929c" font-weight="400">322</text>
+    </g>
+
+    <!-- baseline separator and axis -->
+    <path d="M36 270H1164" stroke="#1b1f25" stroke-width="1"/>
+    <g font-size="13" fill="#6b727c" text-anchor="middle">
+      <text x="320" y="340">0</text>
+      <text x="560" y="340">200</text>
+      <text x="800" y="340">400</text>
+      <text x="1040" y="340">600</text>
+    </g>
+  </g>
+</svg>

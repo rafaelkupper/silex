@@ -1,50 +1,161 @@
 <p align="center">
-  <img src="assets/silex-banner.png" alt="Silex — SM86 CUDA Inference Engine" width="100%" />
+  <img src="assets/silex-banner.png" alt="Silex: SM86 CUDA inference engine" width="100%" />
 </p>
 
 <h1 align="center">Silex</h1>
 
 <p align="center">
-  <strong>Zero-dependency C++20 / CUDA SM86 core inference engine for Qwen4-35B-A3B on RTX 3090</strong><br/>
-  No cuBLAS · No PyTorch · No NCCL · No NVLink · Native GGUF + Hugging Face NVFP4/FP8 · OpenAI HTTP/SSE Server
+  <strong>Qwen4-35B-A3B at 487 tok/s on two RTX 3090s.</strong><br/>
+  A zero-dependency C++20 / CUDA inference engine with an OpenAI-compatible server.
 </p>
 
 <p align="center">
-  <img src="assets/silex-metrics.png" alt="Silex Headline Metrics — 487 tok/s 2×3090 Real Coding, 567 tok/s Peak Code, 422 tok/s 1×3090 Real Coding, 5.4K tok/s TC Prefill, 1,109 tok/s 16-Slot Batching" width="100%" />
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#fidelity">Fidelity</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#configuration">Configuration</a>
 </p>
 
-### Headline Performance *(5-run averages, stock `370 W / 350 W`, compiled-in defaults, PCIe 3.0 PHB — no NVLink / no CUDA P2P; raw JSON in [`benchmarks/dec11/`](benchmarks/dec11/))*
+<p align="center">
+  <img src="assets/silex-metrics.png" alt="Silex headline metrics: 487 tok/s real coding on 2× 3090, 567 tok/s peak code, 422 tok/s real coding on 1× 3090, 5.4K tok/s Tensor-Core prefill, 1,109 tok/s 16-slot batching" width="100%" />
+</p>
 
-| Profile | Real Coding *(LRU, `low` / `med` / `high`, `T=0.6`, 0-KL)* | Max Single-Stream *(C++ LRU / copy-edit)* | Prefill *(HTTP `1K–16K`, SM86 TC)* | Max Batch *(16-slot greedy / sampled)* |
-|---|---:|---:|---:|---:|
-| **`2× RTX 3090 · NVFP4+FP8`** *(HF safetensors, `128K` ctx)* | **`436` / `480` / `487 tok/s`** *(511 pk)* | **`567 tok/s`** *(598 pk · **835** edit)* | **`4,265–4,603 tok/s`** | **`1,109` / `1,103 tok/s`** |
-| **`2× RTX 3090 · UD-IQ4_XS`** *(GGUF, `128K` ctx)* | **`471` / `483` / `476 tok/s`** *(517 pk)* | **`547 tok/s`** *(576 pk · **821** edit)* | **`4,394–4,673 tok/s`** | **`1,097` / `1,086 tok/s`** |
-| **`2× RTX 3090 · True Q8_0`** *(GGUF, `64K` ctx)* | **`330` / `388` / `397 tok/s`** *(408 pk)* | **`445 tok/s`** *(476 math · **738** edit)* | **`4,361–4,689 tok/s`** | **`883` / `847 tok/s`** |
-| **`1× RTX 3090 · NVFP4+FP8`** *(HF safetensors, `64K` ctx)* | **`385` / `402` / `402 tok/s`** *(422 pk)* | **`468 tok/s`** *(482 pk · **712** edit)* | **`4,874–5,276 tok/s`** | **`803` / `793 tok/s`** |
-| **`1× RTX 3090 · UD-IQ4_XS`** *(GGUF, `64K` ctx, GPU 0 idle)* | **`422` / `412` / `417 tok/s`** *(511 pk)* | **`468 tok/s`** *(474 math · **691** edit)* | **`5,026–5,406 tok/s`** | **`792` / `783 tok/s`** |
+Silex is a from-scratch engine for one model on one GPU family: Qwen4-35B-A3B on Ampere (SM86). It uses no cuBLAS, PyTorch, or NCCL, runs two cards over plain PCIe 3.0 without NVLink, and serves an OpenAI-compatible HTTP/SSE API.
 
-**Engine overview**
-- **Dual native weight formats (zero conversion required):** Auto-detects both **GGUF** (`UD-IQ4_XS` and `True Q8_0`) and **Hugging Face ModelOpt sharded `NVFP4 + FP8` safetensors** directories on `--trunk` (supporting native `shard_0..127` FP8 PLE shards or an optional `--ple` `Q8_0` shard). On SM86, `2 × E2M1 = {0, ±1, ±2, ±3, ±4, ±6, ±8, ±12}` is bit-exact in `int8_t`, enabling 6-instruction PTX `prmt.b32` unpacking + 4-instruction bit-exact OCP FP8 `E4M3FN` scaling into `512`-thread `hw16` MoE Gate+Up, `HW16` MoE Down, split-`k16` INT8 Tensor-Core NVFP4 prefill, and `BF16 → MatQ6_K_SOA` `lm_head` (`+293–804 MiB` extra free VRAM over `UD-IQ4_XS`).
-- **Full `qwen4exp` hybrid architecture:** 30 GDN + 10 Sparse Top-512 QSA (unified `<int TP>` kernels across 1-GPU & 2-GPU; deterministic Lightning Indexer verified `0 / 522,240` mismatches across decode/prefill/ragged kernels given identical keys, and `105/105` exact `512/512` GPU-vs-CPU top-512 radix matches on 40-layer runs) + 4-stream Hyper-Connections + Layer-1 PLE + 256-expert MoE + Looped `T=2` adapter + native runtime control-vector (`--cvec`) projection & `0 MiB` VRAM CPU Vision.
-- **Exact speculative decoding (0-KL vs. Silex's own target distribution):** `100%`-graphed `T=2..8` greedy & stochastic verify, exact Leviathan/Chen rejection sampling with missing-mass shortlist certification + full-vocab fallback (verified via 250K–400K host Monte Carlo & GPU FP64 reference), MSE-optimal `Q4_1` Tensor-Core DFlash2 (`0.90 ms/step` with `65,536`-row draft slice and automatic full-`248K` fallback) + strict stop-at-first-peak online-EMA `OPTK` + Wide-64 Suffix drafting.
-- **Custom SM86 Tensor-Core & SOA kernels:** Full SM86 INT8/FP16/TF32 Tensor-Core prefill (`T=2048` chunking with aliased stage scratch pool, **chunkwise WY TF32 Tensor-Core GDN** keeping state `S` 100% register-resident, **parallel 64-token MoE TC tiles**, L2-swizzled double-block `Q8_0`/`Q4_1` TC GEMM, FP16 TC `Q6_K` `HC_Up`, single-pass fused `SPLIT_K=1` QSA INT8+FP16 TC → **`5.0–5.4K tok/s`** HTTP / **`5.67K tok/s`** raw on `1× 3090` and **`4.5–4.7K tok/s`** on `2× 3090`), selective GPU MSE-optimal `Q4_1` MMA dense projections (`SILEX_DENSE_Q41=21` on 4-bit profiles, `0` on `True Q8_0`), bounds-checked native `MatQ6_K_SOA` `lm_head`, `512`-thread `hw16` `IQ4_XS` & `NVFP4` MoE, dynamic EP=2 shared-expert replication (`212/256` shared experts at `SILEX_EP_RESERVE_GB=13.5`), lock-free `6.5 µs` PCIe PHB doorbell AllReduce, and `128K–256K` paged `int8` KV cache.
+- **Fast single stream.** 436 to 487 tok/s on real coding work and 567 tok/s peak on two 3090s, with exact (0-KL) speculative decoding.
+- **Fast under load.** Up to 1,109 tok/s across 16 concurrent slots and 5.4K tok/s prefill.
+- **No conversion step.** Point `--trunk` at a GGUF file or a Hugging Face ModelOpt NVFP4+FP8 safetensors directory.
+- **Verified output.** 87.5 to 93.8% top-1 agreement with `llama.cpp Q8_0`, and needle recall 3/3 at 256K.
 
-### Live Demo — `2× RTX 3090` (`128K`, `medium` Reasoning, `T=0.6`, 0-KL — Unedited)
+## Demo
 
 <video src="assets/silex-demo.mp4" controls muted autoplay loop playsinline width="100%"></video>
 
-*[Direct link: `assets/silex-demo.mp4`](assets/silex-demo.mp4) — Real-time unedited recording of `Real Coding` (`reasoning_effort=medium`, `T=0.6`, `top_p=0.95`, `min_p=0.05`, exact `0-KL` speculative decoding): generating a thread-safe O(1) Python LRU cache with per-entry monotonic TTL, singleflight stampede protection (`get_or_load`), and a 17-test `unittest` suite — **`14,403` tokens in `37.05 s`**, sustained **`390.4 tok/s`** (peak **`752 tok/s`**), `161 ms` TTFT, `50°C` GPU.*
+Unedited and in real time: **14,403 tokens in 37 s** on `2× RTX 3090` (`medium` reasoning, `T=0.6`, 0-KL). [Direct link to the video](assets/silex-demo.mp4).
 
----
+<details>
+<summary><strong>Prompt and settings</strong></summary>
 
-## Decode Speed vs Hardware Cost
+- **Prompt:** a thread-safe O(1) Python LRU cache with per-entry monotonic TTL, singleflight stampede protection (`get_or_load`), and a 17-test `unittest` suite.
+- **Settings:** `128K` context, `reasoning_effort=medium`, `T=0.6`, `top_p=0.95`, `min_p=0.05`, exact `0-KL` speculative decoding.
+- **Result:** `14,403` tokens in `37.05 s`, sustained `390.4 tok/s` (peak `752 tok/s`), `161 ms` TTFT, `50°C` GPU.
 
-![Silex on Qwen4-35B-A3B Decode Speed vs Hardware Cost](assets/cost-vs-speed-silex-overlay.png)
-*Base chart by [@vinrambone](https://x.com/vinrambone). On the 512-token C++ LRU-cache coding prompt (`strata_code_cpp_512`), Silex now reaches **`567 tok/s`** on `2× 3090 NVFP4+FP8`, **`547 tok/s`** on `2× 3090 UD-IQ4_XS`, **`468 tok/s`** on `1× 3090`, and **`445 tok/s`** on `2× 3090 True Q8_0` (spanning **`260–835 tok/s`** across the full 16-prompt suite below).*
+</details>
 
----
+## Quickstart
 
-## Verified Performance (Dual & Single RTX 3090, Stock `370 W / 350 W`, PCIe 3.0 PHB, No NVLink)
+> [!NOTE]
+> Needs one or two NVIDIA Ampere SM86 GPUs (`RTX 3090`, 24 GB VRAM each), CUDA Toolkit (`nvcc` 12.x / 13.x), `g++` with C++20 support, `make`, and Python 3.10+. For other CUDA architectures, override `ARCH=sm_89` / `sm_80` at build time. The files to download are listed under *Model files* below.
+
+```bash
+# 1. Run host-only C++20 & Python server unit tests (no GPU / no CUDA required!)
+make test-cpu
+
+# 2. Build both CUDA daemons and all GPU test/benchmark binaries
+make -j8 all
+# Produces: build/silex-daemon, build/silex-1gpu-daemon, and tests in build/
+
+# 3. Install Hugging Face tokenizer library for the OpenAI server
+pip install tokenizers
+```
+
+Then serve on two GPUs with `128K` context and 16 slots, straight from a Hugging Face ModelOpt NVFP4+FP8 directory:
+
+```bash
+export MODELS_DIR=/path/to/models/Qwen4-35B-A3B
+
+# Hugging Face ModelOpt NVFP4+FP8 safetensors directory (zero conversion):
+python3 server/server.py \
+  --daemon ./build/silex-daemon \
+  --trunk /path/to/Qwen4-35B-A3B-NVFP4 \
+  --tokenizer "$MODELS_DIR/tokenizer.json" \
+  --dflash2 "$MODELS_DIR/dflash2-q4_0-sel4.pack" \
+  --loop-adapter "$MODELS_DIR/Qwen4-35B-A3B-Loop.safetensors" \
+  --max-seq 131072 --max-slots 16 \
+  --model-id silex-nvfp4-2gpu \
+  --host 127.0.0.1 --port 8089
+```
+
+Point any OpenAI client at `http://127.0.0.1:8089/v1`. The server answers `POST /v1/chat/completions` (streaming and non-streaming), `GET /v1/models`, and `GET /health`.
+
+<details>
+<summary><strong>Single RTX 3090</strong></summary>
+
+`64K` context on one card: `468 tok/s` C++ LRU, `402–422 tok/s` real coding, `5.4K tok/s` prefill, `803 tok/s` 16-slot decode.
+
+```bash
+python3 server/server.py \
+  --daemon ./build/silex-1gpu-daemon \
+  --trunk /path/to/Qwen4-35B-A3B-NVFP4 \
+  --tokenizer "$MODELS_DIR/tokenizer.json" \
+  --dflash2 "$MODELS_DIR/dflash2-q4_0-sel4.pack" \
+  --max-seq 65536 --max-slots 16 --gpu-id 1 \
+  --model-id silex-nvfp4-1gpu \
+  --host 127.0.0.1 --port 8090
+```
+
+</details>
+
+<details>
+<summary><strong>GGUF weights (UD-IQ4_XS, True Q8_0)</strong></summary>
+
+Replace the `--trunk` line of either command and add `--ple`:
+
+```bash
+# UD-IQ4_XS
+  --trunk "$MODELS_DIR/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf" \
+  --ple "$MODELS_DIR/Qwen4-35B-A3B-PLE-Q8_0.gguf" \
+
+# True Q8_0 (2× RTX 3090, 64K context)
+  --trunk "$MODELS_DIR/qwen4-35b-a3b-Q8_0-trunk40.gguf" \
+  --ple "$MODELS_DIR/Qwen4-35B-A3B-PLE-Q8_0.gguf" \
+  --max-seq 65536 \
+```
+
+An NVFP4 directory that omits the FP8 PLE shards `00001..00005` also needs `--ple "$MODELS_DIR/Qwen4-35B-A3B-PLE-Q8_0.gguf"`.
+
+</details>
+
+<details>
+<summary><strong>Model files</strong></summary>
+
+Expected in `MODELS_DIR`:
+
+| File | Required? | Purpose |
+|---|---|---|
+| `qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf` *(or `Q8_0-trunk40.gguf`, **or** HF ModelOpt `NVFP4+FP8` safetensors dir)* | **Yes** | 40-layer Qwen4-35B-A3B trunk weights (GGUF trunk **or** sharded Hugging Face ModelOpt NVFP4+FP8 directory with `model.safetensors.index.json`, auto-detected) |
+| `Qwen4-35B-A3B-PLE-Q8_0.gguf` *(or `Q8_0-00002-of-00002.gguf`)* | **GGUF only** *(optional for NVFP4)* | Host-resident `Q8_0` `per_layer_token_embd.weight` (`~20B` N-gram table, stays in system RAM via `mmap`). Full HF NVFP4+FP8 directories with `shard_0..127` FP8 PLE shards work without `--ple`. |
+| `tokenizer.json` | **Yes** | Standard Hugging Face Qwen4 tokenizer file (from the model repo) |
+| `dflash2-q4_0-sel4.pack` *(or `dflash2-qwen4-35b-a3b-q8.pack`)* | Recommended | DFlash2 speculative drafter pack |
+| `Qwen4-35B-A3B-Loop.safetensors` | Optional | Native Looped `T=2` reasoning adapter (`strata_dual_coda_loop_v1`) |
+| `qwen4-35b-a3b-cvec-nht.gguf` | Optional | Runtime refusal/behavior control vector |
+| `mmproj-BF16.gguf` | Optional | Multimodal projector for `0 MiB` VRAM CPU Vision (requires `--vision-exe`) |
+
+</details>
+
+See [configs/llama-swap.example.yaml](configs/llama-swap.example.yaml) for a ready-to-adapt `llama-swap` configuration and [configs/custom-profile.example.env](configs/custom-profile.example.env) for optional machine/workload tuning overrides.
+
+## Benchmarks
+
+Five-run averages at stock power limits (`370 W` / `350 W`) with compiled-in defaults, over PCIe 3.0 PHB with no NVLink and no CUDA P2P. Raw JSON is in [`benchmarks/dec11/`](benchmarks/dec11/).
+
+<p align="center">
+  <img src="assets/silex-single-stream.svg" alt="Single-stream decode on the C++ coding prompt, tok/s: 2× 3090 NVFP4+FP8 567, 2× 3090 UD-IQ4_XS 547, 1× 3090 NVFP4+FP8 468, 1× 3090 UD-IQ4_XS 468, 2× 3090 True Q8_0 445, Strata on 1× 3090 322" width="100%" />
+</p>
+
+| Profile | Context | Real coding<br/>low / med / high | Peak code | Prefill | 16 slots |
+|---|---|---:|---:|---:|---:|
+| **2× RTX 3090** · NVFP4+FP8 | 128K | 436 / 480 / **487** | **567** | 4.3K to 4.6K | **1,109** |
+| **2× RTX 3090** · UD-IQ4_XS | 128K | 471 / 483 / 476 | 547 | 4.4K to 4.7K | 1,097 |
+| **2× RTX 3090** · True Q8_0 | 64K | 330 / 388 / 397 | 445 | 4.4K to 4.7K | 883 |
+| **1× RTX 3090** · NVFP4+FP8 | 64K | 385 / 402 / 402 | 468 | 4.9K to 5.3K | 803 |
+| **1× RTX 3090** · UD-IQ4_XS | 64K | 422 / 412 / 417 | 468 | **5.0K to 5.4K** | 792 |
+
+All values are tok/s. *Real coding* is a 4K-token Python LRU-cache task at three reasoning efforts, sampled at `T=0.6` with exact 0-KL speculative decoding. *Peak code* is the 512-token C++ LRU-cache prompt (`strata_code_cpp_512`). *Prefill* is HTTP ingest of `1K–16K` fresh prompt tokens. *16 slots* is greedy aggregate decode across 16 concurrent requests.
+
+<details>
+<summary><strong>All workloads and gates</strong></summary>
 
 All shootout and aggregate rows below are **5-run unseeded averages** with compiled-in hardware-neutral defaults (`SILEX_EP_G1_WT=100`, `SILEX_DF2_VOCAB=65536`, `SILEX_MOE_HW16=1`; raw JSON archived in [`benchmarks/dec11/`](benchmarks/dec11/)) on a single unified server per profile (`128K/16` on `2× 3090` 4-bit profiles; `64K/16` on `1× 3090` and `2× 3090 True Q8_0`). Raw `T=1` decode is a 10-prompt mean via `verify_m1_parity.py`, and HTTP prefill is a 3-rep mean (`1K–16K` fresh prompt tokens):
 
@@ -67,9 +178,12 @@ All shootout and aggregate rows below are **5-run unseeded averages** with compi
 | **Free VRAM @ Target Context + DFlash2** | **`2.21 / 2.81 GiB`** (`212` sh) | `1.43 / 2.19 GiB` (`212` sh) | **`1.67 GiB`** (`GPU 0` idle) | `1.39 GiB` (`GPU 0` idle) | `0.81 / 3.08 GiB` |
 | **Fidelity vs `llama.cpp Q8_0` (48-Ckpt)** | `42/48` (`87.5%`), KL `0.1058` (max `0.57`) | `43/48` (`89.6%`), KL `0.1175` (max `1.59`) | `42/48` (`87.5%`), KL `0.1205` (max `0.59`) | `44/48` (`91.7%`), KL `0.0948` (max `0.76`) | `45/48` (`93.8%`), KL `0.0620` (max `0.41`) |
 
-### Complete 16-Prompt Shootout + Real Coding `low`/`medium`/`high` (`tests/bench_shootout.py`, 5-Run Averages)
+</details>
 
-Reporting **every prompt** in the suite without omission (5-run unseeded means archived in [`benchmarks/dec11/`](benchmarks/dec11/)):
+<details>
+<summary><strong>Full 16-prompt shootout</strong></summary>
+
+From `tests/bench_shootout.py`, including real coding at `low` / `medium` / `high`. Reporting **every prompt** in the suite without omission (5-run unseeded means archived in [`benchmarks/dec11/`](benchmarks/dec11/)):
 
 | Prompt (`300–512` tok; `real_coding` = Python LRU `4,096` tok) | `Strata 1×` | `Silex 1× NVFP4` | `Silex 1× IQ4` | `Silex 2× NVFP4` (`128K`) | `Silex 2× IQ4` (`128K`) | `Silex 2× Q8` (`64K`) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -90,11 +204,14 @@ Reporting **every prompt** in the suite without omission (5-run unseeded means a
 | `looped_t2_think_256` *(greedy, Looped `T=2`)* | — | *N/A* | *N/A* | `120.1` | **`120.2`** | `111.1` |
 | **`real_coding_med_samp_t2`** *(LRU `med`, `T=2`)* | — | *N/A* | *N/A* | `116.8` | **`116.9`** | `108.9` |
 
-*Testbed & defaults:* Dual RTX 3090 workstation over PCIe 3.0 PHB (no NVLink / no CUDA P2P) where GPU 0 quarantines `41` bad `64 MiB` slabs at startup (`19.25 GiB` clean), stock power limits (`370 W` GPU 0 / `350 W` GPU 1) with `--cool-below 72` thermal pacing (peak `58–62°C` GPU 0, `77–80.6°C` GPU 1, zero thermal throttle). All runs use compiled-in hardware-neutral defaults (`SILEX_EP_G1_WT=100`, `SILEX_DF2_VOCAB=65536` with exact fallback to full `248,320`, online-EMA `OPTK` — see [`configs/custom-profile.example.env`](configs/custom-profile.example.env)). On greedy head-to-head prompts, both `1× 3090` Silex profiles beat `1× 3090` Strata on **9 of 9** prompts (`+5.6%` to `+50.4%`).
+On greedy head-to-head prompts, both `1× 3090` Silex profiles beat `1× 3090` Strata on **9 of 9** prompts (`+5.6%` to `+50.4%`).
 
-### Concurrent Aggregate Scaling (`B = 1, 8, 16`, 256 tokens/request, 5-Run Averages)
+</details>
 
-Measured via [`tests/bench_aggregate.py`](tests/bench_aggregate.py) (`--repeats 5`, unseeded) against `/v1/chat/completions` with distinct coding/systems prompts. `B = 1` runs DFlash2 + Wide-64 Suffix speculative decoding; `B = 2..16` runs lazy-captured per-`B` CUDA-Graphed ragged continuous batching (both greedy `T=0.0` and sampled with exact per-slot `inv_temp` and deterministic top-512 sparse Lightning Indexer parity past `2,048` tokens):
+<details>
+<summary><strong>Concurrent scaling at B = 1, 8, 16</strong></summary>
+
+256 tokens per request, 5-run averages. Measured via [`tests/bench_aggregate.py`](tests/bench_aggregate.py) (`--repeats 5`, unseeded) against `/v1/chat/completions` with distinct coding/systems prompts. `B = 1` runs DFlash2 + Wide-64 Suffix speculative decoding; `B = 2..16` runs lazy-captured per-`B` CUDA-Graphed ragged continuous batching (both greedy `T=0.0` and sampled with exact per-slot `inv_temp` and deterministic top-512 sparse Lightning Indexer parity past `2,048` tokens):
 
 | Silex Profile (Context / Slots) | `B = 1` Greedy (`spec`) | `B = 8` Greedy Dec / Wall (`per-user`) | `B = 8` Sampled Dec / Wall (`per-user`) | `B = 16` Greedy Dec / Wall (`per-user`) | `B = 16` Sampled Dec / Wall (`per-user`) | Free VRAM |
 |---|---:|---:|---:|---:|---:|---|
@@ -106,24 +223,38 @@ Measured via [`tests/bench_aggregate.py`](tests/bench_aggregate.py) (`--repeats 
 
 *KV pool reservation & scheduling:* `--max-seq` sets the shared paged KV pool capacity across all concurrent slots (`128`-token pages). `server/server.py` defaults `max_tokens` to `4096` and checks both physically free KV pages and active requests' remaining reservations (`daemon_common.hpp`), with bounded head-of-line bypass (`kMaxHolBypasses = 4`). Invalid/oversized prompts fail fast with **HTTP `400`**; unrecoverable KV exhaustion fails cleanly with **HTTP `503`** rather than writing past page bounds.
 
----
+</details>
 
-## Output Fidelity & Long-Context Verification
+<details>
+<summary><strong>Test bed and methodology</strong></summary>
 
-### 1. Short-Context 48 Checkpoints + 10 Greedy Rollouts vs `llama.cpp Q8_0` (`verify_m1_parity.py`)
+Dual RTX 3090 workstation over PCIe 3.0 PHB (no NVLink / no CUDA P2P) where GPU 0 quarantines `41` bad `64 MiB` slabs at startup (`19.25 GiB` clean), stock power limits (`370 W` GPU 0 / `350 W` GPU 1) with `--cool-below 72` thermal pacing (peak `58–62°C` GPU 0, `77–80.6°C` GPU 1, zero thermal throttle). All runs use compiled-in hardware-neutral defaults (`SILEX_EP_G1_WT=100`, `SILEX_DF2_VOCAB=65536` with exact fallback to full `248,320`, online-EMA `OPTK` — see [`configs/custom-profile.example.env`](configs/custom-profile.example.env)).
 
-Measured across **48 teacher-forced Top-20 logprob checkpoints** (Python code, math, systems prose, JSON) and **10 greedy rollouts** against `llama.cpp Q8_0` (`sim-llamacpp-q8-nospec`, raw JSON in [`benchmarks/dec11/`](benchmarks/dec11/)):
+</details>
 
-| Silex Profile (`prefill` ingest, compiled-in defaults) | 48-Ckpt Top-1 | Mean KL | Median KL | Max KL | 10 Greedy Rollouts (Exact / Char Sim) |
-|---|---:|---:|---:|---:|---|
-| **`2× RTX 3090 True Q8_0`** | **`45/48` (`93.8%`)** | **`0.0620`** | **`0.0242`** | **`0.4067`** | `4/10` (`0.7654`) |
-| **`1× RTX 3090 UD-IQ4_XS`** | **`44/48` (`91.7%`)** | **`0.0948`** | **`0.0270`** | `0.7571` | `5/10` (`0.7025`) |
-| **`2× RTX 3090 UD-IQ4_XS`** | **`43/48` (`89.6%`)** | `0.1175` | `0.0382` | `1.5948` | `6/10` (`0.7254`) |
-| **`2× RTX 3090 NVFP4+FP8`** *(HF ModelOpt)* | **`42/48` (`87.5%`)** | **`0.1058`** | `0.0544` | **`0.5728`** | `4/10` (`0.6688`) |
-| **`1× RTX 3090 NVFP4+FP8`** *(HF ModelOpt)* | **`42/48` (`87.5%`)** | `0.1205` | `0.0522` | **`0.5945`** | `4/10` (`0.6838`) |
-| *Reference quant floor: `llama.cpp UD-IQ4_XS` vs `llama.cpp Q8_0`* | *`40/48` (`83.3%`)* | *`0.1003`* | *`0.0416`* | — | *`4/10` (`0.8258`)* |
+### Speed against hardware cost
 
-### 2. Long-Context & Sparse QSA Verification (`2.5K–256K` tok)
+<p align="center">
+  <a href="assets/cost-vs-speed-silex-overlay.png"><img src="assets/cost-vs-speed-silex-overlay.png" alt="Silex on Qwen4-35B-A3B: decode speed vs hardware cost" width="640" /></a>
+</p>
+
+*Base chart by [@vinrambone](https://x.com/vinrambone). On the 512-token C++ LRU-cache coding prompt (`strata_code_cpp_512`), Silex now reaches **`567 tok/s`** on `2× 3090 NVFP4+FP8`, **`547 tok/s`** on `2× 3090 UD-IQ4_XS`, **`468 tok/s`** on `1× 3090`, and **`445 tok/s`** on `2× 3090 True Q8_0` (spanning **`260–835 tok/s`** across the full 16-prompt suite below).*
+
+## Fidelity
+
+Compared with `llama.cpp Q8_0` (`sim-llamacpp-q8-nospec`) over 48 teacher-forced top-20 logprob checkpoints (Python code, math, systems prose, JSON) and 10 greedy rollouts, using `verify_m1_parity.py` with `prefill` ingest and compiled-in defaults. Every 4-bit profile scores above the reference 4-bit quant on top-1 agreement. Raw JSON is in [`benchmarks/dec11/`](benchmarks/dec11/).
+
+| Profile | Top-1 agreement | Mean KL | Median KL | Max KL | Greedy rollouts<br/>exact (char sim) |
+|---|---:|---:|---:|---:|---:|
+| **2× RTX 3090** · True Q8_0 | **45/48 (93.8%)** | **0.0620** | **0.0242** | **0.4067** | 4/10 (0.7654) |
+| **1× RTX 3090** · UD-IQ4_XS | 44/48 (91.7%) | 0.0948 | 0.0270 | 0.7571 | 5/10 (0.7025) |
+| **2× RTX 3090** · UD-IQ4_XS | 43/48 (89.6%) | 0.1175 | 0.0382 | 1.5948 | **6/10** (0.7254) |
+| **2× RTX 3090** · NVFP4+FP8 | 42/48 (87.5%) | 0.1058 | 0.0544 | 0.5728 | 4/10 (0.6688) |
+| **1× RTX 3090** · NVFP4+FP8 | 42/48 (87.5%) | 0.1205 | 0.0522 | 0.5945 | 4/10 (0.6838) |
+| *Reference: `llama.cpp UD-IQ4_XS`* | *40/48 (83.3%)* | *0.1003* | *0.0416* | | *4/10 (0.8258)* |
+
+<details>
+<summary><strong>Long-context and sparse-attention verification (2.5K to 256K tokens)</strong></summary>
 
 - **20-Prompt Cross-Ingest Anchor KL Sweep (`2.5K–2.7K` tok, `make verify-kl-sweep`):** **7/7 configs PASS** (`Top-1 >= 90%`, `mean KL(pf||t1) <= 0.18`, `mean JS <= 0.04` across `2-GPU Q8_0`, `2-GPU UD-IQ4_XS`, and `1-GPU UD-IQ4_XS`; `Q8_0` router and `F32` router statistically tied at `96.7%` vs `95.0%` Top-1 over 60 trials; log in [`benchmarks/longctx_kl_sweep.txt`](benchmarks/longctx_kl_sweep.txt)).
 - **Graphed Speculative Verify (`T=6`) vs `T=1` Step (Sparse QSA Active):**
@@ -134,103 +265,76 @@ Measured across **48 teacher-forced Top-20 logprob checkpoints** (Python code, m
   - `2-GPU True Q8_0`: **`24/24` (`100.0%`)** Top-1, `mean KL(v||t1) = 0.0348` (`2.6K` & `8K`).
 - **Context Scaling & Needle Recall:** `L39` cosine stays bounded across `2.6K → 32K` (`0.88–0.96`), deterministic top-512 radix selection matches CPU `512/512` across `105/105` real 40-layer checks (`0 / 522,240` kernel mismatches), and needle recall passes **`3/3` @ `64K`**, **`3/3` @ `128K`**, and **`3/3` @ `256K`**.
 
-*Numerical trade-offs:*
+</details>
+
+<details>
+<summary><strong>Numerical trade-offs</strong></summary>
+
 - **Native `MatQ6_K_SOA` `lm_head` & `Q4_1` dense projections (`SILEX_DENSE_Q41=21` on 4-bit profiles):** Keeps `ssm_out` and `attn_out` in `Q8_0` (`True Q8_0` keeps all dense layers in `Q8_0`); opt out via `SILEX_NO_Q6K=1` or `SILEX_DENSE_Q41=0`.
 - **Fused `atomicAdd` MoE Down (4-bit profiles):** Saves `-0.156 ms/step` with non-deterministic FP32 reduction order; `True Q8_0` uses deterministic reduction (`seed=42` bit-exact).
 - **Exact `0-KL` Stochastic Speculative Sampling (`temperature > 0`):** Leviathan/Chen rejection sampling (plus opt-in Sun et al. Block Verification via `SILEX_BLOCK_VERIFY=1`) over merged top-256 sharded logits with exact global `sum_exp` (`1.29e-7` relative error vs FP64 CPU in `tests/test_gpu_sampler_verify.cu`), missing-mass shortlist certification + automatic full-vocab fallback, and strict stop-at-first-peak online-EMA `OPTK` (`TV = 0.00423` over 250K Monte Carlo trials).
 
----
+</details>
 
-## Key Engineering Highlights
+## How it works
 
-1. **Lock-Free 64-Bit PCIe PHB Doorbell AllReduce (`6.5 µs` @ `T=1`, `+4.36 µs` net overlapped cost vs. NCCL's `~50–80 µs`):**
-   Mapped pinned host buffers with `uint64_t` monotonic sequence counters, writer-side `__threadfence_system()`, `st_release_sys_u64` / `ld_acquire_sys_u64`, bounded peer-fault timeouts (`clock64()` → `__trap()`), `512`-thread packed FP16 transfers (`uint4`), and MoE AllReduce overlapped on `copy_s` behind Shared Expert compute.
-2. **SM86-Native Packed SOA & Tensor-Core Kernels (`85–93%` GDDR6X Bandwidth):**
-   - **6-instruction bit-exact PTX `prmt.b32` `512`-thread `hw16` MoE Gate+Up** for both `IQ4_XS` and `NVFP4` (`2 × E2M1` exact in `int8_t`, 4-inst OCP FP8 `E4M3FN`) + **fused atomic `HW16` `Q4_K` & `NVFP4` MoE Down** + **dynamic EP=2 auto-replicated shared experts** (`212/256` shared experts at `SILEX_EP_RESERVE_GB=13.5`).
-   - **Bounds-checked native `MatQ6_K_SOA` `lm_head`** (both GGUF `Q6_K` and HF `BF16 → Q6_K_SOA` host packer), L2-resident `Q8_0` DP4A `hc_up` (`SILEX_Q6K_HC=1` opt-in), `4×`-parallel Hyper-Connections combine+norm, `splitk8` HC Down, and `1×`-W-read Shared Expert GU + `Q8_1` DP4A Down.
-   - **Pure-PTX SM86 `T=2048` Tensor-Core Prefill:** Chunkwise WY TF32 Tensor-Core GDN (100% register-resident state `S`), parallel 64-token INT8 TC MoE tiles (`IQ4_XS`, `Q4_K`, `NVFP4`, `Q8_0`), L2-swizzled double-block `Q8_0`/`Q4_1` TC GEMM, and fused single-pass `SPLIT_K=1` QSA INT8+FP16 TC FlashAttention.
-3. **Full Per-GPU CUDA Graphs + Unified Online-EMA `SpecDraftPolicy` + DFlash2 + Wide-64 Suffix Drafting:**
-   Whole-model CUDA Graphs for `T=1`, `T=2..8` & `16` greedy & stochastic verify, `T=2048` TC prefill, `commit[1..8]`, and `B=1..16` greedy & stochastic ragged decode, paired with a CUDA-Graphed `Q4_1` TC DFlash2 drafter (`0.90 ms/step` with default `SILEX_DF2_VOCAB=65536` + exact full-`248K` fallback) and Wide-64 SuffixDrafter.
-4. **Hardened Serving & Continuous Batching Layer:**
-   - `256K` Paged `int8` QSA KV Cache + 4-token compressed `int8` Lightning Indexer + deterministic 32-bit radix + CTA prefix-sum top-512 selector.
-   - Shared continuous-batching scheduler (`src/daemon_common.hpp`) with `max_tokens`-aware KV reservation, HTTP `400`/`503` enforcement, disconnect `CANCEL <rid>` slot reclamation, `stop` sequences, `top_k`, `tool_choice`, `response_format` validation, `data:`-only default `image_url` guard, streaming `<tool_call>` deltas, multi-turn tool history, multi-image `SVE1` concatenation, overflow/bounds-checked loaders, native Looped `T=2` (`0 ms` overhead when off), runtime control-vector (`--cvec`) projection, `0 MiB` VRAM CPU Vision sidecar, and automatic `60 ms` startup bad-VRAM slab quarantine.
+```mermaid
+flowchart LR
+    client["OpenAI client"] --> server["server.py<br/>HTTP/SSE, tokenizer, tools"]
+    server --> daemon["silex-daemon<br/>scheduler, 16 slots, paged KV"]
+    daemon --> gpus["GPU 0 ⇄ GPU 1<br/>PCIe doorbell AllReduce, 6.5 µs"]
+    subgraph step["Decode step"]
+        direction LR
+        draft["Draft<br/>DFlash2 + Wide-64 suffix"] --> verify["Verify<br/>CUDA-graphed, T = 2..8"]
+        verify --> accept["Accept<br/>exact rejection sampling"]
+    end
+    daemon --> step
+```
 
----
+1. **PCIe doorbell AllReduce.** Lock-free cross-GPU sync in `6.5 µs` over plain PCIe, against roughly `50–80 µs` for NCCL.
+2. **Hand-written SM86 kernels.** Tensor-Core prefill and packed SOA decode kernels that reach `85–93%` of GDDR6X bandwidth.
+3. **Exact speculative decoding.** A small drafter proposes tokens, whole-model CUDA Graphs verify them, and rejection sampling keeps the output distribution unchanged.
+4. **Hardened serving.** Continuous batching, a `256K` paged KV cache, tools and vision, and clean HTTP `400` / `503` failures.
 
-## Requirements & Model Files Manifest
+The full kernel-level write-up is in [`docs/architecture.md`](docs/architecture.md).
 
-### Requirements
-- **GPUs:** `1×` or `2×` NVIDIA Ampere SM86 (`RTX 3090`, 24 GB VRAM each; override `ARCH=sm_89` / `sm_80` at build time for other CUDA architectures).
-- **Toolchain:** CUDA Toolkit (`nvcc` 12.x / 13.x), `g++` with C++20 support, `make`.
-- **Python (HTTP server & tests):** Python 3.10+ and `pip install tokenizers` (for standard Hugging Face `tokenizer.json`).
+<details>
+<summary><strong>Repository layout</strong></summary>
 
-### Expected Model Files (`MODELS_DIR`)
+| Path | Role |
+|---|---|
+| `src/comm_pcie.cuh` | Lock-free 64-bit PCIe PHB zero-copy doorbell `PhbAllReduce2` (`6.5 µs` @ `T=1`, bounded peer timeout) |
+| `src/gguf.{hpp,cpp}`, `src/safetensors.hpp`, `src/model_safetensors.cuh` | Zero-dependency `mmap` GGUF v3 and sharded Hugging Face ModelOpt `NVFP4 + FP8` safetensors parsers + OCP FP8 `E4M3FN` & `2*E2M1` PRMT host packers |
+| `src/quant_host.hpp`, `src/model_common.hpp`, `src/model_arena.cuh` | Pure-host GGML/Q6_K/NVFP4 dequantizers & packers, strict SOA unpackers, shape checks, shared verified GPU weight arena builder (`ArenaBuilder`, bad-VRAM quarantine, multi-threaded Q6_K/NVFP4/HC packers & PLE prefault) |
+| `src/kernels_q8.cuh`, `src/kernels_layers.cuh` | SOA `MatQ8_0` SM86 `__dp4a` GEMV, HC, PLE, GDN, QSA, MoE, LM-head |
+| `src/kernels_batch.cuh`, `src/kernels_tc.cuh`, `src/kernels_q4_1_tc.cuh` | Shared `<int TP>` (`TP=1`/`TP=2`) weight-reuse `T=1..64` verify kernels, pure-PTX SM86 `T=2048` INT8/FP16/TF32 Tensor-Core prefill (chunkwise WY TF32 GDN, parallel 64-tok IQ4_XS/Q4_K/NVFP4 MoE TC tiles, L2-swizzled `Q8_0`/`Q4_1` TC, FP16 TC `Q6_K` `hc_up`), and GPU MSE-optimal `MatQ4_1_MMA` Tensor-Core GEMM |
+| `src/quant_soa.cuh`, `src/quant_nvfp4.cuh` | 6-inst PTX `prmt.b32` `512`-thread `hw16` `IQ4_XS` & `NVFP4` MoE Gate/Up, `HW16` `Q4_K` & `NVFP4` MoE Down, & native `MatQ6_K_SOA` (`lm_head`/`hc_up`) kernels |
+| `src/kv_cache.cuh` | Shared `<int TP>` paged `int8` QSA KV cache + 4-token compressed `int8` Lightning Indexer + deterministic Top-512 radix selector |
+| `src/kernels_ragged.cuh` | Shared `<int TP>` per-slot ragged continuous batching kernels (`B = 1..16`, with sparse top-512 Lightning Indexer) |
+| `src/dflash2.{hpp,cu}`, `src/suffix_drafter.hpp`, `src/sampler.hpp`, `src/spec_policy.hpp`, `src/spec_driver.hpp` | CUDA-Graphed DFlash2, Wide-64 SuffixDrafter, certified `0-KL` & Block Verification sampler, unified stop-at-first-peak online-EMA `SpecDraftPolicy`, shared speculative step & KV page-pool driver (`run_speculative_step`) |
+| `src/loop_adapter.{hpp,cu}` | Native Looped `T=2` (`strata_dual_coda_loop_v1`) loader & LoRA/mixer kernels |
+| `src/daemon_common.hpp` | Unified continuous-batching scheduler (`SUBMIT`, `CANCEL`, `QUIT`, KV-pool OOM guards) |
+| `src/model.{hpp,cu}`, `src/engine.{hpp,cu}`, `src/server_daemon.cu` | `2× RTX 3090` (`NVFP4+FP8`, `UD-IQ4_XS` & `Q8_0`) engine & daemon (`silex-daemon`) |
+| `src/engine_1gpu.{hpp,cu}`, `src/server_daemon_1gpu.cu` | `1× RTX 3090` `EP=1/TP=1` (`NVFP4+FP8` & `UD-IQ4_XS`) engine & daemon (`silex-1gpu-daemon`) |
+| `server/server.py`, `server/tokenizer_loader.py` | OpenAI HTTP/SSE server (streaming tools, multi-turn tools, multi-image SVE1, `CANCEL`, `/health` 503) |
+| `configs/` | Portable `llama-swap.example.yaml` and optional machine/workload profile (`custom-profile.example.env`) |
+| `benchmarks/` | Raw JSON benchmark outputs (`dec11/`: 5-run sweeps across all 5 profiles — `*_t1_fidelity.json`, `*_prefill.json`, `*_shootout.json`, `*_agg_*.json`) plus long-context sparse parity & KL sweep verification logs |
+| `tests/` | Host C++20 & Python unit tests (`make test-cpu` — 27 tests, CI workflow in `.github/workflows/ci.yml`), GPU kernel verify (`test_gpu_sampler_verify.cu`), 20 frozen 2.5K–2.7K prompt fixtures (`tests/fixtures/`), `make verify-sparse`, `make verify-kl-sweep`, live GPU hardening (`verify_gpu_hardening.py`), fidelity (`verify_m1_parity.py`), shootout (`bench_shootout.py`), and concurrent aggregate (`bench_aggregate.py`) |
 
-| File | Required? | Purpose |
+</details>
+
+## Configuration
+
+All compiled-in defaults are hardware- and language-neutral and need no tuning. The three you are most likely to change:
+
+| Variable | Default | Purpose |
 |---|---|---|
-| `qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf` *(or `Q8_0-trunk40.gguf`, **or** HF ModelOpt `NVFP4+FP8` safetensors dir)* | **Yes** | 40-layer Qwen4-35B-A3B trunk weights (GGUF trunk **or** sharded Hugging Face ModelOpt NVFP4+FP8 directory with `model.safetensors.index.json`, auto-detected) |
-| `Qwen4-35B-A3B-PLE-Q8_0.gguf` *(or `Q8_0-00002-of-00002.gguf`)* | **GGUF only** *(optional for NVFP4)* | Host-resident `Q8_0` `per_layer_token_embd.weight` (`~20B` N-gram table, stays in system RAM via `mmap`). Full HF NVFP4+FP8 directories with `shard_0..127` FP8 PLE shards work without `--ple`. |
-| `tokenizer.json` | **Yes** | Standard Hugging Face Qwen4 tokenizer file (from the model repo) |
-| `dflash2-q4_0-sel4.pack` *(or `dflash2-qwen4-35b-a3b-q8.pack`)* | Recommended | DFlash2 speculative drafter pack |
-| `Qwen4-35B-A3B-Loop.safetensors` | Optional | Native Looped `T=2` reasoning adapter (`strata_dual_coda_loop_v1`) |
-| `qwen4-35b-a3b-cvec-nht.gguf` | Optional | Runtime refusal/behavior control vector |
-| `mmproj-BF16.gguf` | Optional | Multimodal projector for `0 MiB` VRAM CPU Vision (requires `--vision-exe`) |
+| `SILEX_EP_G1_WT` | `100` | Balance work between two unequal GPUs (`100` is a symmetric 50/50 split) |
+| `SILEX_EP_RESERVE_GB` | `13.5` | VRAM held back per GPU (`16.0` for `256K` KV) |
+| `SILEX_DF2_VOCAB` | `65536` | Drafter vocabulary slice (`0` always uses the full vocabulary, best for heavy CJK or multilingual work) |
 
----
-
-## Build, Host Unit Tests & Quickstart
-
-```bash
-# 1. Run host-only C++20 & Python server unit tests (no GPU / no CUDA required!)
-make test-cpu
-
-# 2. Build both CUDA daemons and all GPU test/benchmark binaries
-make -j8 all
-# Produces: build/silex-daemon, build/silex-1gpu-daemon, and tests in build/
-
-# 3. Install Hugging Face tokenizer library for the OpenAI server
-pip install tokenizers
-```
-
-### Run `2× RTX 3090` (`NVFP4+FP8` or `UD-IQ4_XS` — up to `567 tok/s` C++ LRU, `471–487 tok/s` real coding @ `128K`, `1,109 tok/s` 16-slot decode)
-
-```bash
-export MODELS_DIR=/path/to/models/Qwen4-35B-A3B
-
-# Hugging Face ModelOpt NVFP4+FP8 safetensors directory (zero conversion):
-python3 server/server.py \
-  --daemon ./build/silex-daemon \
-  --trunk /path/to/Qwen4-35B-A3B-NVFP4 \
-  --tokenizer "$MODELS_DIR/tokenizer.json" \
-  --dflash2 "$MODELS_DIR/dflash2-q4_0-sel4.pack" \
-  --loop-adapter "$MODELS_DIR/Qwen4-35B-A3B-Loop.safetensors" \
-  --max-seq 131072 --max-slots 16 \
-  --model-id silex-nvfp4-2gpu \
-  --host 127.0.0.1 --port 8089
-```
-
-*(Pass `--ple "$MODELS_DIR/Qwen4-35B-A3B-PLE-Q8_0.gguf"` if your NVFP4 directory omits the FP8 PLE shards `00001..00005`. For GGUF `UD-IQ4_XS`, pass `--trunk "$MODELS_DIR/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf" --ple ...`; for `True Q8_0`, pass `--trunk "$MODELS_DIR/qwen4-35b-a3b-Q8_0-trunk40.gguf" --ple ... --max-seq 65536`.)*
-
-### Run `1× RTX 3090` (`NVFP4+FP8` or `UD-IQ4_XS` — `468 tok/s` C++ LRU, `402–422 tok/s` real coding, `5.4K tok/s` prefill, `803 tok/s` 16-slot decode)
-
-```bash
-python3 server/server.py \
-  --daemon ./build/silex-1gpu-daemon \
-  --trunk /path/to/Qwen4-35B-A3B-NVFP4 \
-  --tokenizer "$MODELS_DIR/tokenizer.json" \
-  --dflash2 "$MODELS_DIR/dflash2-q4_0-sel4.pack" \
-  --max-seq 65536 --max-slots 16 --gpu-id 1 \
-  --model-id silex-nvfp4-1gpu \
-  --host 127.0.0.1 --port 8090
-```
-
-See [configs/llama-swap.example.yaml](configs/llama-swap.example.yaml) for a ready-to-adapt `llama-swap` configuration and [configs/custom-profile.example.env](configs/custom-profile.example.env) for optional machine/workload tuning overrides.
-
----
-
-## Configuration & Environment Variables
-
-All compiled-in defaults are hardware- and language-neutral. Optional tuning and safety overrides:
+<details>
+<summary><strong>All environment variables</strong></summary>
 
 | Variable | Default | Scope / Purpose |
 |---|---|---|
@@ -256,32 +360,8 @@ All compiled-in defaults are hardware- and language-neutral. Optional tuning and
 | `SILEX_ALLOW_LOCAL_IMAGE_PATHS` | `0` | `1` allows local filesystem paths in `image_url` (default allows `data:` base64 URIs only) |
 | `SILEX_TOKENIZER` / `SILEX_VISION_EXE` | *unset* | Optional env fallbacks for `--tokenizer` and `--vision-exe` in `server/server.py` |
 
----
-
-## Repository Layout
-
-| Path | Role |
-|---|---|
-| `src/comm_pcie.cuh` | Lock-free 64-bit PCIe PHB zero-copy doorbell `PhbAllReduce2` (`6.5 µs` @ `T=1`, bounded peer timeout) |
-| `src/gguf.{hpp,cpp}`, `src/safetensors.hpp`, `src/model_safetensors.cuh` | Zero-dependency `mmap` GGUF v3 and sharded Hugging Face ModelOpt `NVFP4 + FP8` safetensors parsers + OCP FP8 `E4M3FN` & `2*E2M1` PRMT host packers |
-| `src/quant_host.hpp`, `src/model_common.hpp`, `src/model_arena.cuh` | Pure-host GGML/Q6_K/NVFP4 dequantizers & packers, strict SOA unpackers, shape checks, shared verified GPU weight arena builder (`ArenaBuilder`, bad-VRAM quarantine, multi-threaded Q6_K/NVFP4/HC packers & PLE prefault) |
-| `src/kernels_q8.cuh`, `src/kernels_layers.cuh` | SOA `MatQ8_0` SM86 `__dp4a` GEMV, HC, PLE, GDN, QSA, MoE, LM-head |
-| `src/kernels_batch.cuh`, `src/kernels_tc.cuh`, `src/kernels_q4_1_tc.cuh` | Shared `<int TP>` (`TP=1`/`TP=2`) weight-reuse `T=1..64` verify kernels, pure-PTX SM86 `T=2048` INT8/FP16/TF32 Tensor-Core prefill (chunkwise WY TF32 GDN, parallel 64-tok IQ4_XS/Q4_K/NVFP4 MoE TC tiles, L2-swizzled `Q8_0`/`Q4_1` TC, FP16 TC `Q6_K` `hc_up`), and GPU MSE-optimal `MatQ4_1_MMA` Tensor-Core GEMM |
-| `src/quant_soa.cuh`, `src/quant_nvfp4.cuh` | 6-inst PTX `prmt.b32` `512`-thread `hw16` `IQ4_XS` & `NVFP4` MoE Gate/Up, `HW16` `Q4_K` & `NVFP4` MoE Down, & native `MatQ6_K_SOA` (`lm_head`/`hc_up`) kernels |
-| `src/kv_cache.cuh` | Shared `<int TP>` paged `int8` QSA KV cache + 4-token compressed `int8` Lightning Indexer + deterministic Top-512 radix selector |
-| `src/kernels_ragged.cuh` | Shared `<int TP>` per-slot ragged continuous batching kernels (`B = 1..16`, with sparse top-512 Lightning Indexer) |
-| `src/dflash2.{hpp,cu}`, `src/suffix_drafter.hpp`, `src/sampler.hpp`, `src/spec_policy.hpp`, `src/spec_driver.hpp` | CUDA-Graphed DFlash2, Wide-64 SuffixDrafter, certified `0-KL` & Block Verification sampler, unified stop-at-first-peak online-EMA `SpecDraftPolicy`, shared speculative step & KV page-pool driver (`run_speculative_step`) |
-| `src/loop_adapter.{hpp,cu}` | Native Looped `T=2` (`strata_dual_coda_loop_v1`) loader & LoRA/mixer kernels |
-| `src/daemon_common.hpp` | Unified continuous-batching scheduler (`SUBMIT`, `CANCEL`, `QUIT`, KV-pool OOM guards) |
-| `src/model.{hpp,cu}`, `src/engine.{hpp,cu}`, `src/server_daemon.cu` | `2× RTX 3090` (`NVFP4+FP8`, `UD-IQ4_XS` & `Q8_0`) engine & daemon (`silex-daemon`) |
-| `src/engine_1gpu.{hpp,cu}`, `src/server_daemon_1gpu.cu` | `1× RTX 3090` `EP=1/TP=1` (`NVFP4+FP8` & `UD-IQ4_XS`) engine & daemon (`silex-1gpu-daemon`) |
-| `server/server.py`, `server/tokenizer_loader.py` | OpenAI HTTP/SSE server (streaming tools, multi-turn tools, multi-image SVE1, `CANCEL`, `/health` 503) |
-| `configs/` | Portable `llama-swap.example.yaml` and optional machine/workload profile (`custom-profile.example.env`) |
-| `benchmarks/` | Raw JSON benchmark outputs (`dec11/`: 5-run sweeps across all 5 profiles — `*_t1_fidelity.json`, `*_prefill.json`, `*_shootout.json`, `*_agg_*.json`) plus long-context sparse parity & KL sweep verification logs |
-| `tests/` | Host C++20 & Python unit tests (`make test-cpu` — 27 tests, CI workflow in `.github/workflows/ci.yml`), GPU kernel verify (`test_gpu_sampler_verify.cu`), 20 frozen 2.5K–2.7K prompt fixtures (`tests/fixtures/`), `make verify-sparse`, `make verify-kl-sweep`, live GPU hardening (`verify_gpu_hardening.py`), fidelity (`verify_m1_parity.py`), shootout (`bench_shootout.py`), and concurrent aggregate (`bench_aggregate.py`) |
-
----
+</details>
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
