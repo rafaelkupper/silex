@@ -108,6 +108,24 @@ def run_case(base_url, model_id, name, msgs, max_tok=400, temp=0.0, effort="off"
     }
 
 
+def wait_cool(max_temp_c: float) -> None:
+    if max_temp_c <= 0.0:
+        return
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 90.0:
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"],
+                stderr=subprocess.DEVNULL, text=True, timeout=5,
+            )
+            temps = [float(x.strip()) for x in out.splitlines() if x.strip()]
+            if not temps or max(temps) <= max_temp_c:
+                return
+        except Exception:
+            return
+        time.sleep(2.0)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default="http://127.0.0.1:18089")
@@ -116,6 +134,7 @@ def main():
     ap.add_argument("--repeats", type=int, default=1, help="Number of measured runs per prompt (averaged)")
     ap.add_argument("--seeds", default="", help="Optional comma-separated seeds for deterministic sampled runs (default empty = unseeded production online-EMA path)")
     ap.add_argument("--only", default="", help="Optional comma-separated subset of prompt names to run")
+    ap.add_argument("--cool-below", type=float, default=0.0, help="Optional max GPU temp (C) to wait for between runs (0 = disabled)")
     ap.add_argument("--json-out", default="", help="Optional path to write full JSON results")
     args = ap.parse_args()
     base = args.base_url.rstrip("/")
@@ -157,24 +176,25 @@ def main():
     s_cpp = "Implement an LRU cache in C++17 with O(1) get and put using std::list and std::unordered_map. Show the class and a short main() that exercises it."
     s_math = "A train leaves city A at 9:00 traveling at 80 km/h. A second train leaves city B, 450 km away, at 10:30 traveling toward A at 95 km/h. At what time do they meet, and how far from city A? Work it out step by step and check the result."
     real_coding_p = (
-        "Implement a production-grade async TypeScript sliding-window rate limiter middleware "
-        "with per-key burst limits, an atomic Redis Lua script, graceful in-memory fallback on "
-        "Redis timeout, and unit tests covering race conditions and clock skew."
+        "Write a thread-safe O(1) Python LRU cache from scratch (using a doubly linked list "
+        "and hash map, no OrderedDict) with clean type annotations and a comprehensive pytest test suite."
     )
 
     cases = [
-        ("prose_greedy_400",        [{"role": "user", "content": prose_p}],       dict(max_tok=400,  temp=0.0, effort="off")),
-        ("prose_stoch_400",         [{"role": "user", "content": prose_p}],       dict(max_tok=400,  temp=0.6, top_p=0.95, min_p=0.05, effort="off")),
-        ("fresh_code_py_512",       [{"role": "user", "content": py_p}],          dict(max_tok=512,  temp=0.0, effort="off")),
-        ("fresh_code_cpp_512",      [{"role": "user", "content": cpp_p}],         dict(max_tok=512,  temp=0.0, effort="off")),
-        ("fresh_code_stoch_512",    [{"role": "user", "content": py_p}],          dict(max_tok=512,  temp=0.6, top_p=0.95, min_p=0.05, effort="off")),
-        ("think_math_512",          [{"role": "user", "content": math1}],         dict(max_tok=512,  temp=0.0, effort="medium", loop_p=1)),
-        ("think_math_hard_512",     [{"role": "user", "content": math2}],         dict(max_tok=512,  temp=0.0, effort="medium", loop_p=1)),
-        ("code_copyedit_wide64",    [{"role": "user", "content": edit_p}],        dict(max_tok=300,  temp=0.0, effort="off")),
-        ("strata_code_py_512",      [{"role": "user", "content": s_py}],          dict(max_tok=512,  temp=0.0, effort="off")),
-        ("strata_code_cpp_512",     [{"role": "user", "content": s_cpp}],         dict(max_tok=512,  temp=0.0, effort="off")),
-        ("strata_math_think_512",   [{"role": "user", "content": s_math}],        dict(max_tok=512,  temp=0.0, effort="medium", loop_p=1)),
-        ("real_coding_med_samp_t1", [{"role": "user", "content": real_coding_p}], dict(max_tok=4096, temp=0.6, top_p=0.95, min_p=0.05, effort="medium", loop_p=1)),
+        ("prose_greedy_400",         [{"role": "user", "content": prose_p}],       dict(max_tok=400,  temp=0.0, effort="off")),
+        ("prose_stoch_400",          [{"role": "user", "content": prose_p}],       dict(max_tok=400,  temp=0.6, top_p=0.95, min_p=0.05, effort="off")),
+        ("fresh_code_py_512",        [{"role": "user", "content": py_p}],          dict(max_tok=512,  temp=0.0, effort="off")),
+        ("fresh_code_cpp_512",       [{"role": "user", "content": cpp_p}],         dict(max_tok=512,  temp=0.0, effort="off")),
+        ("fresh_code_stoch_512",     [{"role": "user", "content": py_p}],          dict(max_tok=512,  temp=0.6, top_p=0.95, min_p=0.05, effort="off")),
+        ("think_math_512",           [{"role": "user", "content": math1}],         dict(max_tok=512,  temp=0.0, effort="medium", loop_p=1)),
+        ("think_math_hard_512",      [{"role": "user", "content": math2}],         dict(max_tok=512,  temp=0.0, effort="medium", loop_p=1)),
+        ("code_copyedit_wide64",     [{"role": "user", "content": edit_p}],        dict(max_tok=300,  temp=0.0, effort="off")),
+        ("strata_code_py_512",       [{"role": "user", "content": s_py}],          dict(max_tok=512,  temp=0.0, effort="off")),
+        ("strata_code_cpp_512",      [{"role": "user", "content": s_cpp}],         dict(max_tok=512,  temp=0.0, effort="off")),
+        ("strata_math_think_512",    [{"role": "user", "content": s_math}],        dict(max_tok=512,  temp=0.0, effort="medium", loop_p=1)),
+        ("real_coding_low_samp_t1",  [{"role": "user", "content": real_coding_p}], dict(max_tok=4096, temp=0.6, top_p=0.95, min_p=0.05, effort="low",    loop_p=1)),
+        ("real_coding_med_samp_t1",  [{"role": "user", "content": real_coding_p}], dict(max_tok=4096, temp=0.6, top_p=0.95, min_p=0.05, effort="medium", loop_p=1)),
+        ("real_coding_high_samp_t1", [{"role": "user", "content": real_coding_p}], dict(max_tok=4096, temp=0.6, top_p=0.95, min_p=0.05, effort="high",   loop_p=1)),
     ]
     if args.test_loop:
         cases.extend([
@@ -188,6 +208,7 @@ def main():
             continue
         runs = []
         for r_idx in range(args.repeats):
+            wait_cool(args.cool_below)
             seed = seeds[r_idx % len(seeds)] if (seeds and kw.get("temp", 0.0) > 0.0) else None
             label = f"{name}#{r_idx+1}" if args.repeats > 1 else name
             runs.append(run_case(base, args.model_id, label, msgs, seed=seed, **kw))

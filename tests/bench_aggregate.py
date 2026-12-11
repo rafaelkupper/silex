@@ -203,26 +203,45 @@ def main():
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--min-p", type=float, default=0.05)
     ap.add_argument("--seed", type=int, default=None, help="Optional base seed for deterministic sampled runs (default unset = production unseeded path)")
+    ap.add_argument("--cool-below", type=float, default=0.0, help="Optional max GPU temp (C) to wait for between batches (0 = disabled)")
     ap.add_argument("--json-out", default="")
     args = ap.parse_args()
+
+    def wait_cool(max_temp_c: float) -> None:
+        if max_temp_c <= 0.0:
+            return
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 90.0:
+            try:
+                out = subprocess.check_output(
+                    ["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"],
+                    stderr=subprocess.DEVNULL, text=True, timeout=5,
+                )
+                temps = [float(x.strip()) for x in out.splitlines() if x.strip()]
+                if not temps or max(temps) <= max_temp_c:
+                    return
+            except Exception:
+                return
+            time.sleep(2.0)
 
     concs = [int(x.strip()) for x in args.concurrencies.split(",") if x.strip()]
     summary = {}
     for c in concs:
+        wait_cool(args.cool_below)
         # Warmup to capture the CUDA Graph for this exact concurrency level B
         run_batch(
             args.url, args.model, c, args.warmup_tokens, warmup=True,
             temperature=args.temperature, top_p=args.top_p, min_p=args.min_p,
             seed_base=(args.seed if (args.seed is not None and args.temperature > 0.0) else None),
         )
-        runs = [
-            run_batch(
+        runs = []
+        for r_idx in range(args.repeats):
+            wait_cool(args.cool_below)
+            runs.append(run_batch(
                 args.url, args.model, c, args.max_tokens, warmup=False,
                 temperature=args.temperature, top_p=args.top_p, min_p=args.min_p,
                 seed_base=(args.seed + r_idx * 1000 if (args.seed is not None and args.temperature > 0.0) else None),
-            )
-            for r_idx in range(args.repeats)
-        ]
+            ))
         best = max(runs, key=lambda r: r["wall_agg_tok_s"])
         mean = {
             "concurrency": c,

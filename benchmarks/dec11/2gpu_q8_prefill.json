@@ -1,0 +1,107 @@
+{
+  "pp1024": {
+    "mean_prefill_tok_s": 4360.9,
+    "median_prefill_tok_s": 4365.8,
+    "reps": [
+      {
+        "prompt_tokens": 942,
+        "prefill_ms": 216.54,
+        "prefill_tok_s": 4350.2
+      },
+      {
+        "prompt_tokens": 942,
+        "prefill_ms": 215.77,
+        "prefill_tok_s": 4365.8
+      },
+      {
+        "prompt_tokens": 942,
+        "prefill_ms": 215.73,
+        "prefill_tok_s": 4366.6
+      }
+    ]
+  },
+  "pp2048": {
+    "mean_prefill_tok_s": 4688.8,
+    "median_prefill_tok_s": 4695.8,
+    "reps": [
+      {
+        "prompt_tokens": 1841,
+        "prefill_ms": 394.29,
+        "prefill_tok_s": 4669.2
+      },
+      {
+        "prompt_tokens": 1841,
+        "prefill_ms": 391.58,
+        "prefill_tok_s": 4701.5
+      },
+      {
+        "prompt_tokens": 1841,
+        "prefill_ms": 392.05,
+        "prefill_tok_s": 4695.8
+      }
+    ]
+  },
+  "pp4096": {
+    "mean_prefill_tok_s": 4629.4,
+    "median_prefill_tok_s": 4628.5,
+    "reps": [
+      {
+        "prompt_tokens": 3638,
+        "prefill_ms": 786.0,
+        "prefill_tok_s": 4628.5
+      },
+      {
+        "prompt_tokens": 3638,
+        "prefill_ms": 785.36,
+        "prefill_tok_s": 4632.3
+      },
+      {
+        "prompt_tokens": 3638,
+        "prefill_ms": 786.18,
+        "prefill_tok_s": 4627.4
+      }
+    ]
+  },
+  "pp8192": {
+    "mean_prefill_tok_s": 4652.7,
+    "median_prefill_tok_s": 4651.1,
+    "reps": [
+      {
+        "prompt_tokens": 7233,
+        "prefill_ms": 1555.12,
+        "prefill_tok_s": 4651.1
+      },
+      {
+        "prompt_tokens": 7233,
+        "prefill_ms": 1555.11,
+        "prefill_tok_s": 4651.1
+      },
+      {
+        "prompt_tokens": 7233,
+        "prefill_ms": 1553.54,
+        "prefill_tok_s": 4655.8
+      }
+    ]
+  },
+  "pp16384": {
+    "mean_prefill_tok_s": 4658.2,
+    "median_prefill_tok_s": 4659.1,
+    "reps": [
+      {
+        "prompt_tokens": 14423,
+        "prefill_ms": 3095.2,
+        "prefill_tok_s": 4659.8
+      },
+      {
+        "prompt_tokens": 14423,
+        "prefill_ms": 3095.67,
+        "prefill_tok_s": 4659.1
+      },
+      {
+        "prompt_tokens": 14423,
+        "prefill_ms": 3097.94,
+        "prefill_tok_s": 4655.7
+      }
+    ]
+  }
+}
