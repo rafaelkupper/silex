@@ -12,7 +12,8 @@ concurrency:
 
 jobs:
   test-cpu:
-    runs-on: ubuntu-latest
+    runs-on: instabox-medium
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 

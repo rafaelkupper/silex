@@ -64,6 +64,7 @@ public:
     bool last_spec_use_df2 = true;
     int fail_slot1_at_pos = -1;
     int slow_step_ms = 0;
+    int prefill_sleep_ms = 0;
 
     explicit FakeEngine(int max_seq = 1024, int max_slots = 4, int pages = 8)
         : max_seq_val(max_seq), max_slots_val(max_slots), total_pages(pages), free_pages(pages),
@@ -120,6 +121,7 @@ public:
         const float* /*img*/, int /*n_img*/,
         const SamplingParams& sp, FastRng& /*rng*/, bool& out_of_kv
     ) {
+        if (prefill_sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(prefill_sleep_ms));
         prefill_calls++;
         last_top_k = sp.top_k;
         out_of_kv = false;
@@ -308,6 +310,7 @@ void test_kv_hol_bypass_for_small_requests() {
     // rsmall MUST bypass rbig and run concurrently with ra (no head-of-line blocking),
     // and then rbig runs cleanly once ra+rsmall drain.
     FakeEngine eng(2048, 4, 16);
+    eng.prefill_sleep_ms = 10; // Let reader thread enqueue all SUBMIT lines before ra finishes prefill
     std::string pa = write_prompt_file("hol_a", {1, 2, 3, 4});
     std::string pb = write_prompt_file("hol_big", {5, 6, 7, 8});
     std::string ps = write_prompt_file("hol_small", {9, 10, 11, 12});
@@ -341,6 +344,7 @@ void test_kv_hol_anti_starvation_cap() {
     //   - rs5 and rs6 MUST NOT bypass rbig (anti-starvation cap stops bypass even in the same burst!)
     //   - rbig runs immediately after ra drains, BEFORE rs5 and rs6!
     FakeEngine eng(2048, 8, 16);
+    eng.prefill_sleep_ms = 10; // Let reader thread enqueue the entire burst before ra drains
     std::string pa = write_prompt_file("as_a", {1, 2, 3, 4});
     std::string pb = write_prompt_file("as_big", {5, 6, 7, 8});
     std::vector<std::string> ps;
@@ -417,6 +421,7 @@ void test_daemon_provenance_json() {
 
 void test_ragged_concurrent_and_suffix_recovery() {
     FakeEngine eng(2048, 4, 16);
+    eng.prefill_sleep_ms = 10; // Ensure rb is queued before ra finishes its 6-token decode
     std::string pa = write_prompt_file("rga", {10, 11, 12});
     std::string pb = write_prompt_file("rgb", {20, 21, 22});
     // ra generates 6 tokens, rb generates 2 tokens -> both enter ragged, rb finishes first,
@@ -438,6 +443,7 @@ void test_ragged_concurrent_and_suffix_recovery() {
 
 void test_mid_decode_single_slot_oom_isolation() {
     FakeEngine eng(2048, 4, 16);
+    eng.prefill_sleep_ms = 10; // Ensure both ra and rb enter ragged together
     eng.fail_slot1_at_pos = 5; // slot 1 will fail ensure_slot_pages mid-decode!
     std::string pa = write_prompt_file("ooma", {10, 11, 12, 13});
     std::string pb = write_prompt_file("oomb", {20, 21, 22, 23});
