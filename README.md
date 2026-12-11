@@ -31,7 +31,7 @@ Silex is a from-scratch engine for one model on one GPU family: Qwen4-35B-A3B on
 ## Demo
 
 <p align="center">
-  <a href="assets/silex-demo.mp4"><img src="assets/silex-demo-poster.jpg" alt="Silex live demo on 2× RTX 3090 NVFP4+FP8: click to play the video" width="100%" /></a>
+  <a href="assets/silex-demo.mp4"><img src="assets/silex-demo-preview.webp" alt="Silex live demo on 2× RTX 3090 NVFP4+FP8: 7-second real-time animated preview, click to watch the full 49s recording" width="100%" /></a>
 </p>
 
 [Play the recording](assets/silex-demo.mp4). Unedited and in real time: **20,677 tokens in 48.8 s** on `2× RTX 3090` (`NVFP4+FP8`, `medium` reasoning, `T=0.6`, 0-KL).
