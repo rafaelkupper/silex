@@ -1,6 +1,8 @@
 #include "loop_adapter.hpp"
 #include "kernels_layers.cuh"
 
+#include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -10,17 +12,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <vector>
 
 namespace q4 {
 
 namespace {
-
-inline float bf16_to_f32_h(uint16_t b) {
-    uint32_t u = uint32_t(b) << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
 
 struct StTensor {
     std::string dtype;
@@ -106,142 +102,89 @@ bool parse_safetensors_header(const std::string& hdr, std::unordered_map<std::st
     return true;
 }
 
-// LoRA Stage 1: mid[T, R] = src[T, K] @ A[R, K]^T (FP16 A)
-// Launch: grid = dim3(R, T), block = 256
-static __global__ void k_lora_down_f16(
-    const half*  __restrict__ A,   // [R, K]
-    const float* __restrict__ src, // [T, K]
-    float*       __restrict__ mid, // [T, R]
-    int R,
-    int K
-) {
-    const int r    = blockIdx.x;
-    const int t    = blockIdx.y;
-    const int tid  = threadIdx.x;
-    const int wid  = tid >> 5;
-    const int lane = tid & 31;
-
-    const half*  ar = A   + size_t(r) * K;
-    const float* xs = src + size_t(t) * K;
-    float acc = 0.0f;
-    for (int i = tid; i < K; i += 256) {
-        acc = fmaf(__half2float(__ldg(ar + i)), xs[i], acc);
-    }
-    acc = warp_sum(acc);
-    __shared__ float sm[8];
-    if (lane == 0) sm[wid] = acc;
-    __syncthreads();
-    if (tid == 0) {
-        float s = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) s += sm[i];
-        mid[size_t(t) * R + r] = s;
-    }
+__device__ __forceinline__ float load_bf16(const __nv_bfloat16* p) {
+    return __bfloat162float(__ldg(p));
 }
 
-// LoRA Stage 2: dst[T, D] += scale * (mid[T, R] @ B[D, R]^T) (FP16 B)
-// Launch: grid = dim3((D + 7) / 8, T), block = 256 (8 warps = 8 output rows)
-static __global__ void k_lora_up_add_f16(
-    const half*  __restrict__ B,   // [D, R]
-    const float* __restrict__ mid, // [T, R]
-    float*       __restrict__ dst, // [T, D]
-    int D,
-    int R,
-    float scale
-) {
-    const int wid  = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int row  = blockIdx.x * 8 + wid;
-    const int t    = blockIdx.y;
-    if (row >= D) return;
-
-    const half*  br = B   + size_t(row) * R;
-    const float* ms = mid + size_t(t) * R;
-    float acc = 0.0f;
-    for (int r = lane; r < R; r += 32) {
-        acc = fmaf(__half2float(__ldg(br + r)), ms[r], acc);
+__device__ __forceinline__ float sum_warps(float value) {
+    __shared__ float sums[8];
+    value = warp_sum(value);
+    if ((threadIdx.x & 31) == 0) sums[threadIdx.x >> 5] = value;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int i = 1; i < 8; ++i) value += sums[i];
     }
-    acc = warp_sum(acc);
-    if (lane == 0) dst[size_t(t) * D + row] += scale * acc;
+    return value;
 }
 
-// Pass-2 HC residual mixer: res_hc[T, 4, 2048] += sigmoid(gate[4, 2048]) * (mix_b @ (mix_a @ rmsnorm(res_hc, norm)))
-// Step 1: norm + mix_a -> mid[T, 56]
-// Launch: grid = dim3(56, T), block = 256
-static __global__ void k_loop_mixer_down(
-    const float* __restrict__ res_hc, // [T, 8192]
-    const half*  __restrict__ norm_w, // [8192]
-    const half*  __restrict__ mix_a,  // [56, 8192]
-    float*       __restrict__ mid     // [T, 56]
-) {
-    const int r    = blockIdx.x;
-    const int t    = blockIdx.y;
-    const int tid  = threadIdx.x;
-    const int wid  = tid >> 5;
-    const int lane = tid & 31;
-
-    const float* x = res_hc + size_t(t) * 8192;
-    float ss = 0.0f;
-    for (int i = tid; i < 8192; i += 256) { float v = x[i]; ss = fmaf(v, v, ss); }
-    ss = warp_sum(ss);
-    __shared__ float sm[8];
-    if (lane == 0) sm[wid] = ss;
-    __syncthreads();
+static __global__ void k_loop_norm_delta(const float* h, const float* previous,
+                                        const __nv_bfloat16* norm, float* normed) {
+    constexpr int width = 8192;
+    const size_t base = size_t(blockIdx.x) * width;
+    float squared = 0.0f;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        const float delta = previous[base + i] - h[base + i];
+        squared = fmaf(delta, delta, squared);
+    }
+    squared = sum_warps(squared);
     __shared__ float inv_rms;
-    if (tid == 0) {
-        float tot = 0.0f;
-        for (int i = 0; i < 8; ++i) tot += sm[i];
-        inv_rms = rsqrtf(tot * (1.0f / 8192.0f) + 1e-6f);
-    }
+    if (threadIdx.x == 0) inv_rms = rsqrtf(squared * (1.0f / width) + 1e-6f);
     __syncthreads();
-    float s = inv_rms;
-
-    const half* ar = mix_a + size_t(r) * 8192;
-    float acc = 0.0f;
-    for (int i = tid; i < 8192; i += 256) {
-        float xn = x[i] * s * (1.0f + __half2float(__ldg(norm_w + i)));
-        acc = fmaf(__half2float(__ldg(ar + i)), xn, acc);
-    }
-    acc = warp_sum(acc);
-    if (lane == 0) sm[wid] = acc;
-    __syncthreads();
-    if (tid == 0) {
-        float tot = 0.0f;
-        for (int i = 0; i < 8; ++i) tot += sm[i];
-        mid[size_t(t) * 56 + r] = tot;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        const float delta = previous[base + i] - h[base + i];
+        normed[base + i] = delta * inv_rms * (1.0f + load_bf16(norm + i));
     }
 }
 
-// Step 2: gated up projection into res_hc[T, 8192]
-// Launch: grid = dim3(8192 / 8, T), block = 256
-static __global__ void k_loop_mixer_up_add(
-    const half*  __restrict__ mix_b,  // [8192, 56]
-    const half*  __restrict__ gate_w, // [8192]
-    const float* __restrict__ mid,    // [T, 56]
-    float*       __restrict__ res_hc  // [T, 8192]
-) {
-    const int wid  = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int row  = blockIdx.x * 8 + wid;
-    const int t    = blockIdx.y;
-    const half*  br = mix_b + size_t(row) * 56;
-    const float* ms = mid   + size_t(t) * 56;
+template <bool Silu>
+static __global__ void k_loop_down(const __nv_bfloat16* weights, const float* input,
+                                  float* mid, int rank, int width) {
+    const int column = blockIdx.x;
+    const int row = blockIdx.y;
+    const __nv_bfloat16* w = weights + size_t(column) * width;
+    const float* x = input + size_t(row) * width;
     float acc = 0.0f;
-    for (int r = lane; r < 56; r += 32) {
-        acc = fmaf(__half2float(__ldg(br + r)), ms[r], acc);
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        acc = fmaf(load_bf16(w + i), x[i], acc);
+    }
+    acc = sum_warps(acc);
+    if (threadIdx.x == 0) {
+        if constexpr (Silu) acc /= 1.0f + expf(-acc);
+        mid[size_t(row) * rank + column] = acc;
+    }
+}
+
+template <bool Mixer>
+static __global__ void k_loop_up_add(const __nv_bfloat16* weights, const float* mid, float* dst,
+                                    int width, int rank, const __nv_bfloat16* gate,
+                                    const uint8_t* coda_rows, float omega) {
+    const int column = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int row = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const __nv_bfloat16* w = weights + size_t(column) * rank;
+    const float* x = mid + size_t(row) * rank;
+    float acc = 0.0f;
+    for (int i = lane; i < rank; i += 32) {
+        acc = fmaf(load_bf16(w + i), x[i], acc);
     }
     acc = warp_sum(acc);
     if (lane == 0) {
-        float g = __half2float(gate_w[row]);
-        float sg = tanhf(g);
-        res_hc[size_t(t) * 8192 + row] += sg * acc;
+        float scale;
+        if constexpr (Mixer) {
+            scale = 1.0f / (1.0f + expf(-load_bf16(gate + column)));
+        } else {
+            scale = 0.25f * ((coda_rows && coda_rows[row]) ? omega : 1.0f);
+        }
+        dst[size_t(row) * width + column] += scale * acc;
     }
 }
 
 } // namespace
 
-bool LoopAdapter::load(const std::string& path, int n_gpus, std::string& err) {
+bool LoopAdapter::load(const std::string& path, int n_gpus, int max_rows, std::string& err) {
     if (n_gpus < 1 || n_gpus > 2) { err = "LoopAdapter supports 1 or 2 GPUs"; return false; }
+    if (max_rows <= 0 || max_rows > 65535) { err = "LoopAdapter row capacity is invalid"; return false; }
+    if (loaded_) { err = "LoopAdapter is already loaded"; return false; }
     auto t0 = std::chrono::steady_clock::now();
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) { err = "LoopAdapter open failed: " + path; return false; }
@@ -272,11 +215,11 @@ bool LoopAdapter::load(const std::string& path, int n_gpus, std::string& err) {
     }
 
     auto align256 = [](size_t x) { return (x + 255) & ~size_t(255); };
-    struct Item { const StTensor* st; const half** dst[2]; size_t off; size_t n_elems; };
+    struct Item { const StTensor* st; const __nv_bfloat16** dst[2]; size_t off; size_t n_elems; };
     std::vector<Item> items;
     size_t total_bytes = 0;
 
-    auto req_h = [&](const std::string& name, size_t exp_elems, const half** dst0, const half** dst1) -> bool {
+    auto require_weight = [&](const std::string& name, size_t exp_elems, const __nv_bfloat16** dst0, const __nv_bfloat16** dst1) -> bool {
         auto it = tensors.find(name);
         if (it == tensors.end()) { err = "LoopAdapter missing tensor: " + name; return false; }
         if (it->second.lo > it->second.hi || it->second.hi > data_size) {
@@ -288,82 +231,79 @@ bool LoopAdapter::load(const std::string& path, int n_gpus, std::string& err) {
             return false;
         }
         size_t nbytes = it->second.hi - it->second.lo;
-        if (nbytes != exp_elems * 2) {
+        if (nbytes != exp_elems * sizeof(__nv_bfloat16)) {
             err = "LoopAdapter tensor '" + name + "' size mismatch: got " + std::to_string(nbytes) +
-                  ", expected " + std::to_string(exp_elems * 2);
+                  ", expected " + std::to_string(exp_elems * sizeof(__nv_bfloat16));
             return false;
         }
         size_t off = align256(total_bytes);
-        total_bytes = off + exp_elems * sizeof(half);
+        total_bytes = off + exp_elems * sizeof(__nv_bfloat16);
         items.push_back({&it->second, {dst0, dst1}, off, exp_elems});
         return true;
     };
 
     for (int i = 0; i < 16; ++i) {
         std::string ls = std::to_string(kCoreStart + i);
-        if (!req_h("core_lora.pass_1." + ls + ".attn_a.weight", kRankLora * 2048ULL, &gpu_[0].core_p1_attn[i].a, &gpu_[1].core_p1_attn[i].a)) { unmap_and_close(); return false; }
-        if (!req_h("core_lora.pass_1." + ls + ".attn_b.weight", 2048ULL * kRankLora, &gpu_[0].core_p1_attn[i].b, &gpu_[1].core_p1_attn[i].b)) { unmap_and_close(); return false; }
-        if (!req_h("core_lora.pass_1." + ls + ".mlp_a.weight",  kRankLora * 2048ULL, &gpu_[0].core_p1_mlp[i].a,  &gpu_[1].core_p1_mlp[i].a))  { unmap_and_close(); return false; }
-        if (!req_h("core_lora.pass_1." + ls + ".mlp_b.weight",  2048ULL * kRankLora, &gpu_[0].core_p1_mlp[i].b,  &gpu_[1].core_p1_mlp[i].b))  { unmap_and_close(); return false; }
-        if (!req_h("core_lora.pass_2." + ls + ".attn_a.weight", kRankLora * 2048ULL, &gpu_[0].core_p2_attn[i].a, &gpu_[1].core_p2_attn[i].a)) { unmap_and_close(); return false; }
-        if (!req_h("core_lora.pass_2." + ls + ".attn_b.weight", 2048ULL * kRankLora, &gpu_[0].core_p2_attn[i].b, &gpu_[1].core_p2_attn[i].b)) { unmap_and_close(); return false; }
-        if (!req_h("core_lora.pass_2." + ls + ".mlp_a.weight",  kRankLora * 2048ULL, &gpu_[0].core_p2_mlp[i].a,  &gpu_[1].core_p2_mlp[i].a))  { unmap_and_close(); return false; }
-        if (!req_h("core_lora.pass_2." + ls + ".mlp_b.weight",  2048ULL * kRankLora, &gpu_[0].core_p2_mlp[i].b,  &gpu_[1].core_p2_mlp[i].b))  { unmap_and_close(); return false; }
-        if (!req_h("mixers." + ls + ".norm.weight",  8192ULL,           &gpu_[0].mixers[i].norm,  &gpu_[1].mixers[i].norm))  { unmap_and_close(); return false; }
-        if (!req_h("mixers." + ls + ".mix_a.weight", kRankMix * 8192ULL,&gpu_[0].mixers[i].mix_a, &gpu_[1].mixers[i].mix_a)) { unmap_and_close(); return false; }
-        if (!req_h("mixers." + ls + ".mix_b.weight", 8192ULL * kRankMix,&gpu_[0].mixers[i].mix_b, &gpu_[1].mixers[i].mix_b)) { unmap_and_close(); return false; }
-        if (!req_h("mixers." + ls + ".gate.weight",  8192ULL,           &gpu_[0].mixers[i].gate,  &gpu_[1].mixers[i].gate))  { unmap_and_close(); return false; }
+        if (!require_weight("core_lora.pass_1." + ls + ".attn_a.weight", kRankLora * 2048ULL, &gpu_[0].core_p1_attn[i].a, &gpu_[1].core_p1_attn[i].a)) { unmap_and_close(); return false; }
+        if (!require_weight("core_lora.pass_1." + ls + ".attn_b.weight", 2048ULL * kRankLora, &gpu_[0].core_p1_attn[i].b, &gpu_[1].core_p1_attn[i].b)) { unmap_and_close(); return false; }
+        if (!require_weight("core_lora.pass_1." + ls + ".mlp_a.weight",  kRankLora * 2048ULL, &gpu_[0].core_p1_mlp[i].a,  &gpu_[1].core_p1_mlp[i].a))  { unmap_and_close(); return false; }
+        if (!require_weight("core_lora.pass_1." + ls + ".mlp_b.weight",  2048ULL * kRankLora, &gpu_[0].core_p1_mlp[i].b,  &gpu_[1].core_p1_mlp[i].b))  { unmap_and_close(); return false; }
+        if (!require_weight("mixers." + ls + ".norm.weight",  8192ULL,           &gpu_[0].mixers[i].norm,  &gpu_[1].mixers[i].norm))  { unmap_and_close(); return false; }
+        if (!require_weight("mixers." + ls + ".mix_a.weight", kRankMix * 8192ULL,&gpu_[0].mixers[i].mix_a, &gpu_[1].mixers[i].mix_a)) { unmap_and_close(); return false; }
+        if (!require_weight("mixers." + ls + ".mix_b.weight", 8192ULL * kRankMix,&gpu_[0].mixers[i].mix_b, &gpu_[1].mixers[i].mix_b)) { unmap_and_close(); return false; }
+        if (!require_weight("mixers." + ls + ".gate.weight",  8192ULL,           &gpu_[0].mixers[i].gate,  &gpu_[1].mixers[i].gate))  { unmap_and_close(); return false; }
     }
     for (int i = 0; i < 12; ++i) {
         std::string ls = std::to_string(kCodaStart + i);
-        if (!req_h("coda_lora.compact."   + ls + ".attn_a.weight", kRankLora * 2048ULL, &gpu_[0].coda_compact_attn[i].a, &gpu_[1].coda_compact_attn[i].a)) { unmap_and_close(); return false; }
-        if (!req_h("coda_lora.compact."   + ls + ".attn_b.weight", 2048ULL * kRankLora, &gpu_[0].coda_compact_attn[i].b, &gpu_[1].coda_compact_attn[i].b)) { unmap_and_close(); return false; }
-        if (!req_h("coda_lora.compact."   + ls + ".mlp_a.weight",  kRankLora * 2048ULL, &gpu_[0].coda_compact_mlp[i].a,  &gpu_[1].coda_compact_mlp[i].a))  { unmap_and_close(); return false; }
-        if (!req_h("coda_lora.compact."   + ls + ".mlp_b.weight",  2048ULL * kRankLora, &gpu_[0].coda_compact_mlp[i].b,  &gpu_[1].coda_compact_mlp[i].b))  { unmap_and_close(); return false; }
-        if (!req_h("coda_lora.universal." + ls + ".attn_a.weight", kRankLora * 2048ULL, &gpu_[0].coda_univ_attn[i].a,    &gpu_[1].coda_univ_attn[i].a))    { unmap_and_close(); return false; }
-        if (!req_h("coda_lora.universal." + ls + ".attn_b.weight", 2048ULL * kRankLora, &gpu_[0].coda_univ_attn[i].b,    &gpu_[1].coda_univ_attn[i].b))    { unmap_and_close(); return false; }
-        if (!req_h("coda_lora.universal." + ls + ".mlp_a.weight",  kRankLora * 2048ULL, &gpu_[0].coda_univ_mlp[i].a,     &gpu_[1].coda_univ_mlp[i].a))     { unmap_and_close(); return false; }
-        if (!req_h("coda_lora.universal." + ls + ".mlp_b.weight",  2048ULL * kRankLora, &gpu_[0].coda_univ_mlp[i].b,     &gpu_[1].coda_univ_mlp[i].b))     { unmap_and_close(); return false; }
+        if (!require_weight("coda_lora.universal." + ls + ".attn_a.weight", kRankLora * 2048ULL, &gpu_[0].coda_univ_attn[i].a,    &gpu_[1].coda_univ_attn[i].a))    { unmap_and_close(); return false; }
+        if (!require_weight("coda_lora.universal." + ls + ".attn_b.weight", 2048ULL * kRankLora, &gpu_[0].coda_univ_attn[i].b,    &gpu_[1].coda_univ_attn[i].b))    { unmap_and_close(); return false; }
+        if (!require_weight("coda_lora.universal." + ls + ".mlp_a.weight",  kRankLora * 2048ULL, &gpu_[0].coda_univ_mlp[i].a,     &gpu_[1].coda_univ_mlp[i].a))     { unmap_and_close(); return false; }
+        if (!require_weight("coda_lora.universal." + ls + ".mlp_b.weight",  2048ULL * kRankLora, &gpu_[0].coda_univ_mlp[i].b,     &gpu_[1].coda_univ_mlp[i].b))     { unmap_and_close(); return false; }
     }
 
-    float omegas[12] = {};
+    float omegas[12];
     auto oit = tensors.find("meta.cd_omega");
-    if (oit != tensors.end()) {
-        if (oit->second.lo > oit->second.hi || oit->second.hi > data_size || (oit->second.hi - oit->second.lo) < 12 * 2) {
-            unmap_and_close();
-            err = "LoopAdapter meta.cd_omega out of bounds";
-            return false;
-        }
-        const uint16_t* src = reinterpret_cast<const uint16_t*>(data + oit->second.lo);
-        for (int i = 0; i < 12; ++i) omegas[i] = bf16_to_f32_h(src[i]);
+    if (oit == tensors.end() || oit->second.dtype != "BF16" || oit->second.hi > data_size ||
+        oit->second.hi - oit->second.lo < std::size(omegas) * sizeof(__nv_bfloat16)) {
+        unmap_and_close();
+        err = "LoopAdapter meta.cd_omega is missing or invalid";
+        return false;
+    }
+    for (int i = 0; i < 12; ++i) {
+        __nv_bfloat16 value;
+        std::memcpy(&value, data + oit->second.lo + i * sizeof(value), sizeof(value));
+        omegas[i] = std::min(1.0f, std::max(0.0f, __bfloat162float(value)));
     }
 
-    // Convert BF16 -> FP16 in a single host staging buffer, then upload once per GPU!
-    std::vector<uint8_t> host_arena(total_bytes, 0);
+    std::vector<uint8_t> host_arena(total_bytes);
     for (const auto& it : items) {
-        const uint16_t* src = reinterpret_cast<const uint16_t*>(data + it.st->lo);
-        half* dst = reinterpret_cast<half*>(host_arena.data() + it.off);
-        for (size_t k = 0; k < it.n_elems; ++k) {
-            dst[k] = __float2half(bf16_to_f32_h(src[k]));
-        }
+        std::memcpy(host_arena.data() + it.off, data + it.st->lo, it.n_elems * sizeof(__nv_bfloat16));
     }
+    unmap_and_close();
 
     n_gpus_ = n_gpus;
     for (int r = 0; r < n_gpus_; ++r) {
-        Q4_CUDA_CHECK(cudaSetDevice(r));
-        Q4_CUDA_CHECK(cudaMalloc(&gpu_[r].arena, total_bytes));
-        gpu_[r].bytes = total_bytes;
-        Q4_CUDA_CHECK(cudaMemcpy(gpu_[r].arena, host_arena.data(), total_bytes, cudaMemcpyHostToDevice));
-        for (const auto& it : items) {
-            *it.dst[r] = reinterpret_cast<const half*>(gpu_[r].arena + it.off);
+        auto& rank = gpu_[r];
+        cudaError_t status = cudaSetDevice(r);
+        if (status == cudaSuccess) status = cudaMalloc(&rank.arena, total_bytes);
+        if (status == cudaSuccess) {
+            status = cudaMemcpy(rank.arena, host_arena.data(), total_bytes, cudaMemcpyHostToDevice);
         }
-        std::memcpy(gpu_[r].cd_omega, omegas, sizeof(omegas));
-        Q4_CUDA_CHECK(cudaMalloc(&gpu_[r].d_lora_mid, 256 * kRankLora * sizeof(float)));
-        Q4_CUDA_CHECK(cudaMalloc(&gpu_[r].d_mix_mid,  256 * kRankMix  * sizeof(float)));
+        if (status == cudaSuccess) {
+            status = cudaMalloc(&rank.d_mid, size_t(max_rows) * kRankLora * sizeof(float));
+        }
+        if (status != cudaSuccess) {
+            err = std::string("LoopAdapter GPU allocation/upload: ") + cudaGetErrorString(status);
+            destroy();
+            return false;
+        }
+        for (const auto& it : items) {
+            *it.dst[r] = reinterpret_cast<const __nv_bfloat16*>(rank.arena + it.off);
+        }
+        std::memcpy(rank.cd_omega, omegas, sizeof(omegas));
     }
 
-    ::munmap(p, sz);
-    ::close(fd);
+    max_rows_ = max_rows;
     loaded_ = true;
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("[silex] Loaded Looped T=2 adapter (%s) in %.2f s | %.1f MiB/GPU (loop_direct_t1=true)\n",
@@ -373,26 +313,53 @@ bool LoopAdapter::load(const std::string& path, int n_gpus, std::string& err) {
 
 void LoopAdapter::destroy() {
     for (int r = 0; r < n_gpus_; ++r) {
-        cudaSetDevice(r);
-        if (gpu_[r].arena)      { cudaFree(gpu_[r].arena);      gpu_[r].arena = nullptr; }
-        if (gpu_[r].d_lora_mid) { cudaFree(gpu_[r].d_lora_mid); gpu_[r].d_lora_mid = nullptr; }
-        if (gpu_[r].d_mix_mid)  { cudaFree(gpu_[r].d_mix_mid);  gpu_[r].d_mix_mid = nullptr; }
+        auto& rank = gpu_[r];
+        if (rank.arena || rank.d_mid) {
+            cudaSetDevice(r);
+            if (rank.arena) cudaFree(rank.arena);
+            if (rank.d_mid) cudaFree(rank.d_mid);
+        }
+        rank = {};
     }
+    n_gpus_ = 0;
+    max_rows_ = 0;
     loaded_ = false;
 }
 
-void LoopAdapter::apply_lora(int r, const float* src, float* dst, const LoRA2048GPU& lora,
-                             int T, float scale, cudaStream_t stream) const {
-    if (!loaded_ || !lora.a || !lora.b || scale == 0.0f) return;
-    k_lora_down_f16<<<dim3(kRankLora, T), 256, 0, stream>>>(lora.a, src, gpu_[r].d_lora_mid, kRankLora, 2048);
-    k_lora_up_add_f16<<<dim3(2048 / 8, T), 256, 0, stream>>>(lora.b, gpu_[r].d_lora_mid, dst, 2048, kRankLora, scale);
+void LoopAdapter::apply_lora(int r, Stage stage, Target target, int layer, const float* src, float* dst,
+                             int rows, const uint8_t* coda_rows, cudaStream_t stream) const {
+    if (!loaded_ || rows == 0 || stage == Stage::Stock) return;
+    assert(r >= 0 && r < n_gpus_ && rows > 0 && rows <= max_rows_);
+    const auto& rank = gpu_[r];
+    const bool attn = target == Target::Attention;
+    const LoRA2048GPU* weights;
+    float omega = 1.0f;
+    if (stage == Stage::Refinement) {
+        assert(layer >= kCoreStart && layer <= kCoreEnd);
+        weights = &(attn ? rank.core_p1_attn : rank.core_p1_mlp)[layer - kCoreStart];
+        coda_rows = nullptr;
+    } else {
+        assert(layer >= kCodaStart && layer <= kCodaEnd);
+        const int index = layer - kCodaStart;
+        weights = &(attn ? rank.coda_univ_attn : rank.coda_univ_mlp)[index];
+        omega = rank.cd_omega[index];
+    }
+    k_loop_down<false><<<dim3(kRankLora, rows), 256, 0, stream>>>(weights->a, src, rank.d_mid, kRankLora, 2048);
+    k_loop_up_add<false><<<dim3(2048 / 8, rows), 256, 0, stream>>>(
+        weights->b, rank.d_mid, dst, 2048, kRankLora, nullptr, coda_rows, omega);
 }
 
-void LoopAdapter::apply_mixer(int r, float* res_hc, int il, int T, cudaStream_t stream) const {
-    if (!loaded_ || il < kCoreStart || il > kCoreEnd) return;
-    const auto& m = gpu_[r].mixers[il - kCoreStart];
-    k_loop_mixer_down<<<dim3(kRankMix, T), 256, 0, stream>>>(res_hc, m.norm, m.mix_a, gpu_[r].d_mix_mid);
-    k_loop_mixer_up_add<<<dim3(8192 / 8, T), 256, 0, stream>>>(m.mix_b, m.gate, gpu_[r].d_mix_mid, res_hc);
+void LoopAdapter::apply_mixer(int r, int layer, float* h, const float* previous, float* normed,
+                              int rows, cudaStream_t stream) const {
+    if (!loaded_ || rows == 0) return;
+    assert(r >= 0 && r < n_gpus_ && rows > 0 && rows <= max_rows_);
+    assert(layer >= kCoreStart && layer <= kCoreEnd);
+    const auto& rank = gpu_[r];
+    const auto& weights = rank.mixers[layer - kCoreStart];
+    k_loop_norm_delta<<<rows, 256, 0, stream>>>(h, previous, weights.norm, normed);
+    k_loop_down<true><<<dim3(kRankMix, rows), 256, 0, stream>>>(weights.mix_a, normed, rank.d_mid, kRankMix, 8192);
+    k_loop_up_add<true><<<dim3(8192 / 8, rows), 256, 0, stream>>>(
+        weights.mix_b, rank.d_mid, h, 8192, kRankMix, weights.gate, nullptr, 1.0f);
 }
 
 } // namespace q4

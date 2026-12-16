@@ -22,3 +22,13 @@ Kernel-level notes on how Silex reaches its numbers. For results, see the benchm
 4. **Hardened Serving & Continuous Batching Layer:**
    - `256K` Paged `int8` QSA KV Cache + 4-token compressed `int8` Lightning Indexer + deterministic 32-bit radix + CTA prefix-sum top-512 selector.
    - Shared continuous-batching scheduler (`src/daemon_common.hpp`) with `max_tokens`-aware KV reservation, HTTP `400`/`503` enforcement, disconnect `CANCEL <rid>` slot reclamation, `stop` sequences, `top_k`, `tool_choice`, `response_format` validation, `data:`-only default `image_url` guard, streaming `<tool_call>` deltas, multi-turn tool history, multi-image `SVE1` concatenation, overflow/bounds-checked loaders, native Looped `T=2` (`0 ms` overhead when off), runtime control-vector (`--cvec`) projection, `0 MiB` VRAM CPU Vision sidecar, and automatic `60 ms` startup bad-VRAM slab quarantine.
+
+## Two-pass reasoning
+
+With the loop adapter enabled, [prefill and decoding](../src/engine.cu) save the input to layers 12 through 27 and run those layers once without a correction. Refinement starts from the saved input and uses the first pass's output. Each visit owns separate recurrent and attention state. The visits share weights and page numbers.
+
+The [adapter](../src/loop_adapter.cu) applies the first refinement weights at 0.25 scale, then the universal final-layer weights. Each request starts scaling those final corrections on the first `</think>` it consumes. Sampled prompts commit their last token during the loop forward. Scratch space fits 2,048 prompt tokens.
+
+The 2026-12-16 correction passed 128 arithmetic comparisons against [Strata's adapter](https://github.com/Niko1221/Strata/blob/119f81f2eff98c9a4516fe563c90cb51ff9fd9f3/engine/src/q4lite/q4_loop.hpp#L3-L11). The [state test](../tests/test_loop_state.cu) checks both ranks, slot reuse, sparse attention, different closing positions, mixed pass counts and the first sampled DFlash2 step after reuse. Build it with `make build/test_loop_state`. From the repository root run `build/test_loop_state TRUNK PLE DRAFT ADAPTER`. The optional fifth argument is a binary file of int32 prompt tokens.
+
+On two RTX 3090s, IQ4_XS and NVFP4 both passed with normal routing at 16 allocated slots and 131,072 tokens. The test swaps slots while preserving batch width because changing width can change which GPU processes a shared expert. With `SILEX_EP_SHARED=0` it also checks two requests together against separate runs. That check passed on IQ4_XS. We saw differences when changing batch width with shared experts, and even between one-pass runs on a 2,051-token prompt. The tests do not establish deterministic generation.

@@ -12,13 +12,16 @@ static constexpr int kMaxBatchSlots = 16;
 
 // Per-token ragged slot descriptor for continuous batching (B = 1..16 concurrent sequences!)
 struct RaggedSlotDesc {
+    static constexpr int kGdnStates = 42;
+    static constexpr int kQsaStates = 14;
+
     int32_t  pos;            // current position for this slot
     int32_t  pad;
     float*   ple_hist;       // [9, 8192]
     int32_t* page_table;     // [max_pages]
-    float*   gdn_conv[30];   // each [3, 4096]
-    float*   gdn_ssm[30];    // each [16, 128, 128]
-    float*   idx_tail[10];   // each [4, 128]
+    float*   gdn_conv[kGdnStates];   // each [3, 4096]
+    float*   gdn_ssm[kGdnStates];    // each [16, 128, 128]
+    float*   idx_tail[kQsaStates];   // each [4, 128]
 };
 
 struct alignas(16) RaggedBatchPacket {

@@ -81,6 +81,8 @@ python3 server/server.py \
 
 Point any OpenAI client at `http://127.0.0.1:8089/v1`. The server answers `POST /v1/chat/completions` (streaming and non-streaming), `GET /v1/models`, and `GET /health`.
 
+With the two-GPU loop adapter loaded, reasoning requests use two passes by default. To use DFlash2 for a single coding request, send `"loop_passes": 1` alongside `"reasoning_effort": "medium"`. With reasoning off, the server already defaults to one pass. Check `/health` for `loop` and `dflash2` before relying on either feature.
+
 <details>
 <summary><strong>Single RTX 3090</strong></summary>
 
@@ -139,6 +141,8 @@ Expected in `MODELS_DIR`:
 See [configs/llama-swap.example.yaml](configs/llama-swap.example.yaml) for a ready-to-adapt `llama-swap` configuration and [configs/custom-profile.example.env](configs/custom-profile.example.env) for optional machine/workload tuning overrides.
 
 ## Benchmarks
+
+The two-pass measurements below predate the [2026-12-16 loop correction](docs/architecture.md#two-pass-reasoning). The original engine reused one pass's state in the other and applied the adapter differently from the reference. Those historical speeds do not measure the corrected path or establish that the generated code worked.
 
 Five-run averages at stock power limits (`370 W` / `350 W`) with compiled-in defaults, over PCIe 3.0 PHB with no NVLink and no CUDA P2P. Raw JSON is in [`benchmarks/dec11/`](benchmarks/dec11/) (all 4-bit profiles and all fidelity/verification runs stamped at clean commit `3b7f464`, `git_dirty=false`; `2× 3090 True Q8_0` throughput is from the earlier Dec 11 uncapped sweep on the same kernel path while its fidelity and long-context verification are stamped at `3b7f464`).
 

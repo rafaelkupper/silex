@@ -89,16 +89,81 @@ struct Request {
     SamplingParams sampling;
 };
 
+void check_close(const Qwen4Engine& engine, int sid, int row, bool expected) {
+    require(SparseParityProbe::slot(engine, sid).after_think == expected, "wrong per-slot closing state");
+    for (int rank : {0, 1}) {
+        Q4_CUDA_CHECK(cudaSetDevice(rank));
+        uint8_t flag = 0;
+        const auto* flags = SparseParityProbe::rank(engine, rank).loop_coda_rows;
+        Q4_CUDA_CHECK(cudaMemcpy(&flag, flags + row, sizeof(flag), cudaMemcpyDeviceToHost));
+        require(flag == expected, "wrong per-token coda scaling");
+    }
+}
+
 int prefill(Qwen4Engine& engine, int passes, const Request& request, FastRng& rng) {
     int sid = engine.alloc_slot(passes);
     require(sid >= 0, "no slot");
     const auto& tokens = request.prompt;
     auto first = engine.prefill_slot(sid, tokens.data(), int(tokens.size()), nullptr, 0, request.sampling, rng);
     require(!first.out_of_kv && first.next_token >= 0 && engine.slot_pos(sid) == int(tokens.size()), "prefill");
+    if (passes == 2) check_close(engine, sid, 0, tokens.back() == kClose);
     return sid;
 }
 
-void check(Qwen4Engine& engine, bool dynamic) {
+struct FirstStep {
+    Snapshot prefill;
+    int32_t first;
+    Tokens continuation;
+};
+
+FirstStep first_speculative_step(Qwen4Engine& engine, const Tokens& prompt) {
+    SamplingParams sampling{0.6f, 0.95f, 0.05f, 0, 1215, true};
+    FastRng rng(sampling.seed);
+    int sid = engine.alloc_slot(1);
+    require(sid == 0, "expected the draft slot");
+    auto start = engine.prefill_slot(sid, prompt.data(), int(prompt.size()), nullptr, 0, sampling, rng);
+    require(!start.out_of_kv && start.next_token >= 0, "sampled one-pass prefill");
+    auto state = read_state(engine, sid, 0, false);
+    SpecStats stats{};
+    auto next = engine.step_slot0_speculative(start.next_token, 7, sampling, rng, true, false, &stats);
+    require(!next.empty() && stats.dflash2_steps == 1, "draft step");
+    engine.free_slot(sid);
+    return {std::move(state), start.next_token, std::move(next)};
+}
+
+void check_mixed_passes(Qwen4Engine& engine, const Request (&cases)[2]) {
+    Request rows[] = {cases[0], cases[1]};
+    rows[0].prompt.resize(33);
+    rows[1].prompt.resize(64);
+    const int passes[] = {2, 1};
+    const int32_t forced[] = {kClose, 42};
+    const SamplingParams sampling[] = {rows[0].sampling, rows[1].sampling};
+    FastRng seeds[] = {FastRng(119), FastRng(320)};
+    FastRng rngs[] = {seeds[0], seeds[1]};
+    int ids[2];
+    int32_t outputs[2];
+    for (int i : {1, 0}) ids[i] = prefill(engine, passes[i], rows[i], rngs[i]);
+    require(engine.decode_slots_ragged(ids, forced, 2, sampling, rngs, outputs), "mixed-pass decode");
+    check_close(engine, ids[0], 0, true);
+    Snapshot mixed[2];
+    for (int i : {0, 1}) {
+        require(engine.slot_pos(ids[i]) == int(rows[i].prompt.size()) + 1, "mixed-pass position");
+        mixed[i] = read_state(engine, ids[i], -1, passes[i] == 2);
+        engine.free_slot(ids[i]);
+    }
+    for (int i : {0, 1}) {
+        int sid = prefill(engine, passes[i], rows[i], seeds[i]);
+        int32_t next;
+        require(engine.decode_slots_ragged(&sid, forced + i, 1, sampling + i, seeds + i, &next), "solo decode");
+        require(next >= 0 && next == outputs[i], "mixed-pass next token");
+        auto solo = read_state(engine, sid, -1, passes[i] == 2);
+        compare("mixed-pass stock state", mixed[i].stock, solo.stock);
+        if (passes[i] == 2) compare("mixed-pass refinement state", mixed[i].repeat, solo.repeat);
+        engine.free_slot(sid);
+    }
+}
+
+void check(Qwen4Engine& engine, bool dynamic, const char* replay_path) {
     using Probe = SparseParityProbe;
     const auto& gpu = Probe::rank(engine, 0);
     require(std::size(gpu.slot_gdn_conv[0]) >= 42 && std::size(gpu.slot_gdn_ssm[0]) >= 42
@@ -117,6 +182,10 @@ void check(Qwen4Engine& engine, bool dynamic) {
         require(std::find(tokens.begin(), tokens.end(), kClose) == tokens.end(), "unexpected closing token");
     }
     cases[0].prompt.back() = kClose;
+    Tokens replay_input = replay_path ? read_i32_bin_file(replay_path)
+                                      : Tokens(cases[0].prompt.begin(), cases[0].prompt.begin() + 230);
+    require(!replay_input.empty(), "missing sampled prompt");
+    auto before = first_speculative_step(engine, replay_input);
 
     int slots[2];
     FastRng rngs[] = {FastRng(119), FastRng(320)};
@@ -139,6 +208,7 @@ void check(Qwen4Engine& engine, bool dynamic) {
         int32_t outputs[2];
         require(engine.decode_slots_ragged(slots, tokens, 2, params, rngs, outputs), "batched decode");
         for (int i : {0, 1}) {
+            check_close(engine, slots[i], i, i == 0 || step >= 1);
             require(engine.slot_pos(slots[i]) == int(cases[i].prompt.size()) + step + 1 && outputs[i] >= 0,
                     "batched token position");
             if (step == 0) first_logits[i] = read_logits(engine, i);
@@ -161,6 +231,7 @@ void check(Qwen4Engine& engine, bool dynamic) {
                                                replay_rng + start, outputs), "replay decode");
             for (int i = start; i < start + count; ++i) {
                 require(outputs[i - start] >= 0, "missing replay output");
+                check_close(engine, ids[i], i - start, i == 0 || step >= 1);
                 if (step == 0) compare("first logits", read_logits(engine, i - start), first_logits[i]);
             }
         }
@@ -182,12 +253,18 @@ void check(Qwen4Engine& engine, bool dynamic) {
         replay(1, 1);
         replay(0, 1);
     }
+    check_mixed_passes(engine, cases);
+    auto after = first_speculative_step(engine, replay_input);
+    compare("one-pass prefill after reuse", after.prefill.stock, before.prefill.stock);
+    compare("one-pass logits after reuse", after.prefill.logits, before.prefill.logits);
+    require(before.first == after.first && before.continuation == after.continuation, "draft after reuse");
+    require(engine.free_kv_pages() == pages, "page leak after mixed-pass replay");
 }
 }
 
 int main(int argc, char** argv) {
-    if (argc != 5) {
-        std::fprintf(stderr, "Usage: test_loop_state <trunk> <ple> <draft> <adapter>\n");
+    if (argc != 5 && argc != 6) {
+        std::fprintf(stderr, "Usage: test_loop_state <trunk> <ple> <draft> <adapter> [prompt.i32]\n");
         return 2;
     }
     q4::Qwen4Model model;
@@ -201,7 +278,7 @@ int main(int argc, char** argv) {
     }
     int rc = 0;
     try {
-        check(engine, model.gpu[0].ep_sh_lo < model.gpu[0].ep_sh_hi);
+        check(engine, model.gpu[0].ep_sh_lo < model.gpu[0].ep_sh_hi, argc == 6 ? argv[5] : nullptr);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         rc = 1;

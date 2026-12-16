@@ -49,10 +49,10 @@ struct RankStateGPU {
 
     // Multi-slot state pool (slot 0 aliases primary buffers -> 0 extra VRAM when max_slots == 1!)
     int      max_slots = 1;
-    float*   slot_gdn_conv[kMaxBatchSlots][30] = {};
-    float*   slot_gdn_ssm[kMaxBatchSlots][30]  = {};
+    float*   slot_gdn_conv[kMaxBatchSlots][RaggedSlotDesc::kGdnStates] = {};
+    float*   slot_gdn_ssm[kMaxBatchSlots][RaggedSlotDesc::kGdnStates]  = {};
     float*   slot_ple_hist[kMaxBatchSlots]     = {};
-    float*   slot_idx_tail[kMaxBatchSlots][10] = {};
+    float*   slot_idx_tail[kMaxBatchSlots][RaggedSlotDesc::kQsaStates] = {};
     int32_t* slot_page_tbl[kMaxBatchSlots]     = {};
 
     // Persistent sequence state (TP=2 sharded for GDN & Paged int8 QSA + QSA Indexer!)
@@ -64,15 +64,18 @@ struct RankStateGPU {
     int      max_pages = 0;
     int      max_idx_blocks = 0;
     int32_t* d_page_table = nullptr;   // [max_pages]
-    int8_t*  qsa_k_qs[10] = {};
-    half*    qsa_k_d[10]  = {};
-    int8_t*  qsa_v_qs[10] = {};
-    half*    qsa_v_d[10]  = {};
+    int8_t*  qsa_k_qs[RaggedSlotDesc::kQsaStates] = {};
+    half*    qsa_k_d[RaggedSlotDesc::kQsaStates]  = {};
+    int8_t*  qsa_v_qs[RaggedSlotDesc::kQsaStates] = {};
+    half*    qsa_v_d[RaggedSlotDesc::kQsaStates]  = {};
 
     // 4-token compressed int8 QSA Lightning Indexer pool ([max_pages * 32, 128] int8 -> 85 MiB/GPU @ 256K!)
-    int8_t*  idx_k_pool_qs[10] = {};
-    half*    idx_k_pool_d[10]  = {};
+    int8_t*  idx_k_pool_qs[RaggedSlotDesc::kQsaStates] = {};
+    half*    idx_k_pool_d[RaggedSlotDesc::kQsaStates]  = {};
     float*   idx_k_tail[10]    = {};   // [4, 128] incomplete tail block per QSA layer
+
+    float*   loop_anchor = nullptr;
+    uint8_t* loop_coda_rows = nullptr;
 
     // T=1 per-step scratch
     float*  res_hc       = nullptr;
@@ -235,6 +238,7 @@ struct SlotMeta {
     bool active = false;
     int  pos = 0;
     int  loop_passes = 1;
+    bool after_think = false;
     std::vector<int32_t> history;
     std::vector<int32_t> pages; // physical KV pages owned by this slot
 };
@@ -322,7 +326,8 @@ private:
     void record_batch_rank(int r, int T, bool commit_immediately, bool compute_logits,
                            bool need_sampling_stats, const int32_t* draft_ids_for_stats,
                            float inv_temp, bool capture_taps, bool force_write_logits = false);
-    void record_ragged_rank(int r, int B, bool need_sampling_stats, float inv_temp, bool force_write_logits = false);
+    void record_ragged_rank(int r, int B, bool need_sampling_stats, float inv_temp,
+                            bool force_write_logits = false, bool do_loop = false);
     void capture_graphs();
 
     // Internal batched forward pass (commit_immediately = true for prefill, false for speculative verify!)
@@ -334,12 +339,19 @@ private:
                            bool force_write_logits = false);
 
     void bind_slot_as_active(int sid);
+    void clear_slot_state(int sid, bool clear_refinement);
+    void free_loop_state();
+    void decode_ragged_group(const int* sids, const int32_t* toks, const int* rows, int B,
+                             const SamplingParams* sps, FastRng* rngs, int32_t* out_next_toks,
+                             bool do_loop);
 
     Qwen4Model* model_ = nullptr;
     int max_seq_ = 0;
     int max_slots_ = 1;
     int pos_ = 0;
     int loop_passes_ = 1;
+    int active_slot_ = 0;
+    bool after_think_ = false;
     bool use_graphs_ = true;
     LayerTraceSink* trace_sink_ = nullptr;
     std::vector<int32_t> history_;
