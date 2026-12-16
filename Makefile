@@ -74,6 +74,9 @@ $(BUILD_DIR)/test_m2b_spec: tests/test_m2b_spec.cu $(CORE_SRCS) $(CORE_HDRS) $(G
 $(BUILD_DIR)/test_m3_longctx: tests/test_m3_longctx.cu tests/sparse_parity_common.hpp $(CORE_SRCS) $(CORE_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -o $@ tests/test_m3_longctx.cu $(CORE_SRCS) -lpthread
 
+$(BUILD_DIR)/test_loop_state: tests/test_loop_state.cu tests/sparse_parity_common.hpp $(CORE_SRCS) $(CORE_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -o $@ tests/test_loop_state.cu $(CORE_SRCS) -lpthread
+
 $(BUILD_DIR)/silex-daemon: src/server_daemon.cu $(CORE_SRCS) $(CORE_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -o $@ src/server_daemon.cu $(CORE_SRCS) -lpthread
 

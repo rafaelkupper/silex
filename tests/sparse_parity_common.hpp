@@ -31,6 +31,16 @@ namespace q4 {
 // debug hooks on the public Qwen4Engine / Qwen4Engine1GPU interfaces.
 struct SparseParityProbe {
     template <typename EngT>
+    static const auto& rank(const EngT& eng, int rank) {
+        return eng.st_[rank];
+    }
+
+    template <typename EngT>
+    static const auto& slot(const EngT& eng, int sid) {
+        return eng.slots_[sid];
+    }
+
+    template <typename EngT>
     static void set_trace_sink(EngT& eng, LayerTraceSink* sink) {
         eng.trace_sink_ = sink;
     }
