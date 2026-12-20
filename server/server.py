@@ -13,6 +13,7 @@ Features:
 import argparse
 import base64
 import hashlib
+import hmac
 import http.server
 import json
 import os
@@ -20,6 +21,7 @@ import queue
 import re
 import secrets
 import select
+import signal
 import socket
 import socketserver
 import struct
@@ -32,10 +34,16 @@ import uuid
 from pathlib import Path
 
 from tokenizer_loader import load_qwen4_tokenizer
+from glimmer_chat import GlimmerStreamRouter, build_glimmer_chat_prompt, normalize_glimmer_effort
+
+
+MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB cap on HTTP JSON bodies
+MAX_IMAGE_BYTES = 16 * 1024 * 1024         # 16 MiB cap on decoded image payloads
+MAX_VISION_CACHE_ENTRIES = 64
 
 
 class CpuVisionSidecar:
-    """Resident CPU-only strata-vision worker (0 MiB GPU VRAM)."""
+    """Resident CPU-only vision sidecar worker (0 MiB GPU VRAM)."""
 
     def __init__(self, exe: str, mmproj: str, model: str, threads: int = 12, max_tokens: int = 300):
         self.dir = Path(tempfile.mkdtemp(prefix="q4-vision-"))
@@ -50,18 +58,36 @@ class CpuVisionSidecar:
         while True:
             line = self.proc.stdout.readline()
             if not line:
-                raise RuntimeError("strata-vision exited during startup")
+                raise RuntimeError("vision sidecar exited during startup")
             if line.startswith("READY"):
                 print(f"[silex-http] CPU Vision ready (0 MiB VRAM): {line.strip()}", flush=True)
                 break
             if line.startswith("ERR"):
-                raise RuntimeError(f"strata-vision error: {line.strip()}")
+                raise RuntimeError(f"vision sidecar error: {line.strip()}")
 
     def encode_source(self, source: str) -> tuple[Path, int]:
         if source.startswith("data:"):
-            data = base64.b64decode(source.split(",", 1)[1])
+            comma = source.find(",")
+            if comma < 0:
+                raise ValueError("Malformed data: image_url URI")
+            b64_part = source[comma + 1:]
+            if len(b64_part) > (MAX_IMAGE_BYTES * 4) // 3 + 16:
+                raise ValueError("Image payload exceeds maximum allowed size")
+            data = base64.b64decode(b64_part)
+            if len(data) > MAX_IMAGE_BYTES:
+                raise ValueError("Image payload exceeds maximum allowed size")
         elif os.environ.get("SILEX_ALLOW_LOCAL_IMAGE_PATHS") == "1" and os.path.isfile(source):
-            data = Path(source).read_bytes()
+            p = Path(source).resolve()
+            root = os.environ.get("SILEX_LOCAL_IMAGE_ROOT", "").strip()
+            if root:
+                root_p = Path(root).resolve()
+                try:
+                    p.relative_to(root_p)
+                except ValueError:
+                    raise ValueError("Local image path is outside SILEX_LOCAL_IMAGE_ROOT")
+            if p.stat().st_size > MAX_IMAGE_BYTES:
+                raise ValueError("Image file exceeds maximum allowed size")
+            data = p.read_bytes()
         else:
             raise ValueError(
                 "Unsupported image_url source (only data: base64 URIs are allowed by default; "
@@ -83,6 +109,10 @@ class CpuVisionSidecar:
             if not ans.startswith("OK "):
                 raise RuntimeError(f"Vision encode failed: {ans}")
             n_toks = int(ans.split()[1])
+            while len(self.cache) >= MAX_VISION_CACHE_ENTRIES:
+                old_k, (old_p, _) = next(iter(self.cache.items()))
+                self.cache.pop(old_k, None)
+                old_p.unlink(missing_ok=True)
             self.cache[key] = (out_p, n_toks)
             return out_p, n_toks
 
@@ -627,13 +657,24 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
-def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisionSidecar | None):
-    IM_END  = vmap["<|im_end|>"]
-    THINK_C = vmap["</think>"]
+def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisionSidecar | None,
+                 arch: str = "auto", api_key: str = ""):
+    is_glimmer = (arch == "glimmer") or (arch == "auto" and engine.ready_info.get("arch") == "muse_glimmer")
+    IM_END  = vmap.get("<|eot|>", 200008) if is_glimmer else vmap["<|im_end|>"]
+    THINK_C = -1 if is_glimmer else vmap["</think>"]
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
+
+        def _check_auth(self) -> bool:
+            if not api_key:
+                return True
+            hdr = self.headers.get("Authorization", "")
+            if hdr.startswith("Bearer ") and hmac.compare_digest(hdr[7:], api_key):
+                return True
+            self._send_json(401, {"error": {"message": "unauthorized", "type": "authentication_error"}})
+            return False
 
         def _send_json(self, code: int, obj: dict):
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -655,6 +696,8 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                     return
                 self._send_json(200, {"status": "ok", "engine": "silex", "model": model_id, **engine.ready_info})
             elif self.path in ("/v1/models", "/models"):
+                if not self._check_auth():
+                    return
                 self._send_json(200, {
                     "object": "list",
                     "data": [{"id": model_id, "object": "model", "owned_by": "silex"}],
@@ -666,11 +709,24 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
             if self.path not in ("/v1/chat/completions", "/chat/completions"):
                 self._send_json(404, {"error": "not found"})
                 return
-            clen = int(self.headers.get("Content-Length", "0"))
+            if not self._check_auth():
+                return
+            raw_clen = self.headers.get("Content-Length", "0")
+            try:
+                clen = int(raw_clen)
+            except ValueError:
+                self._send_json(400, {"error": {"message": "invalid Content-Length header", "type": "invalid_request_error"}})
+                return
+            if clen < 0:
+                self._send_json(400, {"error": {"message": "invalid Content-Length header", "type": "invalid_request_error"}})
+                return
+            if clen > MAX_REQUEST_BODY_BYTES:
+                self._send_json(413, {"error": {"message": f"request body exceeds {MAX_REQUEST_BODY_BYTES} byte limit", "type": "invalid_request_error"}})
+                return
             try:
                 body = json.loads(self.rfile.read(clen).decode("utf-8"))
-            except Exception as e:
-                self._send_json(400, {"error": {"message": f"invalid JSON body: {e}", "type": "invalid_request_error"}})
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": {"message": "invalid JSON body", "type": "invalid_request_error"}})
                 return
             if not isinstance(body, dict):
                 self._send_json(400, {"error": {"message": "request body must be a JSON object", "type": "invalid_request_error"}})
@@ -758,13 +814,21 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                 seed = resolve_seed(body)
 
                 effort = str(body.get("reasoning_effort", "")).lower()
+                ct_kwargs = body.get("chat_template_kwargs") if isinstance(body.get("chat_template_kwargs"), dict) else {}
+                if not effort and is_glimmer and ct_kwargs.get("reasoning_effort"):
+                    effort = str(ct_kwargs.get("reasoning_effort", "")).lower()
                 if not effort:
                     en_think = body.get("enable_thinking")
-                    if en_think is None and isinstance(body.get("chat_template_kwargs"), dict):
-                        en_think = body["chat_template_kwargs"].get("enable_thinking")
-                    effort = "medium" if en_think else "off"
+                    if en_think is None:
+                        en_think = ct_kwargs.get("enable_thinking")
+                    if is_glimmer:
+                        effort = "off" if (en_think is False) else "medium"
+                    else:
+                        effort = "medium" if en_think else "off"
+                if is_glimmer:
+                    effort = normalize_glimmer_effort(effort)
 
-                raw_lp = body.get("loop_passes", 2 if effort != "off" else 1)
+                raw_lp = body.get("loop_passes", 1 if is_glimmer else (2 if effort != "off" else 1))
                 if isinstance(raw_lp, bool):
                     raise ValueError("loop_passes must be an integer")
                 loop_passes = int(raw_lp)
@@ -775,18 +839,26 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                 return
 
             cleanup_path: Path | None = None
+            eos_tok = IM_END
             try:
-                prompt_ids, emb_path, cleanup_path = build_chat_prompt(
-                    tok, vmap, messages, tools, effort, vision, tool_choice=tool_choice
-                )
+                if is_glimmer:
+                    prompt_ids, eos_tok = build_glimmer_chat_prompt(
+                        tok, vmap, messages, tools, effort, tool_choice=tool_choice
+                    )
+                    emb_path = "-"
+                else:
+                    prompt_ids, emb_path, cleanup_path = build_chat_prompt(
+                        tok, vmap, messages, tools, effort, vision, tool_choice=tool_choice
+                    )
             except Exception as e:
                 self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
                 return
 
             rid, q = engine.submit(
-                prompt_ids, max_toks, temp, top_p, min_p, seed, loop_passes, IM_END, emb_path,
+                prompt_ids, max_toks, temp, top_p, min_p, seed, loop_passes, eos_tok, emb_path,
                 top_k=top_k, explicit_seed=explicit_seed,
             )
+            glimmer_direct_user = (effort == "off" and not (bool(tools) and tool_choice != "none"))
             cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
             created = int(time.time())
             in_think = (effort != "off")
@@ -864,8 +936,9 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                         for td in tail_t:
                             emit_chunk({"tool_calls": [td]})
 
+                        emitted_tools = glimmer_router.emitted_tool_calls if glimmer_router is not None else tc_parser.emitted_count
                         finish = (
-                            "tool_calls" if tc_parser.emitted_count > 0
+                            "tool_calls" if emitted_tools > 0
                             else ("stop" if stopped_by_seq else ("length" if len(gen_ids) >= max_toks else "stop"))
                         )
                         pf_ms = float(meta.get("prefill_ms", 0.0) or 0.0)
@@ -891,7 +964,10 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                     gen_ids: list[int] = []
                     pending_think: list[int] = []
                     pending_content: list[int] = []
-                    tc_parser = StreamToolCallParser(enabled=bool(tools))
+                    tc_parser = StreamToolCallParser(enabled=bool(tools) and not is_glimmer)
+                    glimmer_router = GlimmerStreamRouter(
+                        tok, vmap, direct_user=glimmer_direct_user, tools=tools, tool_choice=tool_choice
+                    ) if is_glimmer else None
                     event: tuple | None = (first_kind, first_payload)
 
                     try:
@@ -907,23 +983,43 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                                 self.wfile.flush()
                                 break
                             if kind == "done":
-                                if pending_think:
-                                    rem = tok.decode(pending_think)
-                                    if rem:
-                                        emit_chunk({"reasoning_content": rem})
-                                    pending_think.clear()
                                 hit_stop = False
-                                if pending_content:
-                                    rem = tok.decode(pending_content)
-                                    pending_content.clear()
-                                    if rem:
-                                        hit_stop = emit_content_piece(rem)
+                                if glimmer_router is not None:
+                                    r_rem, c_rem, t_rem = glimmer_router.flush()
+                                    if r_rem:
+                                        emit_chunk({"reasoning_content": r_rem})
+                                    if c_rem:
+                                        hit_stop = emit_content_piece(c_rem)
+                                    for td in t_rem:
+                                        emit_chunk({"tool_calls": [td]})
+                                else:
+                                    if pending_think:
+                                        rem = tok.decode(pending_think)
+                                        if rem:
+                                            emit_chunk({"reasoning_content": rem})
+                                        pending_think.clear()
+                                    if pending_content:
+                                        rem = tok.decode(pending_content)
+                                        pending_content.clear()
+                                        if rem:
+                                            hit_stop = emit_content_piece(rem)
                                 meta = payload if isinstance(payload, dict) else {}
                                 finish_stream(meta, stopped_by_seq=hit_stop)
                                 break
 
                             tid = payload
                             gen_ids.append(tid)
+                            if glimmer_router is not None:
+                                r_out, c_out, t_out = glimmer_router.feed_token(tid)
+                                if r_out:
+                                    emit_chunk({"reasoning_content": r_out})
+                                if c_out and emit_content_piece(c_out):
+                                    engine.cancel(rid)
+                                    finish_stream({}, stopped_by_seq=True)
+                                    break
+                                for td in t_out:
+                                    emit_chunk({"tool_calls": [td]})
+                                continue
                             if tid == THINK_C and in_think:
                                 if pending_think:
                                     rem = tok.decode(pending_think)
@@ -956,8 +1052,13 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                         engine.cancel(rid)
                 else:
                     think_ids, content_ids = [], []
+                    reasoning_parts: list[str] = []
                     content_parts: list[str] = []
+                    glimmer_tool_calls: list[dict] = []
                     pending_content: list[int] = []
+                    glimmer_router = GlimmerStreamRouter(
+                        tok, vmap, direct_user=glimmer_direct_user, tools=tools, tool_choice=tool_choice
+                    ) if is_glimmer else None
                     meta = {}
                     stopped_by_seq = False
                     tok_count = 0
@@ -972,7 +1073,21 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                             self._send_json(code, {"error": {"message": msg, "type": etype}})
                             return
                         if kind == "done":
-                            if pending_content:
+                            if glimmer_router is not None:
+                                r_rem, c_rem, t_rem = glimmer_router.flush()
+                                if r_rem:
+                                    reasoning_parts.append(r_rem)
+                                if c_rem:
+                                    safe_p, hit_stop = stop_filter.feed(c_rem)
+                                    if safe_p:
+                                        content_parts.append(safe_p)
+                                    if hit_stop:
+                                        stopped_by_seq = True
+                                for td in t_rem:
+                                    glimmer_tool_calls.append({
+                                        "id": td["id"], "type": td["type"], "function": td["function"]
+                                    })
+                            elif pending_content:
                                 piece = tok.decode(pending_content)
                                 pending_content.clear()
                                 if piece:
@@ -992,6 +1107,23 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                         if (tok_count & 15) == 0 and _client_disconnected(self.connection):
                             engine.cancel(rid)
                             return
+                        if glimmer_router is not None:
+                            r_out, c_out, t_out = glimmer_router.feed_token(tid)
+                            if r_out:
+                                reasoning_parts.append(r_out)
+                            if c_out:
+                                safe_p, hit_stop = stop_filter.feed(c_out)
+                                if safe_p:
+                                    content_parts.append(safe_p)
+                                if hit_stop:
+                                    stopped_by_seq = True
+                                    engine.cancel(rid)
+                                    break
+                            for td in t_out:
+                                glimmer_tool_calls.append({
+                                    "id": td["id"], "type": td["type"], "function": td["function"]
+                                })
+                            continue
                         if tid == THINK_C and in_think:
                             in_think = False
                             continue
@@ -1014,9 +1146,16 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                                         engine.cancel(rid)
                                         break
 
-                    reasoning_text = tok.decode(think_ids).strip() if think_ids else ""
-                    raw_content = "".join(content_parts) if stop_seqs else tok.decode(content_ids)
-                    content_text, tool_calls = parse_tool_calls(raw_content, allow_bare_json=bool(tools))
+                    if glimmer_router is not None:
+                        reasoning_text = "".join(reasoning_parts).strip()
+                        content_text = "".join(content_parts)
+                        tool_calls = glimmer_tool_calls
+                        comp_toks = tok_count
+                    else:
+                        reasoning_text = tok.decode(think_ids).strip() if think_ids else ""
+                        raw_content = "".join(content_parts) if stop_seqs else tok.decode(content_ids)
+                        content_text, tool_calls = parse_tool_calls(raw_content, allow_bare_json=bool(tools))
+                        comp_toks = len(think_ids) + len(content_ids)
 
                     msg_obj: dict = {"role": "assistant", "content": content_text if content_text or not tool_calls else None}
                     if reasoning_text:
@@ -1026,15 +1165,15 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
 
                     finish = (
                         "tool_calls" if tool_calls
-                        else ("stop" if stopped_by_seq else ("length" if (len(think_ids) + len(content_ids)) >= max_toks else "stop"))
+                        else ("stop" if stopped_by_seq else ("length" if comp_toks >= max_toks else "stop"))
                     )
                     resp = {
                         "id": cid, "object": "chat.completion", "created": created, "model": model_id,
                         "choices": [{"index": 0, "message": msg_obj, "finish_reason": finish}],
                         "usage": {
                             "prompt_tokens": len(prompt_ids),
-                            "completion_tokens": len(think_ids) + len(content_ids),
-                            "total_tokens": len(prompt_ids) + len(think_ids) + len(content_ids),
+                            "completion_tokens": comp_toks,
+                            "total_tokens": len(prompt_ids) + comp_toks,
                         },
                         "timings": meta,
                     }
@@ -1050,29 +1189,61 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Silex OpenAI HTTP/SSE server for Qwen4-35B-A3B")
-    ap.add_argument("--daemon", default="./build/silex-daemon")
+    ap = argparse.ArgumentParser(description="Silex OpenAI HTTP/SSE server for Qwen4-35B-A3B & Muse-Glimmer-1.5-30B")
+    ap.add_argument("--daemon", default="")
     ap.add_argument("--trunk", required=True, help="Path to 40-layer trunk GGUF (UD-IQ4_XS/Q8_0) or NVFP4+FP8 safetensors dir")
     ap.add_argument("--ple", default="-", help="Path to PLE table GGUF (optional for NVFP4+FP8 safetensors dirs with native FP8 PLE)")
     ap.add_argument("--tokenizer", default=os.environ.get("SILEX_TOKENIZER", ""),
-                    help="Path to Hugging Face tokenizer.json or tokenizer directory (or SILEX_TOKENIZER env)")
-    ap.add_argument("--dflash2", default="-", help="Optional DFlash2 .pack drafter path")
+                    help="Path to Hugging Face tokenizer.json or tokenizer directory (defaults to --trunk if it contains tokenizer.json)")
+    ap.add_argument("--dflash2", default="-", help="Optional DFlash2 .pack or NVFP4 assistant dir path")
     ap.add_argument("--control-vector", default="-", help="Optional control vector GGUF path")
     ap.add_argument("--cvec-alpha", type=float, default=1.0)
     ap.add_argument("--loop-adapter", default="-", help="Optional Looped T=2 adapter .safetensors path")
     ap.add_argument("--mmproj", default="-", help="Optional mmproj-BF16.gguf for CPU-offloaded Vision")
     ap.add_argument("--vision-exe", default=os.environ.get("SILEX_VISION_EXE", ""),
-                    help="Path to CPU vision sidecar binary (e.g. strata-vision) when --mmproj is set")
+                    help="Path to optional CPU vision sidecar binary when --mmproj is set")
     ap.add_argument("--max-seq", type=int, default=65536)
     ap.add_argument("--max-slots", type=int, default=16)
+    ap.add_argument("--gpus", type=int, default=0, help="Optional GPU count for multi-mode daemons (e.g. silex-glimmer-daemon)")
     ap.add_argument("--gpu-id", type=int, default=-1)
-    ap.add_argument("--model-id", default="silex-qwen4-35b-a3b")
+    ap.add_argument("--arch", choices=("auto", "qwen4", "glimmer"), default="auto")
+    ap.add_argument("--model-id", default="")
+    ap.add_argument("--api-key", default=os.environ.get("SILEX_API_KEY", ""),
+                    help="Optional Bearer API key required on /v1/models and /v1/chat/completions")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8089)
     args = ap.parse_args()
 
+    if not args.tokenizer and os.path.isdir(args.trunk) and os.path.isfile(os.path.join(args.trunk, "tokenizer.json")):
+        args.tokenizer = args.trunk
     if not args.tokenizer:
         ap.error("--tokenizer (or SILEX_TOKENIZER env var) is required")
+
+    resolved_arch = args.arch
+    if resolved_arch == "auto" and os.path.isdir(args.trunk):
+        cfg_p = os.path.join(args.trunk, "config.json")
+        if os.path.isfile(cfg_p):
+            try:
+                cfg = json.loads(Path(cfg_p).read_text(encoding="utf-8"))
+                mtype = str(cfg.get("model_type", "")).lower()
+                archs = " ".join(str(a).lower() for a in (cfg.get("architectures") or []))
+                if "glimmer" in mtype or "glimmer" in archs:
+                    resolved_arch = "glimmer"
+            except Exception:
+                pass
+    if not args.daemon:
+        bin_name = "silex-glimmer-daemon" if resolved_arch == "glimmer" else "silex-daemon"
+        rel_bin = Path("build") / bin_name
+        repo_bin = Path(__file__).resolve().parent.parent / "build" / bin_name
+        args.daemon = str(rel_bin if rel_bin.is_file() else repo_bin)
+    if not args.model_id:
+        args.model_id = "muse-glimmer-1.5-30b-nvfp4" if resolved_arch == "glimmer" else "silex-qwen4-35b-a3b"
+
+    if args.host not in ("127.0.0.1", "localhost", "::1") and not args.api_key:
+        print(
+            f"[silex-http] WARNING: binding to non-loopback host {args.host} without --api-key / SILEX_API_KEY",
+            file=sys.stderr, flush=True,
+        )
 
     tok, vmap = load_qwen4_tokenizer(args.tokenizer)
     vision = None
@@ -1092,10 +1263,18 @@ def main():
         "--max-seq", str(args.max_seq),
         "--max-slots", str(args.max_slots),
     ]
+    if args.gpus > 0:
+        dcmd.extend(["--gpus", str(args.gpus)])
     if args.gpu_id >= 0:
         dcmd.extend(["--gpu-id", str(args.gpu_id)])
     engine = EngineClient(dcmd)
-    srv = ThreadedHTTPServer((args.host, args.port), make_handler(engine, tok, vmap, args.model_id, vision))
+    srv = ThreadedHTTPServer(
+        (args.host, args.port),
+        make_handler(engine, tok, vmap, args.model_id, vision, arch=args.arch, api_key=args.api_key),
+    )
+    def _handle_sigterm(_signum, _frame):
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     print(f"[silex-http] Serving OpenAI API on http://{args.host}:{args.port} (model={args.model_id})", flush=True)
     try:
         srv.serve_forever()

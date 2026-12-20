@@ -358,6 +358,131 @@ public:
         dec.accepted_tokens.push_back(sample_from_scaled_probs(probs, 1.0, nullptr, -1, 0.0f));
         return dec;
     }
+
+    struct TreeVerifyDecision {
+        std::vector<int32_t> accepted_tokens; // length 1..depth+1 (includes resampled/bonus token)
+        std::vector<int32_t> win_nodes;       // length 1..depth+1 (tree node indices along winning path, starting with 0)
+        int n_draft_accepted = 0;             // int(win_nodes.size()) - 1
+    };
+
+    // Exact 0-KL Multi-Branch Stochastic Tree Verification (SpecInfer / Multi-Candidate Leviathan-Chen).
+    // Precondition (guaranteed by draft_tree_stochastic):
+    //   - Node 0 is the anchor root; every node i in [1..T-1] has 0 <= parent[i] < i.
+    //   - Whenever node i was added as the j-th child of u = parent[i], the decision to add it
+    //     depended only on previously sampled nodes [0..i-1], and tok[i] was drawn from node_q[i]
+    //     (without replacement of u's earlier children).
+    //   - pos_dists[u] holds the certified (or full-vocab) target logits at node u.
+    // Proof: Conditional on rejecting child c_j, the remaining residual verification outputs exact
+    //   p^{(j+1)} = norm(max(0, p^{(j)} - q^{(j)})). By backward induction from j = m down to 1,
+    //   the conditional output at every visited node u is EXACTLY the target distribution p_u (0.000 KL!).
+    static TreeVerifyDecision verify_stochastic_tree(
+        const std::vector<ShardedPosDist>& pos_dists, // [T]
+        const int32_t*   tok,                         // [T]
+        const int32_t*   parent,                      // [T] (parent[0] == -1)
+        const DraftDist* node_q,                      // [T] (node_q[i] = proposal q^{(j)} used to draw tok[i])
+        int T,
+        const SamplingParams& sp,
+        FastRng& rng
+    ) {
+        TreeVerifyDecision dec;
+        if (T <= 0) return dec;
+        dec.accepted_tokens.reserve(T);
+        dec.win_nodes.reserve(T);
+
+        // Build chronological child lists per node
+        std::vector<std::vector<int>> children(static_cast<size_t>(T));
+        for (int i = 1; i < T; ++i) {
+            int p = parent[i];
+            if (p >= 0 && p < i) children[size_t(p)].push_back(i);
+        }
+
+        const double inv_t = 1.0 / double(std::max(sp.temperature, 1e-5f));
+        auto build_warped_double = [&](const ShardedPosDist& d,
+                                       std::vector<std::pair<int32_t, double>>& out) {
+            out.clear();
+            if (d.cands.empty()) return;
+            int k_lim = static_cast<int>(d.cands.size());
+            if (sp.top_k > 0 && sp.top_k < k_lim) k_lim = sp.top_k;
+            const double inv_z = (d.global_sum_exp > 0.0) ? (1.0 / d.global_sum_exp) : 1.0;
+            const double top1_p = std::exp(double(d.cands[0].first - d.global_max) * inv_t) * inv_z;
+            const double min_p_thresh = (sp.min_p > 0.0f) ? (double(sp.min_p) * top1_p) : 0.0;
+            out.reserve(std::min(k_lim, 256));
+            double cum = 0.0;
+            for (int i = 0; i < k_lim; ++i) {
+                double p = std::exp(double(d.cands[i].first - d.global_max) * inv_t) * inv_z;
+                if (i > 0 && p < min_p_thresh) break;
+                out.push_back({d.cands[i].second, p});
+                cum += p;
+                if (sp.top_p < 1.0f && cum >= double(sp.top_p)) break;
+            }
+            if (cum > 0.0) {
+                const double inv_c = 1.0 / cum;
+                for (auto& kv : out) kv.second *= inv_c;
+            }
+        };
+
+        auto sample_from_dist = [&](const std::vector<std::pair<int32_t, double>>& dist) -> int32_t {
+            if (dist.empty()) return 0;
+            double u = double(rng.uniform());
+            double acc = 0.0;
+            for (const auto& kv : dist) {
+                acc += kv.second;
+                if (u <= acc) return kv.first;
+            }
+            return dist.back().first;
+        };
+
+        std::vector<std::pair<int32_t, double>> p_res;
+        int cur = 0;
+        dec.win_nodes.push_back(0);
+        while (true) {
+            build_warped_double(pos_dists[size_t(cur)], p_res);
+            int accepted_child = -1;
+            for (int child : children[size_t(cur)]) {
+                const int32_t x = tok[child];
+                const DraftDist& qd = node_q[child];
+                const double q_x = (qd.n > 0) ? double(qd.prob_of(x)) : 1.0;
+                double p_x = 0.0;
+                for (const auto& kv : p_res) {
+                    if (kv.first == x) { p_x = kv.second; break; }
+                }
+                const double accept_prob = (p_x <= 0.0) ? 0.0
+                                         : ((q_x <= 0.0) ? 1.0 : std::min(1.0, p_x / q_x));
+                if (double(rng.uniform()) < accept_prob) {
+                    accepted_child = child;
+                    dec.accepted_tokens.push_back(x);
+                    dec.win_nodes.push_back(child);
+                    dec.n_draft_accepted++;
+                    break;
+                }
+                // Rejected child: update working residual p_res <- norm(max(0, p_res - qd))!
+                double z = 0.0;
+                for (auto& kv : p_res) {
+                    const double qv = (qd.n > 0) ? double(qd.prob_of(kv.first))
+                                                 : ((kv.first == x) ? 1.0 : 0.0);
+                    double w = kv.second - qv;
+                    if (w < 0.0) w = 0.0;
+                    kv.second = w;
+                    z += w;
+                }
+                if (z > 1e-12) {
+                    const double inv_z = 1.0 / z;
+                    for (auto& kv : p_res) kv.second *= inv_z;
+                } else {
+                    // Degenerate zero-residual guard: restore exact target distribution
+                    build_warped_double(pos_dists[size_t(cur)], p_res);
+                    break;
+                }
+            }
+            if (accepted_child >= 0) {
+                cur = accepted_child;
+            } else {
+                dec.accepted_tokens.push_back(sample_from_dist(p_res));
+                break;
+            }
+        }
+        return dec;
+    }
 };
 
 } // namespace q4

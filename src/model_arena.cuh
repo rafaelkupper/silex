@@ -62,11 +62,12 @@ inline uint32_t test_vram_region_gpu(void* ptr, size_t nbytes, uint32_t* d_err) 
 }
 
 // Fast GPU-side bad-VRAM slab quarantine (~60 ms at 900 GB/s).
-// Returns total clean VRAM bytes discovered.
+// Returns total clean VRAM bytes discovered. Set SILEX_VRAM_GUARD=0 to skip on shared GPUs.
 inline size_t quarantine_bad_vram(int dev_id, std::vector<void*>& quarantined) {
     Q4_CUDA_CHECK(cudaSetDevice(dev_id));
     size_t free_b = 0, total_b = 0;
     Q4_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    if (!vram_guard_enabled()) return free_b;
     constexpr size_t kSlabBytes = 64ULL * 1024ULL * 1024ULL;
     constexpr size_t kReserveBytes = 512ULL * 1024ULL * 1024ULL;
     if (free_b <= kReserveBytes + kSlabBytes) return free_b;
@@ -414,21 +415,23 @@ struct ArenaBuilder {
             return false;
         }
 
-        uint32_t* d_err = nullptr;
-        Q4_CUDA_CHECK(cudaMalloc(&d_err, sizeof(uint32_t)));
-        uint32_t arena_errs = test_vram_region_gpu(base, total, d_err);
-        Q4_CUDA_CHECK(cudaFree(d_err));
-        if (arena_errs > 0) {
-            if (!allow_unverified_vram()) {
-                cudaFree(base);
-                err = "GPU" + std::to_string(dev_id) + " arena reported " + std::to_string(arena_errs) +
-                      " VRAM bit errors after quarantine (refusing to serve corrupted weights; "
-                      "set SILEX_ALLOW_UNVERIFIED_VRAM=1 to override)";
-                return false;
+        if (vram_guard_enabled()) {
+            uint32_t* d_err = nullptr;
+            Q4_CUDA_CHECK(cudaMalloc(&d_err, sizeof(uint32_t)));
+            uint32_t arena_errs = test_vram_region_gpu(base, total, d_err);
+            Q4_CUDA_CHECK(cudaFree(d_err));
+            if (arena_errs > 0) {
+                if (!allow_unverified_vram()) {
+                    cudaFree(base);
+                    err = "GPU" + std::to_string(dev_id) + " arena reported " + std::to_string(arena_errs) +
+                          " VRAM bit errors after quarantine (refusing to serve corrupted weights; "
+                          "set SILEX_ALLOW_UNVERIFIED_VRAM=1 to override)";
+                    return false;
+                }
+                std::fprintf(stderr, "[silex] WARNING: GPU%d arena reported %u bit errors after quarantine "
+                                     "(continuing because SILEX_ALLOW_UNVERIFIED_VRAM=1)\n",
+                             dev_id, arena_errs);
             }
-            std::fprintf(stderr, "[silex] WARNING: GPU%d arena reported %u bit errors after quarantine "
-                                 "(continuing because SILEX_ALLOW_UNVERIFIED_VRAM=1)\n",
-                         dev_id, arena_errs);
         }
 
         for (const auto& e : raw_entries) {

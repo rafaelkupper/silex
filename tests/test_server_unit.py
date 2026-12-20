@@ -448,6 +448,298 @@ for raw in sys.stdin:
                 httpd.server_close()
                 engine.close()
 
+    def test_glimmer_chat_prompt_and_stream_router(self):
+        import glimmer_chat
+
+        tok = FakeTokenizer()
+        gvmap = {
+            "<|begin_of_text|>": 200000,
+            "<|end_of_text|>": 200001,
+            "<|eom|>": 200007,
+            "<|eot|>": 200008,
+            "<|start|>": 200022,
+            "<|message|>": 200023,
+        }
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get city weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}, "units": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                },
+            }
+        ]
+        messages = [
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": "Weather in Tokyo?"},
+        ]
+        ids, eot = glimmer_chat.build_glimmer_chat_prompt(tok, gvmap, messages, tools, effort="low")
+        self.assertEqual(eot, 200008)
+        self.assertEqual(ids[0], 200000)
+        decoded = tok.decode(ids)
+        self.assertIn("Reasoning strength: 8.", decoded)
+        self.assertIn("<atem:function_calls>", decoded)
+        self.assertIn('"get_weather"', decoded)
+        self.assertIn("# Valid recipients:", decoded)
+
+        # Simulate streaming tokens: to=self -> reasoning_content, to=get_weather -> tool_calls, to=user -> content
+        tools_typed = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string"},
+                            "days": {"type": "integer"},
+                            "zip": {"type": "string"},
+                        },
+                    },
+                },
+            }
+        ]
+        router = glimmer_chat.GlimmerStreamRouter(tok, gvmap, direct_user=False, tools=tools_typed)
+        stream_ids = (
+            tok.encode(" to=self") + [200023] + tok.encode("Need weather.") + [200007, 200022]
+            + tok.encode("assistant to=get_weather") + [200023]
+            + tok.encode('<atem:function_calls>\n<atem:invoke name="get_weather">\n'
+                         '<atem:parameter name="city">Tokyo</atem:parameter>\n'
+                         '<atem:parameter name="days">3</atem:parameter>\n'
+                         '<atem:parameter name="zip">00713</atem:parameter>\n'
+                         '</atem:invoke>\n</atem:function_calls>')
+            + [200007, 200022]
+            + tok.encode("assistant to=user") + [200023] + tok.encode("Checking now.") + [200008]
+        )
+        r_acc, c_acc, t_acc = [], [], []
+        for tid in stream_ids:
+            r, c, t = router.feed_token(tid)
+            if r:
+                r_acc.append(r)
+            if c:
+                c_acc.append(c)
+            t_acc.extend(t)
+        r, c, t = router.flush()
+        if r:
+            r_acc.append(r)
+        if c:
+            c_acc.append(c)
+        t_acc.extend(t)
+
+        self.assertEqual("".join(r_acc), "Need weather.")
+        self.assertEqual("".join(c_acc), "Checking now.")
+        self.assertEqual(len(t_acc), 1)
+        self.assertEqual(t_acc[0]["function"]["name"], "get_weather")
+        self.assertEqual(json.loads(t_acc[0]["function"]["arguments"]), {"city": "Tokyo", "days": 3, "zip": "00713"})
+
+    def test_glimmer_tool_policy_coercion_and_edge_cases(self):
+        import glimmer_chat
+
+        tok = FakeTokenizer()
+        gvmap = {
+            "<|begin_of_text|>": 200000,
+            "<|end_of_text|>": 200001,
+            "<|eom|>": 200007,
+            "<|eot|>": 200008,
+            "<|start|>": 200022,
+            "<|message|>": 200023,
+        }
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "order_id": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                            "count": {"type": "integer"},
+                            "a&b": {"type": "string"},
+                            "x": {"type": "number"},
+                            "untyped_ref": {"$ref": "#/$defs/Id"},
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "other_fn",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+        ]
+
+        # 1. Thinking off + active tools must NOT force to=user<|message|>
+        ids, _ = glimmer_chat.build_glimmer_chat_prompt(
+            tok, gvmap, [{"role": "user", "content": "code: a <|> b"}], tools, effort="off"
+        )
+        tail_assistant = [200022] + tok.encode("assistant")
+        self.assertEqual(ids[-len(tail_assistant):], tail_assistant)
+        # User code containing <|> must be preserved intact
+        self.assertIn("code: a <|> b", tok.decode(ids))
+
+        # 2. Effort aliases none -> off, minimal -> low
+        self.assertEqual(glimmer_chat.normalize_glimmer_effort("none"), "off")
+        self.assertEqual(glimmer_chat.normalize_glimmer_effort("minimal"), "low")
+
+        # 3. Media parts must raise ValueError (HTTP 400 in server.py)
+        with self.assertRaises(ValueError):
+            glimmer_chat.build_glimmer_chat_prompt(
+                tok, gvmap,
+                [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}],
+                None, effort="low",
+            )
+
+        # 4. Unknown tool_call_id without name must raise ValueError
+        with self.assertRaises(ValueError):
+            glimmer_chat.build_glimmer_chat_prompt(
+                tok, gvmap,
+                [{"role": "user", "content": "hi"}, {"role": "tool", "tool_call_id": "unknown_123", "content": "ok"}],
+                None, effort="low",
+            )
+
+        # 5. Reasoning-only assistant history does not emit spurious empty to=user turn
+        ids_r, _ = glimmer_chat.build_glimmer_chat_prompt(
+            tok, gvmap,
+            [{"role": "user", "content": "hi"}, {"role": "assistant", "reasoning_content": "thinking..."}],
+            None, effort="low",
+        )
+        dec_r = tok.decode(ids_r)
+        self.assertIn("assistant to=self", dec_r)
+        self.assertIn("thinking...", dec_r)
+        self.assertNotIn("assistant to=user", dec_r)
+
+        # 6. Schema coercion: anyOf Optional[str], integer rejecting float, HTML-unescaped attr name, 1e999 finite check, $ref
+        block = (
+            '<atem:function_calls>\n'
+            '<atem:invoke name="lookup">\n'
+            '<atem:parameter name="order_id">12345</atem:parameter>\n'
+            '<atem:parameter name="count">3.0</atem:parameter>\n'
+            '<atem:parameter name="a&amp;b">123</atem:parameter>\n'
+            '<atem:parameter name="x">1e999</atem:parameter>\n'
+            '<atem:parameter name="untyped_ref">999</atem:parameter>\n'
+            '</atem:invoke>\n'
+            '</atem:function_calls>'
+        )
+        _, calls = glimmer_chat.parse_atem_tool_calls(block, tools=tools)
+        self.assertEqual(len(calls), 1)
+        args = json.loads(calls[0]["function"]["arguments"])
+        self.assertEqual(args["order_id"], "12345")
+        self.assertEqual(args["count"], "3.0")
+        self.assertEqual(args["a&b"], "123")
+        self.assertEqual(args["x"], "1e999")
+        self.assertEqual(args["untyped_ref"], "999")
+
+        # 7. Router enforces tool_choice="none", forced function, strips truncated ATEM blocks, drops non-assistant turns
+        def run_router(sids, **kwargs):
+            r = glimmer_chat.GlimmerStreamRouter(tok, gvmap, **kwargs)
+            ra, ca, ta = [], [], []
+            for t in sids:
+                ro, co, to = r.feed_token(t)
+                if ro: ra.append(ro)
+                if co: ca.append(co)
+                ta.extend(to)
+            ro, co, to = r.flush()
+            if ro: ra.append(ro)
+            if co: ca.append(co)
+            ta.extend(to)
+            return "".join(ra), "".join(ca), ta
+
+        call_stream = (
+            tok.encode(" to=lookup") + [200023]
+            + tok.encode('<atem:function_calls><atem:invoke name="lookup"></atem:invoke></atem:function_calls>')
+            + [200008]
+        )
+        _, _, t_none = run_router(call_stream, direct_user=False, tools=None, tool_choice="none")
+        self.assertEqual(t_none, [])
+
+        _, _, t_wrong = run_router(
+            call_stream, direct_user=False, tools=tools,
+            tool_choice={"type": "function", "function": {"name": "other_fn"}},
+        )
+        self.assertEqual(t_wrong, [])
+
+        trunc_stream = (
+            tok.encode(" to=lookup") + [200023]
+            + tok.encode('<atem:function_calls><atem:invoke name="lookup"><atem:parameter name="x">1')
+        )
+        _, c_trunc, t_trunc = run_router(trunc_stream, direct_user=False, tools=tools)
+        self.assertEqual(c_trunc, "")
+        self.assertEqual(t_trunc, [])
+
+        halluc_stream = (
+            tok.encode(" to=user") + [200023] + tok.encode("Hi.") + [200007, 200022]
+            + tok.encode("tool lookup") + [200023] + tok.encode("SECRET") + [200008]
+        )
+        _, c_hal, _ = run_router(halluc_stream, direct_user=False, tools=tools)
+        self.assertEqual(c_hal, "Hi.")
+
+    def test_http_body_limit_and_api_key_auth(self):
+        class StubEngine:
+            ready_info = {"arch": "qwen4"}
+            _exit_reason = None
+
+            def is_alive(self):
+                return True
+
+        tok = FakeTokenizer()
+        vmap = dict(VMAP)
+        handler_cls = server.make_handler(StubEngine(), tok, vmap, "test-model", None, api_key="secret-tok")
+        httpd = server.ThreadedHTTPServer(("127.0.0.1", 0), handler_cls)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            # /health stays accessible without auth
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/health")
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            r.read()
+
+            # Missing / wrong bearer token -> 401
+            conn.request("GET", "/v1/models")
+            r = conn.getresponse()
+            self.assertEqual(r.status, 401)
+            r.read()
+
+            # Valid bearer token -> 200
+            conn.request("GET", "/v1/models", headers={"Authorization": "Bearer secret-tok"})
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            r.read()
+
+            # Oversized Content-Length -> 413 without reading body
+            conn.putrequest("POST", "/v1/chat/completions")
+            conn.putheader("Authorization", "Bearer secret-tok")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(server.MAX_REQUEST_BODY_BYTES + 1))
+            conn.endheaders()
+            r = conn.getresponse()
+            self.assertEqual(r.status, 413)
+            r.read()
+            conn.close()
+
+            # Malformed Content-Length -> 400
+            conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn2.putrequest("POST", "/v1/chat/completions")
+            conn2.putheader("Authorization", "Bearer secret-tok")
+            conn2.putheader("Content-Length", "not-a-number")
+            conn2.endheaders()
+            r = conn2.getresponse()
+            self.assertEqual(r.status, 400)
+            r.read()
+            conn2.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

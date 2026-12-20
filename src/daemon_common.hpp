@@ -60,7 +60,7 @@ struct DaemonActiveReq {
 
 inline bool read_ids_file(const std::string& path, std::vector<int32_t>& out, std::string& err, int32_t vocab_size = 248320) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) { err = "cannot open ids file: " + path; return false; }
+    if (!f) { err = "cannot open ids file"; return false; }
     std::streamsize sz = f.tellg();
     if (sz <= 0 || (sz % 4) != 0 || sz > (16LL << 20)) {
         err = "invalid prompt: invalid ids file size";
@@ -86,14 +86,20 @@ inline bool read_sve1_file(const std::string& path, std::vector<float>& out, int
     n_img = 0;
     out.clear();
     if (path.empty() || path == "-") return true;
-    std::ifstream f(path, std::ios::binary);
-    if (!f) { err = "cannot open sve file: " + path; return false; }
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) { err = "cannot open sve file"; return false; }
+    std::streamoff file_sz = f.tellg();
+    if (file_sz < 20) {
+        err = "invalid prompt: truncated SVE1 header";
+        return false;
+    }
+    f.seekg(0);
     char magic[4] = {};
     uint32_t hdr[4] = {}; // n_tokens, grid_x, grid_y, n_embd
     f.read(magic, 4);
     f.read(reinterpret_cast<char*>(hdr), 16);
     if (!f || std::memcmp(magic, "SVE1", 4) != 0) {
-        err = "invalid prompt: bad SVE1 magic in " + path;
+        err = "invalid prompt: bad SVE1 magic";
         return false;
     }
     if (hdr[3] != 2048u) {
@@ -104,9 +110,14 @@ inline bool read_sve1_file(const std::string& path, std::vector<float>& out, int
         err = "invalid prompt: SVE1 n_tokens exceeds limit";
         return false;
     }
+    const size_t expected_payload = size_t(hdr[0]) * 2048ULL * sizeof(float);
+    if (static_cast<size_t>(file_sz - 20) < expected_payload) {
+        err = "invalid prompt: truncated SVE1 payload";
+        return false;
+    }
     n_img = static_cast<int>(hdr[0]);
     out.resize(size_t(n_img) * 2048ULL);
-    f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size() * sizeof(float)));
+    f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(expected_payload));
     if (!f) { err = "invalid prompt: truncated SVE1 payload"; return false; }
     return true;
 }
@@ -165,12 +176,16 @@ struct DaemonRuntimeConfig {
 // appended into the READY {...} handshake and relayed by server.py /health.
 inline std::string format_daemon_provenance_json(const DaemonRuntimeConfig& cfg) {
     static constexpr const char* kTuningKeys[] = {
+        "SILEX_ADAPTIVE_K",
         "SILEX_ALLOW_UNVERIFIED_VRAM",
+        "SILEX_AR_MODE",
         "SILEX_BLOCK_VERIFY",
         "SILEX_DENSE_Q41",
+        "SILEX_DF2_AR_MODE",
         "SILEX_DF2_LM_Q41",
         "SILEX_DF2_Q41",
         "SILEX_DF2_QSCALE",
+        "SILEX_DF2_U3_LM",
         "SILEX_DF2_VOCAB",
         "SILEX_DR_MS",
         "SILEX_EP_G1_WT",
@@ -179,15 +194,22 @@ inline std::string format_daemon_provenance_json(const DaemonRuntimeConfig& cfg)
         "SILEX_F32_ALLREDUCE",
         "SILEX_F32_ROUTER",
         "SILEX_GAMMA",
+        "SILEX_GLIMMER_NVFP4",
         "SILEX_MINK",
         "SILEX_MOE_HW16",
         "SILEX_NO_Q6K",
         "SILEX_OPTK",
         "SILEX_Q6K_HC",
+        "SILEX_STOCH_TREE",
+        "SILEX_STOCH_TREE_BRANCH",
+        "SILEX_STOCH_TREE_T",
         "SILEX_SUF_MIN",
         "SILEX_TH3",
         "SILEX_TH5",
+        "SILEX_TREE_MAX_T",
+        "SILEX_TREE_SPEC",
         "SILEX_VR_MS",
+        "SILEX_VRAM_GUARD",
     };
 
     std::ostringstream oss;
@@ -225,6 +247,48 @@ inline std::string format_daemon_provenance_json(const DaemonRuntimeConfig& cfg)
 
 inline bool is_stop_tok(int32_t tok, int32_t eos_id) {
     return tok < 0 || tok == eos_id || tok == 248044 || tok == 248046;
+}
+
+template <typename T, typename = void>
+struct HasCustomStopTok : std::false_type {};
+template <typename T>
+struct HasCustomStopTok<T, std::void_t<decltype(T::is_stop_tok(int32_t(0), int32_t(0)))>> : std::true_type {};
+
+template <typename Traits>
+inline bool trait_is_stop_tok(int32_t tok, int32_t eos_id) {
+    if constexpr (HasCustomStopTok<Traits>::value) {
+        return Traits::is_stop_tok(tok, eos_id);
+    } else {
+        return is_stop_tok(tok, eos_id);
+    }
+}
+
+template <typename T, typename = void>
+struct HasCustomVocabSize : std::false_type {};
+template <typename T>
+struct HasCustomVocabSize<T, std::void_t<decltype(T::kVocab)>> : std::true_type {};
+
+template <typename Traits>
+inline constexpr int32_t trait_vocab_size() {
+    if constexpr (HasCustomVocabSize<Traits>::value) {
+        return Traits::kVocab;
+    } else {
+        return 248320;
+    }
+}
+
+template <typename T, typename = void>
+struct HasCustomVisionFlag : std::false_type {};
+template <typename T>
+struct HasCustomVisionFlag<T, std::void_t<decltype(T::kSupportsVision)>> : std::true_type {};
+
+template <typename Traits>
+inline constexpr bool trait_supports_vision() {
+    if constexpr (HasCustomVisionFlag<Traits>::value) {
+        return Traits::kSupportsVision;
+    } else {
+        return true;
+    }
 }
 
 // Unified continuous-batching scheduler loop shared by 2-GPU silex-daemon and 1-GPU silex-1gpu-daemon.
@@ -384,8 +448,19 @@ void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = st
 
             if (!pr.files_loaded) {
                 std::string rerr;
-                if (!read_ids_file(pr.ids_path, pr.prompt_ids, rerr) ||
-                    !read_sve1_file(pr.sve_path, pr.img_embs, pr.n_img, rerr)) {
+                if (!read_ids_file(pr.ids_path, pr.prompt_ids, rerr, trait_vocab_size<Traits>())) {
+                    std::fprintf(out, "ERR %s %s\n", pr.rid.c_str(), rerr.c_str());
+                    std::fflush(out);
+                    continue;
+                }
+                if (!trait_supports_vision<Traits>() && !pr.sve_path.empty() && pr.sve_path != "-") {
+                    std::remove(pr.sve_path.c_str());
+                    std::fprintf(out, "ERR %s invalid prompt: vision embeddings are not supported by this model\n",
+                                 pr.rid.c_str());
+                    std::fflush(out);
+                    continue;
+                }
+                if (!read_sve1_file(pr.sve_path, pr.img_embs, pr.n_img, rerr)) {
                     std::fprintf(out, "ERR %s %s\n", pr.rid.c_str(), rerr.c_str());
                     std::fflush(out);
                     continue;
@@ -463,7 +538,7 @@ void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = st
                 fail_req(ar, "KV cache pool exhausted during prefill");
                 continue;
             }
-            if (is_stop_tok(first_tok, ar.eos_id)) {
+            if (trait_is_stop_tok<Traits>(first_tok, ar.eos_id)) {
                 finish_req(ar, "prefill_stop");
                 continue;
             }
@@ -518,7 +593,7 @@ void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = st
             }
             bool done = false;
             for (int32_t tok : emitted) {
-                if (is_stop_tok(tok, req.eos_id)) { done = true; break; }
+                if (trait_is_stop_tok<Traits>(tok, req.eos_id)) { done = true; break; }
                 req.generated++;
                 req.anchor = tok;
                 std::fprintf(out, "TOK %s %d\n", req.rid.c_str(), tok);
@@ -577,7 +652,7 @@ void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = st
                 auto& req = active[idxs[k]];
                 req.rng = rngs[k];
                 int32_t nt = next_toks[k];
-                if (is_stop_tok(nt, req.eos_id) || engine.slot_pos(req.sid) + 2 >= engine.max_seq()) {
+                if (trait_is_stop_tok<Traits>(nt, req.eos_id) || engine.slot_pos(req.sid) + 2 >= engine.max_seq()) {
                     req.anchor = -1;
                 } else {
                     req.anchor = nt;

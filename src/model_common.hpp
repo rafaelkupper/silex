@@ -3,6 +3,7 @@
 #include "gguf.hpp"
 #include "quant_host.hpp"
 #include "safetensors.hpp"
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -438,6 +439,22 @@ inline constexpr int hf_v_head_for_gguf_v(int gv) {
 inline bool allow_unverified_vram() {
     const char* env = std::getenv("SILEX_ALLOW_UNVERIFIED_VRAM");
     return env && env[0] == '1' && env[1] == '\0';
+}
+
+inline bool vram_guard_enabled() {
+    const char* env = std::getenv("SILEX_VRAM_GUARD");
+    return !(env && env[0] == '0' && env[1] == '\0');
+}
+
+inline float parse_env_float(const char* name, float def, float lo, float hi) {
+    const char* e = std::getenv(name);
+    if (!e || !*e) return def;
+    char* end = nullptr;
+    float v = std::strtof(e, &end);
+    if (end == e || !std::isfinite(v)) return def;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
 }
 
 // Single-source-of-truth runtime tuning helpers (used by both engines and daemon READY provenance)

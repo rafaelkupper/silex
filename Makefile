@@ -17,12 +17,14 @@ ifneq ($(MAKECMDGOALS),clean)
 _UPDATE_STAMP := $(shell mkdir -p $(BUILD_DIR) && [ "$$(cat $(GIT_STAMP) 2>/dev/null)" = "$(GIT_COMMIT):$(GIT_DIRTY)" ] || printf '%s\n' "$(GIT_COMMIT):$(GIT_DIRTY)" > $(GIT_STAMP))
 endif
 
-.PHONY: all daemons tests test-cpu verify-sparse verify-kl-sweep m0 m1 m2b m3 m4 m5 clean
+.PHONY: all daemons tests test-cpu verify-sparse verify-kl-sweep m0 m1 m2b m3 m4 m5 glimmer glimmer-tests clean
 
 all: daemons tests
 
-daemons: $(BUILD_DIR)/silex-daemon $(BUILD_DIR)/silex-1gpu-daemon
-tests: m0 m1 m2b m3 $(BUILD_DIR)/test_m5_1gpu $(BUILD_DIR)/test_gpu_sampler_verify
+daemons: $(BUILD_DIR)/silex-daemon $(BUILD_DIR)/silex-1gpu-daemon $(BUILD_DIR)/silex-glimmer-daemon
+tests: m0 m1 m2b m3 $(BUILD_DIR)/test_m5_1gpu $(BUILD_DIR)/test_gpu_sampler_verify glimmer-tests
+glimmer: $(BUILD_DIR)/silex-glimmer-daemon
+glimmer-tests: $(BUILD_DIR)/test_glimmer_nvfp4 $(BUILD_DIR)/test_glimmer_u4s8 $(BUILD_DIR)/test_glimmer_parity $(BUILD_DIR)/test_glimmer_dflash2 $(BUILD_DIR)/test_glimmer_verify_suite
 
 m0: $(BUILD_DIR)/bench_pcie_allreduce $(BUILD_DIR)/test_gguf_inspect
 m1: $(BUILD_DIR)/test_m1_parity
@@ -95,6 +97,45 @@ $(BUILD_DIR)/test_m5_1gpu: tests/test_m5_1gpu.cu tests/sparse_parity_common.hpp 
 
 $(BUILD_DIR)/silex-1gpu-daemon: src/server_daemon_1gpu.cu $(CORE_1GPU_SRCS) $(CORE_1GPU_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -o $@ src/server_daemon_1gpu.cu $(CORE_1GPU_SRCS) -lpthread
+
+# ---- Meta Muse-Glimmer-1.5-30B-NVFP4 + Native NVFP4 DFlash-2 Backend ----
+GLIMMER_HDRS := src/glimmer/glimmer_config.hpp src/glimmer/glimmer_nvfp4.cuh \
+                src/glimmer/glimmer_u4s8.cuh \
+                src/glimmer/glimmer_kernels.cuh src/glimmer/glimmer_model.hpp \
+                src/glimmer/glimmer_engine.hpp src/glimmer/glimmer_dflash2.hpp \
+                src/comm_pcie.cuh src/kernels_q8.cuh src/model_arena.cuh src/model_safetensors.cuh \
+                src/quant_nvfp4.cuh src/quant_host.hpp \
+                src/safetensors.hpp src/sampler.hpp src/spec_driver.hpp src/spec_policy.hpp \
+                src/suffix_drafter.hpp src/daemon_common.hpp
+
+GLIMMER_OBJS := $(BUILD_DIR)/glimmer_model.o $(BUILD_DIR)/glimmer_engine.o $(BUILD_DIR)/glimmer_dflash2.o
+
+$(BUILD_DIR)/glimmer_model.o: src/glimmer/glimmer_model.cu $(GLIMMER_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc/glimmer -c -o $@ src/glimmer/glimmer_model.cu
+
+$(BUILD_DIR)/glimmer_engine.o: src/glimmer/glimmer_engine.cu $(GLIMMER_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc/glimmer -c -o $@ src/glimmer/glimmer_engine.cu
+
+$(BUILD_DIR)/glimmer_dflash2.o: src/glimmer/glimmer_dflash2.cu $(GLIMMER_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc/glimmer -c -o $@ src/glimmer/glimmer_dflash2.cu
+
+$(BUILD_DIR)/silex-glimmer-daemon: src/glimmer/glimmer_daemon.cu $(GLIMMER_OBJS) $(GLIMMER_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc/glimmer -o $@ src/glimmer/glimmer_daemon.cu $(GLIMMER_OBJS) -lpthread
+
+$(BUILD_DIR)/test_glimmer_nvfp4: tests/test_glimmer_nvfp4.cu src/glimmer/glimmer_nvfp4.cuh src/glimmer/glimmer_config.hpp | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc/glimmer -o $@ tests/test_glimmer_nvfp4.cu -lpthread
+
+$(BUILD_DIR)/test_glimmer_u4s8: tests/test_glimmer_u4s8.cu src/glimmer/glimmer_u4s8.cuh src/glimmer/glimmer_config.hpp | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc/glimmer -o $@ tests/test_glimmer_u4s8.cu -lpthread
+
+$(BUILD_DIR)/test_glimmer_parity: tests/test_glimmer_parity.cu $(GLIMMER_OBJS) $(GLIMMER_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc/glimmer -o $@ tests/test_glimmer_parity.cu $(GLIMMER_OBJS) -lpthread
+
+$(BUILD_DIR)/test_glimmer_dflash2: tests/test_glimmer_dflash2.cu $(GLIMMER_OBJS) $(GLIMMER_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc/glimmer -o $@ tests/test_glimmer_dflash2.cu $(GLIMMER_OBJS) -lpthread
+
+$(BUILD_DIR)/test_glimmer_verify_suite: tests/test_glimmer_verify_suite.cu $(GLIMMER_OBJS) $(GLIMMER_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc/glimmer -o $@ tests/test_glimmer_verify_suite.cu $(GLIMMER_OBJS) -lpthread
 
 clean:
 	rm -rf $(BUILD_DIR)

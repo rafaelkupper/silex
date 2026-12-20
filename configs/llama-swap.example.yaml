@@ -76,7 +76,7 @@ models:
       --dflash2 /path/to/models/Qwen4-35B-A3B/dflash2-q4_0-sel4.pack
       --max-seq 65536
       --max-slots 16
-      --gpu-id 1
+      --gpu-id 0
       --model-id silex-nvfp4-1gpu
       --host 127.0.0.1
       --port ${PORT}
@@ -95,8 +95,45 @@ models:
       --dflash2 /path/to/models/Qwen4-35B-A3B/dflash2-q4_0-sel4.pack
       --max-seq 65536
       --max-slots 16
-      --gpu-id 1
+      --gpu-id 0
       --model-id silex-iq4xs-1gpu
+      --host 127.0.0.1
+      --port ${PORT}
+    checkEndpoint: /health
+    ttl: 600
+
+  silex-glimmer-2gpu:
+    proxy: http://127.0.0.1:${PORT}
+    cmd: >
+      python3
+      /path/to/silex/server/server.py
+      --arch glimmer
+      --daemon /path/to/silex/build/silex-glimmer-daemon
+      --trunk /path/to/models/Muse-Glimmer-1.5-30B-NVFP4
+      --dflash2 /path/to/models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+      --gpus 2
+      --max-seq 65536
+      --max-slots 8
+      --model-id silex-glimmer-2gpu
+      --host 127.0.0.1
+      --port ${PORT}
+    checkEndpoint: /health
+    ttl: 600
+
+  silex-glimmer-1gpu:
+    proxy: http://127.0.0.1:${PORT}
+    cmd: >
+      python3
+      /path/to/silex/server/server.py
+      --arch glimmer
+      --daemon /path/to/silex/build/silex-glimmer-daemon
+      --trunk /path/to/models/Muse-Glimmer-1.5-30B-NVFP4
+      --dflash2 /path/to/models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+      --gpus 1
+      --gpu-id 0
+      --max-seq 32768
+      --max-slots 8
+      --model-id silex-glimmer-1gpu
       --host 127.0.0.1
       --port ${PORT}
     checkEndpoint: /health

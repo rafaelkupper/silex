@@ -54,9 +54,10 @@ Silex is a from-scratch engine for one model on one GPU family: Qwen4-35B-A3B on
 # 1. Run host-only C++20 & Python server unit tests (no GPU / no CUDA required!)
 make test-cpu
 
-# 2. Build both CUDA daemons and all GPU test/benchmark binaries
+# 2. Build all CUDA daemons (Qwen4 + Muse-Glimmer) and GPU test/benchmark binaries
 make -j8 all
-# Produces: build/silex-daemon, build/silex-1gpu-daemon, and tests in build/
+# Produces: build/silex-daemon, build/silex-1gpu-daemon, build/silex-glimmer-daemon, and tests in build/
+# (Or build only Muse-Glimmer with `make -j8 glimmer` / `make -j8 glimmer-tests`.)
 
 # 3. Install Hugging Face tokenizer library for the OpenAI server
 pip install tokenizers
@@ -118,6 +119,32 @@ Replace the `--trunk` line of either command and add `--ple`:
 ```
 
 An NVFP4 directory that omits the FP8 PLE shards `00001..00005` also needs `--ple "$MODELS_DIR/Qwen4-35B-A3B-PLE-Q8_0.gguf"`.
+
+</details>
+
+<details>
+<summary><strong>Muse-Glimmer-1.5-30B-NVFP4 (+ native DFlash-2 speculative decoding)</strong></summary>
+
+Silex also includes a native SM86 lossless NVFP4 FP16-MMA engine (`build/silex-glimmer-daemon`) for **Muse-Glimmer-1.5-30B-NVFP4** and its 5-layer **DFlash-2** assistant (`Muse-Glimmer-1.5-30B-NVFP4-assistant`), supporting both `1×` and `2× RTX 3090`, CUDA-graphed greedy & exact `0-KL` multi-branch stochastic tree speculation, ragged continuous batching (`B <= 16`), and native `<atem:function_calls>` OpenAI tool calling.
+
+- **Fidelity vs. HF FP32 (`202,048` vocab):** `TP=1` **`KL = 5.37e-6`** (`5/5` top-5, `10/10` top-10); `TP=2 q8` **`KL = 2.97e-5`** (`5/5` top-5, `10/10` top-10) — tighter than official `torch.bfloat16` (`6.89e-5`).
+- **Throughput (`350 W` 2× RTX 3090, native lossless NVFP4):** `325–438 tok/s` coding (`46.5 s` across an 18-task coding suite vs. `70.5 s` reference), `4.5–6.9 s` load, up to `1,061 tok/s` aggregate at `B = 16`.
+
+```bash
+make -j8 glimmer
+
+# 2× RTX 3090 (TP=2, 64K context, 8 slots; --tokenizer defaults to --trunk):
+python3 server/server.py \
+  --arch glimmer \
+  --daemon ./build/silex-glimmer-daemon \
+  --trunk /path/to/Muse-Glimmer-1.5-30B-NVFP4 \
+  --dflash2 /path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  --gpus 2 --max-seq 65536 --max-slots 8 \
+  --model-id muse-glimmer-1.5-30b-nvfp4 \
+  --host 127.0.0.1 --port 8091
+
+# 1× RTX 3090 (TP=1, 32K context): replace `--gpus 2 --max-seq 65536` with `--gpus 1 --gpu-id 0 --max-seq 32768`
+```
 
 </details>
 
@@ -234,7 +261,7 @@ On greedy head-to-head prompts, both `1× 3090` Silex profiles beat `1× 3090` S
 <details>
 <summary><strong>Test bed and methodology</strong></summary>
 
-Dual RTX 3090 workstation over PCIe 3.0 PHB (no NVLink / no CUDA P2P) where GPU 0 quarantines `41` bad `64 MiB` slabs at startup (`19.25 GiB` clean), stock power limits (`370 W` GPU 0 / `350 W` GPU 1) with `--cool-below 72` thermal pacing (peak `58–62°C` GPU 0, `77–81°C` GPU 1, zero thermal throttle). All runs use compiled-in hardware-neutral defaults (`SILEX_EP_G1_WT=100`, `SILEX_DF2_VOCAB=65536` with exact fallback to full `248,320`, online-EMA `OPTK` — see [`configs/custom-profile.example.env`](configs/custom-profile.example.env)).
+Dual RTX 3090 workstation over PCIe 3.0 PHB (no NVLink / no CUDA P2P) with automatic startup bad-VRAM slab quarantine, stock power limits (`370 W` / `350 W`) with `--cool-below 72` thermal pacing (zero thermal throttle). All runs use compiled-in hardware-neutral defaults (`SILEX_EP_G1_WT=100`, `SILEX_DF2_VOCAB=65536` with exact fallback to full `248,320`, online-EMA `OPTK` — see [`configs/custom-profile.example.env`](configs/custom-profile.example.env)).
 
 </details>
 
@@ -348,7 +375,8 @@ The full kernel-level write-up is in [`docs/architecture.md`](docs/architecture.
 | `src/daemon_common.hpp` | Unified continuous-batching scheduler (`SUBMIT`, `CANCEL`, `QUIT`, KV-pool OOM guards) |
 | `src/model.{hpp,cu}`, `src/engine.{hpp,cu}`, `src/server_daemon.cu` | `2× RTX 3090` (`NVFP4+FP8`, `UD-IQ4_XS` & `Q8_0`) engine & daemon (`silex-daemon`) |
 | `src/engine_1gpu.{hpp,cu}`, `src/server_daemon_1gpu.cu` | `1× RTX 3090` `EP=1/TP=1` (`NVFP4+FP8` & `UD-IQ4_XS`) engine & daemon (`silex-1gpu-daemon`) |
-| `server/server.py`, `server/tokenizer_loader.py` | OpenAI HTTP/SSE server (streaming tools, multi-turn tools, multi-image SVE1, `CANCEL`, `/health` 503) |
+| `src/glimmer/*` | Muse-Glimmer-1.5-30B-NVFP4 SM86 engine, lossless NVFP4 FP16-MMA & U4xS8 INT8-TC kernels, native DFlash-2 tree drafter, and `silex-glimmer-daemon` |
+| `server/server.py`, `server/glimmer_chat.py`, `server/tokenizer_loader.py` | OpenAI HTTP/SSE server (Qwen4 & Muse-Glimmer chat templates, streaming tools, multi-turn tools, multi-image SVE1, `CANCEL`, `/health` 503) |
 | `configs/` | Portable `llama-swap.example.yaml` and optional machine/workload profile (`custom-profile.example.env`) |
 | `benchmarks/` | Raw JSON benchmark outputs (`dec11/`: 5-run sweeps across all 5 profiles — `*_t1_fidelity.json`, `*_prefill.json`, `*_shootout.json`, `*_agg_*.json`), `SILEX_DENSE_Q41=0` A/B fidelity JSONs (`fidelity_q41_off_*.json`), direct GPU kernel verify (`gpu_kernel_verify.txt`), sparse parity & layer bisect, 20-prompt KL sweep, 5-profile `verify-vs-step` & `length-scan`, and `64K`/`128K`/`256K` needle recall (`needle_recall.txt`) |
 | `tests/` | Host C++20 & Python unit tests (`make test-cpu` — 27 tests, CI workflow in `.github/workflows/ci.yml`), GPU kernel verify (`test_gpu_sampler_verify.cu`), 20 frozen 2.5K–2.7K prompt fixtures (`tests/fixtures/`), `make verify-sparse`, `make verify-kl-sweep`, live GPU hardening (`verify_gpu_hardening.py`), fidelity (`verify_m1_parity.py`), shootout (`bench_shootout.py`), and concurrent aggregate (`bench_aggregate.py`) |
@@ -388,12 +416,26 @@ All compiled-in defaults are hardware- and language-neutral and need no tuning. 
 | `SILEX_MOE_HW16` | `1` | Toggle `512`-thread `hw16` Gate+Up & fused atomic `HW16` MoE Down kernels (`IQ4_XS`/`Q4_K` & `NVFP4`) |
 | `SILEX_F32_ROUTER` | `0` | `0` = uniform `Q8_0` MoE router across all `T`; `1` = uniform `F32` MoE router across all `T` |
 | `SILEX_F32_ALLREDUCE` | `0` | `0` = fast `FP16` batched PHB AllReduce (`T >= 2`); `1` = opt-in `FP32` batched PHB AllReduce (`T <= 1024`) |
+| `SILEX_VRAM_GUARD` | `1` | `0` disables startup bad-VRAM slab quarantine & post-alloc arena check (useful on shared/multi-tenant GPUs) |
 | `SILEX_ALLOW_UNVERIFIED_VRAM` | `0` | `1` bypasses fail-fast abort if VRAM bit errors persist after bad-slab quarantine |
-| `SILEX_ALLOW_LOCAL_IMAGE_PATHS` | `0` | `1` allows local filesystem paths in `image_url` (default allows `data:` base64 URIs only) |
+| `SILEX_API_KEY` | *unset* | Optional Bearer API key required on `/v1/models` and `/v1/chat/completions` (same as `--api-key`) |
+| `SILEX_ALLOW_LOCAL_IMAGE_PATHS` | `0` | `1` allows local filesystem paths in `image_url` (default allows `data:` base64 URIs only; optionally restrict via `SILEX_LOCAL_IMAGE_ROOT`) |
 | `SILEX_TOKENIZER` / `SILEX_VISION_EXE` | *unset* | Optional env fallbacks for `--tokenizer` and `--vision-exe` in `server/server.py` |
+
+**Muse-Glimmer-1.5-30B-NVFP4 variables** *(compiled-in defaults give lossless NVFP4 parity + 0-KL tree speculation)*:
+
+| Variable | Default | Scope / Purpose |
+|---|---|---|
+| `SILEX_GLIMMER_NVFP4` | `31` (`all`) | Bitmask of target projections using lossless NVFP4 FP16-MMA (`31`/`all` = full lossless NVFP4, `15`/`hybrid` = NVFP4 except MLP gate/up, `0`/`u4s8` = re-quantized U4xS8 INT8-TC) |
+| `SILEX_AR_MODE` | `2` (`q8`) | TP=2 PHB AllReduce mode (`2`/`q8` default symmetric Q8, `4`/`q6` or `5`/`q6_16` opt-in higher-speed Q6, `0`/`f32`, `1`/`f16`) |
+| `SILEX_TREE_SPEC` | `1` | `1` enables calibrated greedy tree speculation (`T <= 24` on TP=2, `T <= 16` on TP=1); `0` uses linear drafting |
+| `SILEX_STOCH_TREE` | `1` | `1` enables exact `0-KL` multi-branch stochastic tree speculation when `temperature > 0` (`SILEX_STOCH_TREE_T` = `20`/`16`, `SILEX_STOCH_TREE_BRANCH` = `3`) |
+| `SILEX_DF2_U3_LM` | `1` | `1` uses a 3-bit MSE shadow LM head in the DFlash-2 drafter only (target verification stays full 4-bit NVFP4) |
+| `SILEX_ADAPTIVE_K` | `1` | `1` enables Bayesian adaptive verify size for greedy speculation (automatically disabled for `temperature > 0` to preserve exact `0-KL`) |
+| *Internal debug knobs* | *auto* | `SILEX_TREE_MAX_T`, `SILEX_TREE_BETA`, `SILEX_TREE_MIN_P`, `SILEX_STOCH_Q_SCALE`, `SILEX_DF2_AR_MODE`, `SILEX_DF2_LM_MULT`, `SILEX_DF2_SOFTCAP`, `SILEX_GLIMMER_TAP_SHIFT`, `SILEX_NVFP4_F16ACC`, `SILEX_AK_CAL`, `SILEX_VER_M` |
 
 </details>
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

@@ -1096,6 +1096,178 @@ void test_nvfp4_fp8_safetensors_and_q6k_quant() {
     std::printf("[PASS] test_nvfp4_fp8_safetensors_and_q6k_quant\n");
 }
 
+void test_stochastic_tree_verify_zero_kl() {
+    // 200,000-trial Monte Carlo exact 0-KL proof for SpeculativeSampler::verify_stochastic_tree
+    // on a 2-level, 8-node multi-branch tree with mismatched drafter q vs target p!
+    constexpr int V = 8;
+    const double p0_logits[V] = {2.1, 1.8, 1.4, 1.0, 0.5, 0.1, -0.4, -1.0};
+    // Deliberately mismatched drafter base distribution q0 (different rank order!)
+    const double q0_base[V]   = {0.10, 0.35, 0.08, 0.22, 0.05, 0.12, 0.05, 0.03};
+    // Level-2 target logits depend on chosen token y0!
+    auto make_pos_dist = [&](const double* logits, float temp) -> ShardedPosDist {
+        ShardedPosDist d;
+        const double inv_t = 1.0 / double(temp);
+        double gmax = -1e30;
+        for (int i = 0; i < V; ++i) gmax = std::max(gmax, logits[i]);
+        double gsum = 0.0;
+        for (int i = 0; i < V; ++i) gsum += std::exp((logits[i] - gmax) * inv_t);
+        d.global_max     = float(gmax);
+        d.global_sum_exp = gsum;
+        for (int i = 0; i < V; ++i) d.cands.push_back({float(logits[i]), i});
+        std::sort(d.cands.begin(), d.cands.end(), [](const auto& a, const auto& b) {
+            return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+        });
+        return d;
+    };
+
+    SamplingParams sp{};
+    sp.temperature = 0.7f;
+    sp.top_p       = 0.95f;
+    sp.min_p       = 0.0f;
+    sp.top_k       = 0;
+
+    // Ground-truth warped p0
+    const double inv_t = 1.0 / double(sp.temperature);
+    ShardedPosDist d0 = make_pos_dist(p0_logits, sp.temperature);
+    double p0_true[V] = {};
+    {
+        double cum = 0.0;
+        for (const auto& kv : d0.cands) {
+            double p = std::exp((double(kv.first) - d0.global_max) * inv_t) / d0.global_sum_exp;
+            p0_true[kv.second] = p;
+            cum += p;
+            if (cum >= double(sp.top_p)) break;
+        }
+        for (int i = 0; i < V; ++i) p0_true[i] /= cum;
+    }
+
+    // Build level-2 target distributions p1(· | y0)
+    double p1_logits[V][V];
+    double p1_true[V][V] = {};
+    ShardedPosDist d1[V];
+    for (int y0 = 0; y0 < V; ++y0) {
+        for (int v = 0; v < V; ++v) {
+            p1_logits[y0][v] = 1.5 * std::cos(double(y0 * 3 + v * 2 + 1)) + 0.4 * double((v + y0) % 4);
+        }
+        d1[y0] = make_pos_dist(p1_logits[y0], sp.temperature);
+        double cum = 0.0;
+        for (const auto& kv : d1[y0].cands) {
+            double p = std::exp((double(kv.first) - d1[y0].global_max) * inv_t) / d1[y0].global_sum_exp;
+            p1_true[y0][kv.second] = p;
+            cum += p;
+            if (cum >= double(sp.top_p)) break;
+        }
+        for (int v = 0; v < V; ++v) p1_true[y0][v] /= cum;
+    }
+
+    auto make_draft_q = [&](const double* base_p) -> DraftDist {
+        DraftDist q{};
+        q.n = V;
+        double sum = 0.0;
+        for (int i = 0; i < V; ++i) { q.ids[i] = i; q.probs[i] = float(base_p[i]); sum += base_p[i]; }
+        for (int i = 0; i < V; ++i) q.probs[i] = float(double(q.probs[i]) / sum);
+        return q;
+    };
+    auto sample_and_remove = [&](DraftDist& rq, FastRng& rng, int32_t& out_tok) {
+        float u = rng.uniform();
+        float acc = 0.0f;
+        int ck = rq.n - 1;
+        for (int k = 0; k < rq.n; ++k) { acc += rq.probs[k]; if (u <= acc) { ck = k; break; } }
+        out_tok = rq.ids[ck];
+        double rem = 0.0;
+        int nn = 0;
+        for (int k = 0; k < rq.n; ++k) {
+            if (k == ck) continue;
+            rq.ids[nn] = rq.ids[k]; rq.probs[nn] = rq.probs[k]; rem += double(rq.probs[k]); nn++;
+        }
+        rq.n = (nn > 0 && rem > 1e-7) ? nn : 0;
+        if (rq.n > 0) for (int k = 0; k < rq.n; ++k) rq.probs[k] = float(double(rq.probs[k]) / rem);
+    };
+
+    constexpr int TRIALS = 200000;
+    FastRng rng(20261220ULL);
+    int64_t cnt0[V] = {};
+    int64_t cnt1[V][V] = {};
+    int64_t cnt1_tot[V] = {};
+    int64_t total_accepted_multi = 0;
+    int64_t total_accepted_single = 0;
+
+    for (int tr = 0; tr < TRIALS; ++tr) {
+        // Tree of T=8 nodes: root 0 -> 3 children (nodes 1,2,3); node 1 -> 2 children (4,5); node 2 -> 2 children (6,7)
+        constexpr int T = 8;
+        int32_t   tok[T]    = {0};
+        int32_t   parent[T] = {-1, 0, 0, 0, 1, 1, 2, 2};
+        DraftDist node_q[T] = {};
+        std::vector<ShardedPosDist> pd(T);
+        pd[0] = d0;
+
+        DraftDist rq0 = make_draft_q(q0_base);
+        for (int c = 1; c <= 3; ++c) {
+            node_q[c] = rq0;
+            sample_and_remove(rq0, rng, tok[c]);
+            pd[c] = d1[tok[c]];
+        }
+        // Children of node 1 & node 2 (mismatched uniform-ish proposal!)
+        double q1_base[V] = {0.20, 0.15, 0.25, 0.10, 0.10, 0.08, 0.07, 0.05};
+        DraftDist rq1 = make_draft_q(q1_base);
+        for (int c = 4; c <= 5; ++c) {
+            node_q[c] = rq1;
+            sample_and_remove(rq1, rng, tok[c]);
+            pd[c] = d0; // leaf bonus dist (not checked)
+        }
+        DraftDist rq2 = make_draft_q(q1_base);
+        for (int c = 6; c <= 7; ++c) {
+            node_q[c] = rq2;
+            sample_and_remove(rq2, rng, tok[c]);
+            pd[c] = d0;
+        }
+
+        auto dec = SpeculativeSampler::verify_stochastic_tree(pd, tok, parent, node_q, T, sp, rng);
+        CHECK(!dec.accepted_tokens.empty(), "tree verify emitted >= 1 token");
+        int y0 = dec.accepted_tokens[0];
+        cnt0[y0]++;
+        total_accepted_multi += dec.n_draft_accepted;
+        if (dec.accepted_tokens.size() >= 2) {
+            cnt1[y0][dec.accepted_tokens[1]]++;
+            cnt1_tot[y0]++;
+        }
+
+        // Also compare single-branch acceptance on same root child 1 (for strict speedup verification)
+        if (tr < 50000) {
+            std::vector<ShardedPosDist> pd_s = {d0, d1[tok[1]]};
+            int32_t dt_s[1] = {tok[1]};
+            auto ds = SpeculativeSampler::verify_stochastic(pd_s, dt_s, nullptr, 2, sp, rng, &node_q[1], 0);
+            total_accepted_single += ds.n_draft_accepted;
+        }
+    }
+
+    double tvd0 = 0.0, kl0 = 0.0;
+    for (int v = 0; v < V; ++v) {
+        double emp = double(cnt0[v]) / double(TRIALS);
+        tvd0 += 0.5 * std::fabs(emp - p0_true[v]);
+        if (p0_true[v] > 0.0 && emp > 0.0) kl0 += p0_true[v] * std::log(p0_true[v] / emp);
+    }
+    CHECK(tvd0 < 0.005, "stochastic tree verify level-1 TVD < 0.005");
+    CHECK(kl0  < 2e-4,  "stochastic tree verify level-1 KL < 2e-4");
+
+    // Check level-2 conditional P(y1 | y0) on the top-2 most frequent y0 values
+    for (int y0 : {0, 1}) {
+        if (cnt1_tot[y0] > 5000) {
+            double tvd1 = 0.0;
+            for (int v = 0; v < V; ++v) {
+                double emp = double(cnt1[y0][v]) / double(cnt1_tot[y0]);
+                tvd1 += 0.5 * std::fabs(emp - p1_true[y0][v]);
+            }
+            CHECK(tvd1 < 0.015, "stochastic tree verify level-2 conditional TVD < 0.015");
+        }
+    }
+    const double avg_multi  = double(total_accepted_multi) / double(TRIALS);
+    const double avg_single = double(total_accepted_single) / 50000.0;
+    CHECK(avg_multi > avg_single * 1.25, "multi-branch stochastic tree beats single-branch acceptance");
+    std::printf("[PASS] test_stochastic_tree_verify_zero_kl (TVD0=%.5f KL0=%.2e acc_multi=%.3f vs single=%.3f)\n",
+                tvd0, kl0, avg_multi, avg_single);
+}
+
 } // namespace
 
 int main() {
@@ -1109,6 +1281,7 @@ int main() {
     test_spec_policy_stopping_time_exactness();
     test_spec_driver_and_kv_pages();
     test_nvfp4_fp8_safetensors_and_q6k_quant();
+    test_stochastic_tree_verify_zero_kl();
     if (g_failures > 0) {
         std::fprintf(stderr, "\nFAILED: %d check(s) failed\n", g_failures);
         return 1;
