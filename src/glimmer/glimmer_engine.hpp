@@ -21,10 +21,25 @@ static constexpr int kMaxVerifyT      = 24;   // Up to 24-node speculative tree 
 static constexpr int kPrefillChunkMax = 512;  // 512 * 6656 = 3.4M <= PhbAllReduce2::kMaxElems!
 
 struct GlimmerSlot {
-    bool active = false;
-    int  pos    = 0;
+    bool active     = false;
+    bool has_images = false;
+    int  pos        = 0;
     std::vector<int32_t> pages;
     std::vector<int32_t> history;
+};
+
+struct GlimmerPrefixEntry {
+    bool valid   = false;
+    bool has_df2 = false;
+    int  win_len = 0;
+    uint64_t last_used = 0;
+    std::vector<int32_t> tokens;
+    std::vector<int32_t> global_pages;
+    // Contiguous GPU snapshots per rank:
+    //   d_local_kv[r]: [39 layers][2 (K,V)][kSlidingWindow][H_kv][128] FP16
+    //   d_df2_kv[r]:   [5 layers][2 (K,V)][kKvRing][df2_H_kv][128] FP16
+    half* d_local_kv[2] = {nullptr, nullptr};
+    half* d_df2_kv[2]   = {nullptr, nullptr};
 };
 
 struct GlimmerStepResult {
@@ -155,9 +170,13 @@ public:
     int max_seq() const { return max_seq_; }
     int max_slots() const { return max_slots_; }
     int max_pages() const { return max_pages_; }
-    int free_pages() const { return int(free_pages_.size()); }
-    int free_kv_pages() const { return int(free_pages_.size()); }
+    int free_pages() const { return free_kv_pages(); }
+    int free_kv_pages() const;
     int tp() const { return tp_; }
+    int last_prefix_hit_tokens() const { return last_prefix_hit_tokens_; }
+    uint64_t prefix_cache_hits() const { return prefix_cache_hits_; }
+    uint64_t prefix_cache_tokens() const { return prefix_cache_tokens_; }
+    void clear_prefix_cache();
     const GlimmerModel* model() const { return model_; }
     q4::SpecDraftPolicy& spec_policy() { return spec_policy_; }
 
@@ -173,10 +192,12 @@ public:
     // 1. Full logits dump for a single token at current pos (for exact parity testing!)
     bool forward_logits_single(int sid, int32_t tok, std::vector<float>& out_logits);
 
-    // 2. Prefill prompt tokens (chunked T<=512), returning sampled/greedy next token
+    // 2. Prefill prompt tokens (chunked T<=512, optional [n_img, 6656] vision embeddings),
+    //    reusing cached KV prefixes when available and returning sampled/greedy next token
     GlimmerStepResult prefill_slot(
         int sid, const int32_t* toks, int n,
-        const q4::SamplingParams& sp, q4::FastRng& rng
+        const q4::SamplingParams& sp, q4::FastRng& rng,
+        const float* img_embs = nullptr, int n_img = 0
     );
 
     // 3. Fast T=1 decode step (CUDA-graphed when use_graphs_==true)
@@ -250,6 +271,14 @@ private:
     int32_t sample_from_current_logits(int T_idx, const q4::SamplingParams& sp, q4::FastRng& rng);
     void gather_logits_row(int t_idx, std::vector<float>& out_full);
 
+    // Refcounted paged KV pool + Prefix / KV cache reuse helpers
+    int32_t alloc_one_page();
+    void    release_page(int32_t pg);
+    bool    evict_one_prefix_entry();
+    void    copy_global_partial_page(int32_t src_pg, int32_t dst_pg, int n_toks);
+    int     try_restore_prefix(int sid, const int32_t* toks, int n, bool has_images);
+    void    save_prefix_snapshot(int sid, bool mid_prefill);
+
     const GlimmerModel* model_ = nullptr;
     int  tp_        = 2;
     int  max_seq_   = 65536;
@@ -267,6 +296,16 @@ private:
 
     std::vector<GlimmerSlot> slots_;
     std::vector<int32_t>     free_pages_;
+    std::vector<int32_t>     page_refcnt_;
+    std::vector<int32_t>     page_active_cnt_;
+
+    bool prefix_cache_enabled_ = true;
+    int  max_prefix_entries_   = 0;
+    uint64_t prefix_lru_clock_ = 0;
+    int      last_prefix_hit_tokens_ = 0;
+    uint64_t prefix_cache_hits_      = 0;
+    uint64_t prefix_cache_tokens_    = 0;
+    std::vector<GlimmerPrefixEntry> prefix_pool_;
 
     GlimmerDFlash2*     df2_ = nullptr;
     q4::SuffixDrafter   suffix_;

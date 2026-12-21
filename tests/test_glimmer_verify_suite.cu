@@ -295,6 +295,97 @@ int main(int argc, char** argv) {
         engine.free_slot(sid);
     }
 
+    // -------------------------------------------------------------------------
+    // 5. Prefix / KV Cache Reuse Exactness (>2048 SWA wrap + partial-page CoW) & TTFT Speedup
+    // -------------------------------------------------------------------------
+    if (mode == "prefix" || mode == "all") {
+        if (!engine.dflash2_loaded() && !df2_dir.empty()) {
+            engine.init_dflash2(df2_dir, err);
+        }
+        // Build a 2,350-token prompt (> 2048 SWA window, non-128-aligned) with a system <|eot|> at 2200
+        std::vector<int32_t> sys_toks(2200);
+        sys_toks[0] = GlimmerConfig::kBosId;
+        for (int i = 1; i < 2199; ++i) sys_toks[size_t(i)] = 500 + ((i * 37) % 12000);
+        sys_toks[2199] = GlimmerConfig::kEotId;
+
+        std::vector<int32_t> turn1 = sys_toks;
+        for (int i = 0; i < 150; ++i) turn1.push_back(2000 + i * 7);
+
+        std::vector<int32_t> turn2_same_sys = sys_toks;
+        for (int i = 0; i < 64; ++i) turn2_same_sys.push_back(4000 + i * 11);
+
+        q4::SamplingParams sp{}; sp.temperature = 0.0f;
+        q4::FastRng rng(42);
+
+        // A. Cold reference for turn2_same_sys (prefix cache cleared)
+        engine.clear_prefix_cache();
+        int sid = engine.alloc_slot();
+        auto ct0 = std::chrono::steady_clock::now();
+        GlimmerStepResult cr = engine.prefill_slot(sid, turn2_same_sys.data(), int(turn2_same_sys.size()), sp, rng);
+        double cold_sys_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ct0).count();
+        std::vector<int32_t> ref_sys = {cr.next_token};
+        for (int i = 1; i < 16; ++i) ref_sys.push_back(engine.step_slot(sid, ref_sys.back(), sp, rng).next_token);
+        engine.free_slot(sid);
+
+        // B. Populate system boundary via turn1, then test cached hit on turn2_same_sys
+        engine.clear_prefix_cache();
+        sid = engine.alloc_slot();
+        GlimmerStepResult t1r = engine.prefill_slot(sid, turn1.data(), int(turn1.size()), sp, rng);
+        std::vector<int32_t> turn1_full = turn1;
+        int32_t cur = t1r.next_token;
+        for (int i = 0; i < 20; ++i) {
+            turn1_full.push_back(cur);
+            cur = engine.step_slot(sid, cur, sp, rng).next_token;
+        }
+        engine.free_slot(sid); // saves full turn1_full (2370 toks) in prefix cache!
+
+        // Test 1: System-prompt boundary hit on turn2_same_sys (hit=2200, suffix=64)
+        sid = engine.alloc_slot();
+        auto ht0 = std::chrono::steady_clock::now();
+        GlimmerStepResult hr = engine.prefill_slot(sid, turn2_same_sys.data(), int(turn2_same_sys.size()), sp, rng);
+        double hit_sys_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ht0).count();
+        int hit1 = engine.last_prefix_hit_tokens();
+        std::vector<int32_t> got_sys = {hr.next_token};
+        for (int i = 1; i < 16; ++i) got_sys.push_back(engine.step_slot(sid, got_sys.back(), sp, rng).next_token);
+        engine.free_slot(sid);
+
+        int match_sys = 0;
+        for (int i = 0; i < 16; ++i) if (got_sys[size_t(i)] == ref_sys[size_t(i)]) match_sys++;
+
+        // Test 2: Full multi-turn hit on turn1_full + 40 new tokens (2370 cached + 40 suffix = 2410)
+        std::vector<int32_t> turn2_mt = turn1_full;
+        for (int i = 0; i < 40; ++i) turn2_mt.push_back(6000 + i * 13);
+        sid = engine.alloc_slot();
+        auto mt_ht0 = std::chrono::steady_clock::now();
+        GlimmerStepResult mt_hr = engine.prefill_slot(sid, turn2_mt.data(), int(turn2_mt.size()), sp, rng);
+        double hit_mt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mt_ht0).count();
+        int hit2 = engine.last_prefix_hit_tokens();
+        std::vector<int32_t> got_mt = {mt_hr.next_token};
+        for (int i = 1; i < 16; ++i) got_mt.push_back(engine.step_slot(sid, got_mt.back(), sp, rng).next_token);
+        engine.free_slot(sid);
+
+        // Cold reference for turn2_mt
+        engine.clear_prefix_cache();
+        sid = engine.alloc_slot();
+        auto mt_ct0 = std::chrono::steady_clock::now();
+        GlimmerStepResult mt_cr = engine.prefill_slot(sid, turn2_mt.data(), int(turn2_mt.size()), sp, rng);
+        double cold_mt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mt_ct0).count();
+        std::vector<int32_t> ref_mt = {mt_cr.next_token};
+        for (int i = 1; i < 16; ++i) ref_mt.push_back(engine.step_slot(sid, ref_mt.back(), sp, rng).next_token);
+        engine.free_slot(sid);
+
+        int match_mt = 0;
+        for (int i = 0; i < 16; ++i) if (got_mt[size_t(i)] == ref_mt[size_t(i)]) match_mt++;
+
+        const bool prefix_ok = (hit1 == 2200 && match_sys == 16 && hit2 == int(turn1_full.size()) && match_mt == 16);
+        all_ok &= prefix_ok;
+        std::printf("[PREFIX_CACHE | TP=%d] SysHit=%d match=%d/16 (cold=%.1f ms -> hit=%.1f ms, %.1fx) | "
+                    "MultiTurnHit=%d match=%d/16 (cold=%.1f ms -> hit=%.1f ms, %.1fx) -> %s\n",
+                    tp, hit1, match_sys, cold_sys_ms, hit_sys_ms, cold_sys_ms / std::max(hit_sys_ms, 0.1),
+                    hit2, match_mt, cold_mt_ms, hit_mt_ms, cold_mt_ms / std::max(hit_mt_ms, 0.1),
+                    prefix_ok ? "PASS" : "FAIL");
+    }
+
     engine.destroy();
     model.destroy();
     return all_ok ? 0 : 1;

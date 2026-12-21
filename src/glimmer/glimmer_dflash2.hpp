@@ -96,6 +96,17 @@ public:
     void reset(cudaStream_t s0 = nullptr, cudaStream_t s1 = nullptr);
     bool is_loaded() const { return loaded_; }
 
+    // Prefix KV cache snapshot helpers (saves/restores trailing <= 2048 ring entries per rank)
+    size_t kv_snapshot_bytes_per_rank() const;
+    void save_kv_snapshot(
+        half* dst_g0, half* dst_g1, int seq_len,
+        cudaStream_t s0, cudaStream_t s1
+    ) const;
+    void restore_kv_snapshot(
+        const half* src_g0, const half* src_g1, int seq_len,
+        cudaStream_t s0, cudaStream_t s1
+    );
+
     // Append `n` newly committed target positions [pos0 .. pos0 + n - 1]
     // d_taps_g0 / d_taps_g1: [n, 5 * 6656] FP32 resident on gpu[0] / gpu[1]
     void append_context_taps(

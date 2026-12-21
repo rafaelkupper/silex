@@ -22,7 +22,8 @@ struct GlimmerDaemonTraits {
     using Stats = q4::SpecStats;
     static constexpr int kMaxVerifyT = glimmer::kMaxVerifyT;
     static constexpr int32_t kVocab = GlimmerConfig::kVocab;
-    static constexpr bool kSupportsVision = false;
+    static constexpr bool kSupportsVision = true;
+    static constexpr uint32_t kVisionEmbd = GlimmerConfig::kEmbd;
 
     static bool is_stop_tok(int32_t tok, int32_t eos_id) {
         return tok < 0 || tok == eos_id ||
@@ -33,10 +34,10 @@ struct GlimmerDaemonTraits {
     static int alloc_slot(GlimmerEngine& e, int /*loop_passes*/) { return e.alloc_slot(); }
     static int32_t prefill_slot(
         GlimmerEngine& e, int sid, const int32_t* toks, int n,
-        const float* /*img*/, int /*n_img*/,
+        const float* img, int n_img,
         const q4::SamplingParams& sp, q4::FastRng& rng, bool& out_of_kv
     ) {
-        GlimmerStepResult res = e.prefill_slot(sid, toks, n, sp, rng);
+        GlimmerStepResult res = e.prefill_slot(sid, toks, n, sp, rng, img, n_img);
         out_of_kv = res.out_of_kv;
         return res.next_token;
     }

@@ -9,10 +9,13 @@ Tests against a running `server/server.py` backed by `build/silex-glimmer-daemon
   5. Concurrent multi-slot ragged batching (4 parallel requests)
 """
 import argparse
+import base64
 import concurrent.futures
 import json
+import struct
 import time
 import urllib.request
+import zlib
 
 
 def req_json(url: str, body: dict | None = None, timeout: int = 120):
@@ -163,6 +166,82 @@ def main():
     for idx, (s, r) in enumerate(results):
         assert s == 200 and (r["choices"][0]["message"].get("content") or "").strip(), f"bad concurrent resp {idx}: {r}"
     print(f"[PASS] Concurrent B=4 ragged batch: {tot_tok} tok in {dt5:.0f} ms -> {tot_tok*1000.0/dt5:.1f} agg tok/s")
+
+    # 6. Multi-turn Prefix/KV Cache reuse
+    sys_msg = (
+        "You are a concise technical assistant. Remember these rules:\n"
+        + "\n".join(f"Rule {i}: Always verify edge cases and invariants carefully." for i in range(1, 140))
+    )
+    t0 = time.monotonic()
+    s, r_cold = req_json(f"{base}/v1/chat/completions", {
+        "model": args.model,
+        "messages": [
+            {"role": "system", "content": sys_msg},
+            {"role": "user", "content": "What is 6 * 7? Answer with only the number."},
+        ],
+        "reasoning_effort": "off",
+        "temperature": 0.0,
+        "max_tokens": 16,
+        "stream": False,
+    })
+    assert s == 200 and "42" in (r_cold["choices"][0]["message"].get("content") or ""), f"cold prefix failed: {r_cold}"
+    t_cold = (r_cold.get("timings") or {}).get("prefill_ms", (time.monotonic() - t0) * 1000)
+
+    t0 = time.monotonic()
+    s, r_hit = req_json(f"{base}/v1/chat/completions", {
+        "model": args.model,
+        "messages": [
+            {"role": "system", "content": sys_msg},
+            {"role": "user", "content": "What is 8 * 9? Answer with only the number."},
+        ],
+        "reasoning_effort": "off",
+        "temperature": 0.0,
+        "max_tokens": 16,
+        "stream": False,
+    })
+    assert s == 200 and "72" in (r_hit["choices"][0]["message"].get("content") or ""), f"hit prefix failed: {r_hit}"
+    t_hit = (r_hit.get("timings") or {}).get("prefill_ms", (time.monotonic() - t0) * 1000)
+    print(f"[PASS] Prefix/KV cache reuse: cold prefill={t_cold:.1f} ms -> hit prefill={t_hit:.1f} ms ({t_cold/max(t_hit,0.1):.1f}x)")
+
+    # 7. Native Zero-Dependency Vision (pure-Python PNG -> data: URI -> silex-glimmer-vision -> GlimmerEngine)
+    def make_split_png(w: int = 168, h: int = 112) -> bytes:
+        def chunk(tag: bytes, data: bytes) -> bytes:
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        rows = bytearray()
+        for _y in range(h):
+            rows.append(0)
+            for x in range(w):
+                if x < w // 2:
+                    rows.extend((235, 25, 25))   # vivid red left half
+                else:
+                    rows.extend((25, 65, 235))   # vivid blue right half
+        ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(rows), 6))
+            + chunk(b"IEND", b"")
+        )
+
+    b64_png = base64.b64encode(make_split_png()).decode("ascii")
+    s, r_vis = req_json(f"{base}/v1/chat/completions", {
+        "model": args.model,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_png}"}},
+                {"type": "text", "text": "What two colors are shown on the left and right halves of this image? Reply briefly."},
+            ],
+        }],
+        "reasoning_effort": "off",
+        "temperature": 0.0,
+        "max_tokens": 48,
+        "stream": False,
+    })
+    assert s == 200, f"vision request failed ({s}): {r_vis}"
+    v_txt = (r_vis["choices"][0]["message"].get("content") or "").strip()
+    assert "red" in v_txt.lower() and "blue" in v_txt.lower(), f"unexpected vision description: {v_txt!r}"
+    print(f"[PASS] Multimodal Vision: {v_txt!r}")
     print("\nALL LIVE HTTP/SSE GLIMMER TESTS PASSED!")
 
 

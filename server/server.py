@@ -34,7 +34,12 @@ import uuid
 from pathlib import Path
 
 from tokenizer_loader import load_qwen4_tokenizer
-from glimmer_chat import GlimmerStreamRouter, build_glimmer_chat_prompt, normalize_glimmer_effort
+from glimmer_chat import (
+    GlimmerStreamRouter,
+    build_glimmer_chat_prompt,
+    build_glimmer_multimodal_prompt,
+    normalize_glimmer_effort,
+)
 
 
 MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB cap on HTTP JSON bodies
@@ -49,7 +54,8 @@ class CpuVisionSidecar:
         self.dir = Path(tempfile.mkdtemp(prefix="q4-vision-"))
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int]] = {}
-        args = [exe, "--mmproj", mmproj, "--model", model,
+        args = [str(Path(exe).resolve()), "--mmproj", str(Path(mmproj).resolve()),
+                "--model", str(Path(model).resolve()),
                 "--threads", str(threads), "--max-tokens", str(max_tokens)]
         self.proc = subprocess.Popen(
             args, cwd=str(self.dir), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -126,6 +132,32 @@ class CpuVisionSidecar:
                 self.proc.kill()
             except Exception:
                 pass
+
+
+class GlimmerVisionSidecar(CpuVisionSidecar):
+    """Zero-dependency CUDA vision sidecar for Muse-Glimmer-1.5-30B-NVFP4 (lazy VRAM load)."""
+
+    def __init__(self, exe: str, model_dir: str, gpu_id: int = 0, max_tokens: int = 4096, lazy: bool = True):
+        self.dir = Path(tempfile.mkdtemp(prefix="glimmer-vision-"))
+        self.lock = threading.Lock()
+        self.cache: dict[str, tuple[Path, int]] = {}
+        args = [str(Path(exe).resolve()), "--model", str(Path(model_dir).resolve()),
+                "--gpu-id", str(gpu_id), "--max-tokens", str(max_tokens)]
+        if lazy:
+            args.append("--lazy")
+        self.proc = subprocess.Popen(
+            args, cwd=str(self.dir), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=None, text=True, bufsize=1,
+        )
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                raise RuntimeError("glimmer vision sidecar exited during startup")
+            if line.startswith("READY"):
+                print(f"[silex-http] Glimmer Vision ready: {line.strip()}", flush=True)
+                break
+            if line.startswith("ERR"):
+                raise RuntimeError(f"glimmer vision sidecar error: {line.strip()}")
 
 
 def concat_sve_files(paths: list[Path], out_dir: Path) -> Path:
@@ -842,10 +874,10 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
             eos_tok = IM_END
             try:
                 if is_glimmer:
-                    prompt_ids, eos_tok = build_glimmer_chat_prompt(
-                        tok, vmap, messages, tools, effort, tool_choice=tool_choice
+                    prompt_ids, eos_tok, emb_path, cleanup_path = build_glimmer_multimodal_prompt(
+                        tok, vmap, messages, tools, effort, vision=vision, tool_choice=tool_choice,
+                        concat_sve_fn=concat_sve_files,
                     )
-                    emb_path = "-"
                 else:
                     prompt_ids, emb_path, cleanup_path = build_chat_prompt(
                         tok, vmap, messages, tools, effort, vision, tool_choice=tool_choice
@@ -1199,9 +1231,13 @@ def main():
     ap.add_argument("--control-vector", default="-", help="Optional control vector GGUF path")
     ap.add_argument("--cvec-alpha", type=float, default=1.0)
     ap.add_argument("--loop-adapter", default="-", help="Optional Looped T=2 adapter .safetensors path")
-    ap.add_argument("--mmproj", default="-", help="Optional mmproj-BF16.gguf for CPU-offloaded Vision")
+    ap.add_argument("--mmproj", default="-", help="Optional mmproj-BF16.gguf for CPU-offloaded Vision (Qwen4)")
     ap.add_argument("--vision-exe", default=os.environ.get("SILEX_VISION_EXE", ""),
-                    help="Path to optional CPU vision sidecar binary when --mmproj is set")
+                    help="Path to optional vision sidecar binary (auto-detects build/silex-glimmer-vision for Glimmer)")
+    ap.add_argument("--vision-gpu-id", type=int, default=-1,
+                    help="GPU id for Muse-Glimmer vision sidecar (default: GPU 1 on TP=2, else --gpu-id / GPU 0)")
+    ap.add_argument("--no-vision", action="store_true",
+                    help="Disable automatic Muse-Glimmer native vision sidecar")
     ap.add_argument("--max-seq", type=int, default=65536)
     ap.add_argument("--max-slots", type=int, default=16)
     ap.add_argument("--gpus", type=int, default=0, help="Optional GPU count for multi-mode daemons (e.g. silex-glimmer-daemon)")
@@ -1247,7 +1283,29 @@ def main():
 
     tok, vmap = load_qwen4_tokenizer(args.tokenizer)
     vision = None
-    if args.mmproj and args.mmproj != "-" and os.path.isfile(args.mmproj):
+    if resolved_arch == "glimmer":
+        if not args.no_vision and os.path.isdir(args.trunk):
+            has_vcfg = False
+            cfg_p = os.path.join(args.trunk, "config.json")
+            if os.path.isfile(cfg_p):
+                try:
+                    has_vcfg = "vision_config" in json.loads(Path(cfg_p).read_text(encoding="utf-8"))
+                except Exception:
+                    pass
+            vexe = args.vision_exe
+            if not vexe:
+                rel_v = Path("build") / "silex-glimmer-vision"
+                repo_v = Path(__file__).resolve().parent.parent / "build" / "silex-glimmer-vision"
+                if rel_v.is_file():
+                    vexe = str(rel_v)
+                elif repo_v.is_file():
+                    vexe = str(repo_v)
+            if has_vcfg and vexe and os.path.isfile(vexe):
+                vgpu = args.vision_gpu_id if args.vision_gpu_id >= 0 else (
+                    1 if (args.gpus == 2 or (args.gpus == 0 and args.gpu_id < 0)) else max(0, args.gpu_id)
+                )
+                vision = GlimmerVisionSidecar(vexe, args.trunk, gpu_id=vgpu, lazy=True)
+    elif args.mmproj and args.mmproj != "-" and os.path.isfile(args.mmproj):
         if not args.vision_exe or not os.path.isfile(args.vision_exe):
             raise RuntimeError("--mmproj was provided, but --vision-exe (or SILEX_VISION_EXE) does not exist")
         vision = CpuVisionSidecar(args.vision_exe, args.mmproj, args.trunk)

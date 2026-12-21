@@ -1400,6 +1400,90 @@ void GlimmerDFlash2::reset(cudaStream_t s0, cudaStream_t s1) {
     }
 }
 
+size_t GlimmerDFlash2::kv_snapshot_bytes_per_rank() const {
+    if (!loaded_) return 0;
+    const int H_kv = kKVHeads / tp_;
+    return size_t(kLayers) * 2ULL * size_t(kKvRing) * size_t(H_kv) * kHeadDim * sizeof(half);
+}
+
+void GlimmerDFlash2::save_kv_snapshot(
+    half* dst_g0, half* dst_g1, int seq_len,
+    cudaStream_t s0, cudaStream_t s1
+) const {
+    if (!loaded_ || seq_len <= 0) return;
+    const int H_kv = kKVHeads / tp_;
+    const size_t row_elems = size_t(H_kv) * kHeadDim;
+    const size_t layer_elems = size_t(kKvRing) * row_elems;
+    const int win = std::min(seq_len, kKvRing);
+    const int start_ring = (seq_len - win) & (kKvRing - 1);
+    const int n1 = std::min(win, kKvRing - start_ring);
+    const int n2 = win - n1;
+    half* dsts[2] = {dst_g0, dst_g1};
+    cudaStream_t streams[2] = {s0, s1};
+    for (int r = 0; r < tp_; ++r) {
+        if (!dsts[r]) continue;
+        const RankState& rk = rk_[r];
+        Q4_CUDA_CHECK(cudaSetDevice(rk.dev_id));
+        for (int l = 0; l < kLayers; ++l) {
+            half* dk = dsts[r] + (size_t(l) * 2ULL) * layer_elems;
+            half* dv = dsts[r] + (size_t(l) * 2ULL + 1ULL) * layer_elems;
+            Q4_CUDA_CHECK(cudaMemcpyAsync(
+                dk + size_t(start_ring) * row_elems,
+                rk.d_kc[l] + size_t(start_ring) * row_elems,
+                size_t(n1) * row_elems * sizeof(half), cudaMemcpyDeviceToDevice, streams[r]));
+            Q4_CUDA_CHECK(cudaMemcpyAsync(
+                dv + size_t(start_ring) * row_elems,
+                rk.d_vc[l] + size_t(start_ring) * row_elems,
+                size_t(n1) * row_elems * sizeof(half), cudaMemcpyDeviceToDevice, streams[r]));
+            if (n2 > 0) {
+                Q4_CUDA_CHECK(cudaMemcpyAsync(
+                    dk, rk.d_kc[l], size_t(n2) * row_elems * sizeof(half), cudaMemcpyDeviceToDevice, streams[r]));
+                Q4_CUDA_CHECK(cudaMemcpyAsync(
+                    dv, rk.d_vc[l], size_t(n2) * row_elems * sizeof(half), cudaMemcpyDeviceToDevice, streams[r]));
+            }
+        }
+    }
+}
+
+void GlimmerDFlash2::restore_kv_snapshot(
+    const half* src_g0, const half* src_g1, int seq_len,
+    cudaStream_t s0, cudaStream_t s1
+) {
+    if (!loaded_ || seq_len <= 0) return;
+    const int H_kv = kKVHeads / tp_;
+    const size_t row_elems = size_t(H_kv) * kHeadDim;
+    const size_t layer_elems = size_t(kKvRing) * row_elems;
+    const int win = std::min(seq_len, kKvRing);
+    const int start_ring = (seq_len - win) & (kKvRing - 1);
+    const int n1 = std::min(win, kKvRing - start_ring);
+    const int n2 = win - n1;
+    const half* srcs[2] = {src_g0, src_g1};
+    cudaStream_t streams[2] = {s0, s1};
+    for (int r = 0; r < tp_; ++r) {
+        if (!srcs[r]) continue;
+        RankState& rk = rk_[r];
+        Q4_CUDA_CHECK(cudaSetDevice(rk.dev_id));
+        for (int l = 0; l < kLayers; ++l) {
+            const half* sk = srcs[r] + (size_t(l) * 2ULL) * layer_elems;
+            const half* sv = srcs[r] + (size_t(l) * 2ULL + 1ULL) * layer_elems;
+            Q4_CUDA_CHECK(cudaMemcpyAsync(
+                rk.d_kc[l] + size_t(start_ring) * row_elems,
+                sk + size_t(start_ring) * row_elems,
+                size_t(n1) * row_elems * sizeof(half), cudaMemcpyDeviceToDevice, streams[r]));
+            Q4_CUDA_CHECK(cudaMemcpyAsync(
+                rk.d_vc[l] + size_t(start_ring) * row_elems,
+                sv + size_t(start_ring) * row_elems,
+                size_t(n1) * row_elems * sizeof(half), cudaMemcpyDeviceToDevice, streams[r]));
+            if (n2 > 0) {
+                Q4_CUDA_CHECK(cudaMemcpyAsync(
+                    rk.d_kc[l], sk, size_t(n2) * row_elems * sizeof(half), cudaMemcpyDeviceToDevice, streams[r]));
+                Q4_CUDA_CHECK(cudaMemcpyAsync(
+                    rk.d_vc[l], sv, size_t(n2) * row_elems * sizeof(half), cudaMemcpyDeviceToDevice, streams[r]));
+            }
+        }
+    }
+}
+
 void GlimmerDFlash2::append_context_taps(
     const float* d_taps_g0, const float* d_taps_g1,
     int pos0, int n, cudaStream_t s0, cudaStream_t s1

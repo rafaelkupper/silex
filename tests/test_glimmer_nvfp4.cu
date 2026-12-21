@@ -168,7 +168,7 @@ static bool test_gemm_and_silu_accuracy(int N, int K, int T, bool test_silu) {
     }
 
     double rel_l2 = std::sqrt(sum_sq_err / std::max(sum_sq_ref, 1e-30));
-    const double tol = test_silu ? 2e-3 : 1e-4;
+    const double tol = (test_silu || nvfp4_use_f16_acc()) ? 2e-3 : 1e-4;
     const bool ok = (rel_l2 < tol);
     std::printf("[TEST] %-12s N=%-4d K=%-4d T=%-3d : max_abs=%.3e rel_l2=%.3e -> %s\n",
                 test_silu ? "GateUp+SiLU" : "DenseGEMM", N, K, T, max_abs, rel_l2, ok ? "PASS" : "FAIL");

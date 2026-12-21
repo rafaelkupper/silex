@@ -70,6 +70,42 @@ def _esc_attr(value) -> str:
     )
 
 
+def _encode_content_tokens(tok, vmap: dict, content, vision, sve_paths: list) -> list[int]:
+    if isinstance(content, str):
+        return tok.encode(_esc(content))
+    if content is None:
+        return []
+    if not isinstance(content, list):
+        raise ValueError(f"unsupported content format: {type(content).__name__}")
+    IMG_START = vmap.get("<|image_start|>", 200080)
+    IMG_PATCH = vmap.get("<|patch|>", 200092)
+    IMG_END   = vmap.get("<|image_end|>", 200081)
+    out_ids: list[int] = []
+    for part in content:
+        if not isinstance(part, dict):
+            raise ValueError(f"invalid content part: {part!r}")
+        ptype = part.get("type", "")
+        if ptype in ("text", "input_text", "output_text"):
+            txt = _esc(part.get("text", ""))
+            if txt:
+                out_ids.extend(tok.encode(txt))
+        elif ptype in ("image_url", "image", "input_image"):
+            if vision is None:
+                raise ValueError("Glimmer vision encoder is not enabled on this server")
+            url_obj = part.get("image_url") if ptype == "image_url" else (part.get("image_url") or part.get("url") or part.get("image"))
+            src = url_obj.get("url", "") if isinstance(url_obj, dict) else str(url_obj or "")
+            if not src:
+                raise ValueError("image_url part is missing url")
+            sve_p, n_toks = vision.encode_source(src)
+            sve_paths.append(sve_p)
+            out_ids.append(IMG_START)
+            out_ids.extend([IMG_PATCH] * n_toks)
+            out_ids.append(IMG_END)
+        else:
+            raise ValueError(f"Glimmer backend does not support content part type {ptype!r}")
+    return out_ids
+
+
 def _render_content(content) -> str:
     if isinstance(content, str):
         return _esc(content)
@@ -190,9 +226,10 @@ def _render_valid_recipients(tools: list | None) -> str:
     return "\n".join(lines)
 
 
-def build_glimmer_chat_prompt(tok, vmap: dict, messages: list, tools: list | None,
-                              effort: str, tool_choice=None) -> tuple[list[int], int]:
-    """Build Muse-Glimmer-1.5 prompt token IDs and return `(ids, eot_id)`."""
+def build_glimmer_multimodal_prompt(tok, vmap: dict, messages: list, tools: list | None,
+                                    effort: str, vision=None, tool_choice=None,
+                                    concat_sve_fn=None) -> tuple[list[int], int, str, object]:
+    """Build Muse-Glimmer-1.5 prompt token IDs (+ optional SVE1 vision path)."""
     BOS   = vmap.get("<|begin_of_text|>", 200000)
     START = vmap.get("<|start|>", 200022)
     MSG   = vmap.get("<|message|>", 200023)
@@ -229,6 +266,7 @@ def build_glimmer_chat_prompt(tok, vmap: dict, messages: list, tools: list | Non
     sys_parts.append(_render_valid_recipients(tools if tool_choice != "none" else None))
 
     ids: list[int] = [BOS, START] + tok.encode("system") + [MSG] + tok.encode("\n\n".join(sys_parts)) + [EOT]
+    sve_paths: list = []
 
     for idx, m in enumerate(rest):
         role = m.get("role", "user")
@@ -238,7 +276,7 @@ def build_glimmer_chat_prompt(tok, vmap: dict, messages: list, tools: list | Non
         if role in ("system", "developer"):
             ids.extend([START] + tok.encode(role) + [MSG] + tok.encode(_render_content(m.get("content", ""))) + [EOT])
         elif role == "user":
-            ids.extend([START] + tok.encode("user") + [MSG] + tok.encode(_render_content(m.get("content", ""))) + [EOT])
+            ids.extend([START] + tok.encode("user") + [MSG] + _encode_content_tokens(tok, vmap, m.get("content", ""), vision, sve_paths) + [EOT])
         elif role == "tool":
             tname = m.get("name")
             if not tname:
@@ -287,7 +325,26 @@ def build_glimmer_chat_prompt(tok, vmap: dict, messages: list, tools: list | Non
         ids.extend([START] + tok.encode("assistant to=user") + [MSG])
     else:
         ids.extend([START] + tok.encode("assistant"))
-    return ids, EOT
+
+    emb_path = "-"
+    cleanup_path = None
+    if len(sve_paths) == 1:
+        emb_path = str(sve_paths[0])
+    elif len(sve_paths) > 1:
+        if concat_sve_fn is None:
+            raise ValueError("multiple images require concat_sve_fn")
+        cleanup_path = concat_sve_fn(sve_paths, vision.dir)
+        emb_path = str(cleanup_path)
+    return ids, EOT, emb_path, cleanup_path
+
+
+def build_glimmer_chat_prompt(tok, vmap: dict, messages: list, tools: list | None,
+                              effort: str, tool_choice=None) -> tuple[list[int], int]:
+    """Build text-only Muse-Glimmer-1.5 prompt token IDs and return `(ids, eot_id)`."""
+    ids, eot, _emb, _cleanup = build_glimmer_multimodal_prompt(
+        tok, vmap, messages, tools, effort, vision=None, tool_choice=tool_choice
+    )
+    return ids, eot
 
 
 _ATEM_BLOCK_RE = re.compile(r"<atem:function_calls>\s*(.*?)\s*</atem:function_calls>", re.DOTALL)

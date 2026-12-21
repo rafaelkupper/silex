@@ -41,6 +41,8 @@ struct GlimmerConfig {
     static constexpr int32_t kEosId       = 200001;
     static constexpr int32_t kEotId       = 200008;
     static constexpr int32_t kPadId       = 200018;
+    static constexpr int32_t kVideoTokId  = 200091;
+    static constexpr int32_t kImageTokId  = 200092;
 
     // Paged KV cache geometry for the 13 global NoPE layers
     static constexpr int kKvPageSize      = 128;

@@ -21,10 +21,10 @@ endif
 
 all: daemons tests
 
-daemons: $(BUILD_DIR)/silex-daemon $(BUILD_DIR)/silex-1gpu-daemon $(BUILD_DIR)/silex-glimmer-daemon
+daemons: $(BUILD_DIR)/silex-daemon $(BUILD_DIR)/silex-1gpu-daemon $(BUILD_DIR)/silex-glimmer-daemon $(BUILD_DIR)/silex-glimmer-vision
 tests: m0 m1 m2b m3 $(BUILD_DIR)/test_m5_1gpu $(BUILD_DIR)/test_gpu_sampler_verify glimmer-tests
-glimmer: $(BUILD_DIR)/silex-glimmer-daemon
-glimmer-tests: $(BUILD_DIR)/test_glimmer_nvfp4 $(BUILD_DIR)/test_glimmer_u4s8 $(BUILD_DIR)/test_glimmer_parity $(BUILD_DIR)/test_glimmer_dflash2 $(BUILD_DIR)/test_glimmer_verify_suite
+glimmer: $(BUILD_DIR)/silex-glimmer-daemon $(BUILD_DIR)/silex-glimmer-vision
+glimmer-tests: $(BUILD_DIR)/test_glimmer_nvfp4 $(BUILD_DIR)/test_glimmer_u4s8 $(BUILD_DIR)/test_glimmer_parity $(BUILD_DIR)/test_glimmer_dflash2 $(BUILD_DIR)/test_glimmer_verify_suite $(BUILD_DIR)/test_glimmer_vision
 
 m0: $(BUILD_DIR)/bench_pcie_allreduce $(BUILD_DIR)/test_gguf_inspect
 m1: $(BUILD_DIR)/test_m1_parity
@@ -136,6 +136,19 @@ $(BUILD_DIR)/test_glimmer_dflash2: tests/test_glimmer_dflash2.cu $(GLIMMER_OBJS)
 
 $(BUILD_DIR)/test_glimmer_verify_suite: tests/test_glimmer_verify_suite.cu $(GLIMMER_OBJS) $(GLIMMER_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc/glimmer -o $@ tests/test_glimmer_verify_suite.cu $(GLIMMER_OBJS) -lpthread
+
+GLIMMER_VISION_HDRS := src/glimmer/glimmer_vision.hpp src/glimmer/glimmer_nvfp4.cuh \
+                       src/safetensors.hpp src/quant_nvfp4.cuh src/quant_host.hpp \
+                       src/third_party/stb_image.h
+
+$(BUILD_DIR)/glimmer_vision.o: src/glimmer/glimmer_vision.cu $(GLIMMER_VISION_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc/glimmer -c -o $@ src/glimmer/glimmer_vision.cu
+
+$(BUILD_DIR)/silex-glimmer-vision: src/glimmer/glimmer_vision_main.cu $(BUILD_DIR)/glimmer_vision.o $(GLIMMER_VISION_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc/glimmer -o $@ src/glimmer/glimmer_vision_main.cu $(BUILD_DIR)/glimmer_vision.o -lpthread
+
+$(BUILD_DIR)/test_glimmer_vision: tests/test_glimmer_vision.cu $(BUILD_DIR)/glimmer_vision.o $(GLIMMER_VISION_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc/glimmer -o $@ tests/test_glimmer_vision.cu $(BUILD_DIR)/glimmer_vision.o -lpthread
 
 clean:
 	rm -rf $(BUILD_DIR)

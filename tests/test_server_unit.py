@@ -740,6 +740,55 @@ for raw in sys.stdin:
             httpd.shutdown()
             httpd.server_close()
 
+    def test_glimmer_multimodal_prompt_expansion(self):
+        import glimmer_chat
+        tok = FakeTokenizer()
+        gvmap = {
+            "<|begin_of_text|>": 200000,
+            "<|eom|>": 200007,
+            "<|eot|>": 200008,
+            "<|start|>": 200022,
+            "<|message|>": 200023,
+            "<|image_start|>": 200080,
+            "<|image_end|>": 200081,
+            "<|patch|>": 200092,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            s1 = td_p / "img1.sve"
+            s2 = td_p / "img2.sve"
+            s1.write_bytes(b"SVE1" + struct.pack("<4I", 3, 3, 1, 6656) + b"\x00" * (3 * 6656 * 4))
+            s2.write_bytes(b"SVE1" + struct.pack("<4I", 2, 2, 1, 6656) + b"\x00" * (2 * 6656 * 4))
+
+            class StubVision:
+                dir = td_p
+                def encode_source(self, src):
+                    return (s1, 3) if "one" in src else (s2, 2)
+
+            msgs = [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,one"}},
+                    {"type": "text", "text": " vs "},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,two"}},
+                ],
+            }]
+            ids, eot, emb_p, cleanup = glimmer_chat.build_glimmer_multimodal_prompt(
+                tok, gvmap, msgs, None, effort="off", vision=StubVision(),
+                concat_sve_fn=server.concat_sve_files,
+            )
+            self.assertEqual(eot, 200008)
+            self.assertEqual(ids.count(200080), 2)
+            self.assertEqual(ids.count(200081), 2)
+            self.assertEqual(ids.count(200092), 5)
+            self.assertIsNotNone(cleanup)
+            self.assertTrue(Path(emb_p).is_file())
+            raw = Path(emb_p).read_bytes()
+            self.assertEqual(raw[:4], b"SVE1")
+            n_tok, _, _, n_embd = struct.unpack("<4I", raw[4:20])
+            self.assertEqual((n_tok, n_embd), (5, 6656))
+            cleanup.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

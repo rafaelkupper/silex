@@ -82,7 +82,7 @@ inline bool read_ids_file(const std::string& path, std::vector<int32_t>& out, st
     return true;
 }
 
-inline bool read_sve1_file(const std::string& path, std::vector<float>& out, int& n_img, std::string& err) {
+inline bool read_sve1_file(const std::string& path, std::vector<float>& out, int& n_img, std::string& err, uint32_t expected_embd = 2048u) {
     n_img = 0;
     out.clear();
     if (path.empty() || path == "-") return true;
@@ -102,21 +102,21 @@ inline bool read_sve1_file(const std::string& path, std::vector<float>& out, int
         err = "invalid prompt: bad SVE1 magic";
         return false;
     }
-    if (hdr[3] != 2048u) {
-        err = "invalid prompt: SVE1 n_embd mismatch: expected 2048";
+    if (hdr[3] != expected_embd) {
+        err = "invalid prompt: SVE1 n_embd mismatch: expected " + std::to_string(expected_embd);
         return false;
     }
     if (hdr[0] > 65536u) {
         err = "invalid prompt: SVE1 n_tokens exceeds limit";
         return false;
     }
-    const size_t expected_payload = size_t(hdr[0]) * 2048ULL * sizeof(float);
+    const size_t expected_payload = size_t(hdr[0]) * size_t(expected_embd) * sizeof(float);
     if (static_cast<size_t>(file_sz - 20) < expected_payload) {
         err = "invalid prompt: truncated SVE1 payload";
         return false;
     }
     n_img = static_cast<int>(hdr[0]);
-    out.resize(size_t(n_img) * 2048ULL);
+    out.resize(size_t(n_img) * size_t(expected_embd));
     f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(expected_payload));
     if (!f) { err = "invalid prompt: truncated SVE1 payload"; return false; }
     return true;
@@ -198,7 +198,10 @@ inline std::string format_daemon_provenance_json(const DaemonRuntimeConfig& cfg)
         "SILEX_MINK",
         "SILEX_MOE_HW16",
         "SILEX_NO_Q6K",
+        "SILEX_NVFP4_F16ACC",
         "SILEX_OPTK",
+        "SILEX_PREFIX_CACHE",
+        "SILEX_PREFIX_CACHE_SLOTS",
         "SILEX_Q6K_HC",
         "SILEX_STOCH_TREE",
         "SILEX_STOCH_TREE_BRANCH",
@@ -274,6 +277,20 @@ inline constexpr int32_t trait_vocab_size() {
         return Traits::kVocab;
     } else {
         return 248320;
+    }
+}
+
+template <typename T, typename = void>
+struct HasCustomVisionEmbd : std::false_type {};
+template <typename T>
+struct HasCustomVisionEmbd<T, std::void_t<decltype(T::kVisionEmbd)>> : std::true_type {};
+
+template <typename Traits>
+inline constexpr uint32_t trait_vision_embd() {
+    if constexpr (HasCustomVisionEmbd<Traits>::value) {
+        return Traits::kVisionEmbd;
+    } else {
+        return 2048u;
     }
 }
 
@@ -460,7 +477,7 @@ void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = st
                     std::fflush(out);
                     continue;
                 }
-                if (!read_sve1_file(pr.sve_path, pr.img_embs, pr.n_img, rerr)) {
+                if (!read_sve1_file(pr.sve_path, pr.img_embs, pr.n_img, rerr, trait_vision_embd<Traits>())) {
                     std::fprintf(out, "ERR %s %s\n", pr.rid.c_str(), rerr.c_str());
                     std::fflush(out);
                     continue;

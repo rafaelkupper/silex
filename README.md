@@ -79,9 +79,9 @@ Silex is a from-scratch engine for two models on one GPU family: Muse-Glimmer-1.
 # 1. Run host-only C++20 & Python server unit tests (no GPU / no CUDA required!)
 make test-cpu
 
-# 2. Build all CUDA daemons (Qwen4 + Muse-Glimmer) and GPU test/benchmark binaries
+# 2. Build all CUDA daemons (Qwen4 + Muse-Glimmer + Vision) and GPU test/benchmark binaries
 make -j8 all
-# Produces: build/silex-daemon, build/silex-1gpu-daemon, build/silex-glimmer-daemon, and tests in build/
+# Produces: build/silex-daemon, build/silex-1gpu-daemon, build/silex-glimmer-daemon, build/silex-glimmer-vision, and tests in build/
 # (Or build only Muse-Glimmer with `make -j8 glimmer` / `make -j8 glimmer-tests`.)
 
 # 3. Install Hugging Face tokenizer library for the OpenAI server
@@ -104,7 +104,7 @@ python3 server/server.py \
   --host 127.0.0.1 --port 8091
 ```
 
-Point any OpenAI client at `http://127.0.0.1:8091/v1`. The server answers `POST /v1/chat/completions` (streaming and non-streaming), `GET /v1/models`, and `GET /health`. Check `/health` for `"quant"` and `"dflash2"` to confirm what loaded.
+Point any OpenAI client at `http://127.0.0.1:8091/v1`. The server answers `POST /v1/chat/completions` (streaming and non-streaming, including `image_url` multimodal inputs and `<atem:function_calls>` tool calling), `GET /v1/models`, and `GET /health`. Prefix/KV cache reuse across turns is enabled by default, and native zero-dependency CUDA Vision (`build/silex-glimmer-vision`, lazy-loaded on first image at `0 MiB` idle VRAM) auto-enables when the checkpoint contains `vision_config` (disable with `--no-vision`). Check `/health` for `"quant"` and `"dflash2"` to confirm what loaded.
 
 <details>
 <summary><strong>Single RTX 3090 and weight modes</strong></summary>
@@ -473,10 +473,11 @@ The full kernel-level write-up of the Qwen4 engine is in [`docs/architecture.md`
 
 **The Muse-Glimmer engine** lives in `src/glimmer/` and shares the scheduler, sampler, and server with the Qwen4 path. Its differences:
 
-1. **NVFP4 in place.** FP16 Tensor-Core kernels with FP32 accumulation consume the published 4-bit weights directly, which is why startup takes seconds. `SILEX_GLIMMER_NVFP4=0` swaps in INT8 Tensor-Core kernels over weights re-quantized at load.
+1. **NVFP4 in place.** Scale-premultiplied 142-TFLOPS FP16 Tensor-Core kernels (`mma.m16n8k16.f16` with per-`K=64` FP32 flush, `SILEX_NVFP4_F16ACC=1` default) consume the published 4-bit weights directly, which is why startup takes seconds and prefill reaches `70–83 TFLOPS`. `SILEX_GLIMMER_NVFP4=0` swaps in INT8 Tensor-Core kernels over weights re-quantized at load.
 2. **Tensor parallelism on two cards.** Each GPU holds half of every MLP and half of the `202,048`-entry vocabulary. A fused 8-bit AllReduce over the same PCIe doorbell joins them inside the verify kernels.
 3. **Tree speculation.** The 5-layer DFlash-2 assistant drafts a 15-token block, expanded into a calibrated tree of up to 24 nodes (16 on one card). One CUDA-graphed pass scores the whole tree. Greedy decoding keeps the longest verified branch, and sampling runs exact multi-branch rejection sampling over it.
-4. **Hybrid attention state.** 39 of the 52 layers use a 2,048-token sliding window held in ring buffers. The 13 global layers use the paged KV cache.
+4. **Hybrid attention state & Prefix/KV cache reuse.** 39 of the 52 layers use a 2,048-token sliding window held in ring buffers, while the 13 global layers use a refcounted CoW paged KV cache. Complete system prefixes (at the first `<|eot|>`) and multi-turn histories are snapshotted automatically across global pages, 39 SWA rings, and 5 DFlash-2 KV rings for `23–35×` faster multi-turn TTFT with exact `16/16` greedy parity.
+5. **Zero-dependency native Vision.** `silex-glimmer-vision` decodes PNG/JPEG/BMP/GIF via vendored `stb_image.h`, applies exact Lanczos-3 `smart_resize`, and runs the 50-layer mixed-precision ViT (`MXFP8` + `W4A16 NVFP4`, FP32 residual stream) + adapter + projection directly from shard 5 (`1.62 GiB` lazy-loaded on first image, `~50–65 ms/image`, closer to HF FP32 than HF `torch.bfloat16`).
 
 <details>
 <summary><strong>Repository layout</strong></summary>
@@ -496,7 +497,7 @@ The full kernel-level write-up of the Qwen4 engine is in [`docs/architecture.md`
 | `src/daemon_common.hpp` | Unified continuous-batching scheduler (`SUBMIT`, `CANCEL`, `QUIT`, KV-pool OOM guards) |
 | `src/model.{hpp,cu}`, `src/engine.{hpp,cu}`, `src/server_daemon.cu` | `2× RTX 3090` (`NVFP4+FP8`, `UD-IQ4_XS` & `Q8_0`) engine & daemon (`silex-daemon`) |
 | `src/engine_1gpu.{hpp,cu}`, `src/server_daemon_1gpu.cu` | `1× RTX 3090` `EP=1/TP=1` (`NVFP4+FP8` & `UD-IQ4_XS`) engine & daemon (`silex-1gpu-daemon`) |
-| `src/glimmer/*` | Muse-Glimmer-1.5-30B-NVFP4 SM86 engine, lossless NVFP4 FP16-MMA & U4xS8 INT8-TC kernels, native DFlash-2 tree drafter, and `silex-glimmer-daemon` (`1×` and `2× RTX 3090`) |
+| `src/glimmer/*` | Muse-Glimmer-1.5-30B-NVFP4 SM86 engine, lossless NVFP4 FP16-MMA & U4xS8 INT8-TC kernels, refcounted prefix/KV cache reuse, native DFlash-2 tree drafter, zero-dep 50L ViT (`silex-glimmer-vision`), and `silex-glimmer-daemon` (`1×` and `2× RTX 3090`) |
 | `server/server.py`, `server/glimmer_chat.py`, `server/tokenizer_loader.py` | OpenAI HTTP/SSE server (Qwen4 & Muse-Glimmer chat templates, streaming tools, multi-turn tools, multi-image SVE1, `CANCEL`, `/health` 503) |
 | `configs/` | Portable `llama-swap.example.yaml` and optional machine/workload profile (`custom-profile.example.env`) |
 | `benchmarks/` | Muse-Glimmer same-prompt runs (`glimmer/`) and Qwen4 raw JSON benchmark outputs (`dec11/`: 5-run sweeps across all 5 profiles — `*_t1_fidelity.json`, `*_prefill.json`, `*_shootout.json`, `*_agg_*.json`), `SILEX_DENSE_Q41=0` A/B fidelity JSONs (`fidelity_q41_off_*.json`), direct GPU kernel verify (`gpu_kernel_verify.txt`), sparse parity & layer bisect, 20-prompt KL sweep, 5-profile `verify-vs-step` & `length-scan`, and `64K`/`128K`/`256K` needle recall (`needle_recall.txt`) |
@@ -515,12 +516,14 @@ The defaults give lossless NVFP4 and exact tree speculation. The one you are mos
 | Variable | Default | Scope / Purpose |
 |---|---|---|
 | `SILEX_GLIMMER_NVFP4` | `31` (`all`) | Bitmask of target projections using lossless NVFP4 FP16-MMA (`31`/`all` = full lossless NVFP4, `15`/`hybrid` = NVFP4 except MLP gate/up, `0`/`u4s8` = re-quantized U4xS8 INT8-TC) |
+| `SILEX_NVFP4_F16ACC` | `1` | `1` uses scale-premultiplied 142-TFLOPS `mma.m16n8k16.f16` with per-`K=64` FP32 flush (`+18–27%` faster prefill, `KL=5.37e-6`); `0` uses `mma.f32` |
+| `SILEX_PREFIX_CACHE` | `1` | `1` enables cross-turn & system-prompt Prefix/KV cache reuse (`SILEX_PREFIX_CACHE_SLOTS` defaults to `8` on TP=2, `4` on TP=1); `0` disables |
 | `SILEX_AR_MODE` | `2` (`q8`) | TP=2 PHB AllReduce mode (`2`/`q8` default symmetric Q8, `4`/`q6` or `5`/`q6_16` opt-in higher-speed Q6, `0`/`f32`, `1`/`f16`) |
 | `SILEX_TREE_SPEC` | `1` | `1` enables calibrated greedy tree speculation (`T <= 24` on TP=2, `T <= 16` on TP=1); `0` uses linear drafting |
 | `SILEX_STOCH_TREE` | `1` | `1` enables exact `0-KL` multi-branch stochastic tree speculation when `temperature > 0` (`SILEX_STOCH_TREE_T` = `20`/`16`, `SILEX_STOCH_TREE_BRANCH` = `3`) |
 | `SILEX_DF2_U3_LM` | `1` | `1` uses a 3-bit MSE shadow LM head in the DFlash-2 drafter only (target verification stays full 4-bit NVFP4) |
 | `SILEX_ADAPTIVE_K` | `1` | `1` enables Bayesian adaptive verify size for greedy speculation (automatically disabled for `temperature > 0` to preserve exact `0-KL`) |
-| *Internal debug knobs* | *auto* | `SILEX_TREE_MAX_T`, `SILEX_TREE_BETA`, `SILEX_TREE_MIN_P`, `SILEX_STOCH_Q_SCALE`, `SILEX_DF2_AR_MODE`, `SILEX_DF2_LM_MULT`, `SILEX_DF2_SOFTCAP`, `SILEX_GLIMMER_TAP_SHIFT`, `SILEX_NVFP4_F16ACC`, `SILEX_AK_CAL`, `SILEX_VER_M` |
+| *Internal debug knobs* | *auto* | `SILEX_TREE_MAX_T`, `SILEX_TREE_BETA`, `SILEX_TREE_MIN_P`, `SILEX_STOCH_Q_SCALE`, `SILEX_DF2_AR_MODE`, `SILEX_DF2_LM_MULT`, `SILEX_DF2_SOFTCAP`, `SILEX_GLIMMER_TAP_SHIFT`, `SILEX_AK_CAL`, `SILEX_VER_M` |
 
 ### Qwen4-35B-A3B variables
 
