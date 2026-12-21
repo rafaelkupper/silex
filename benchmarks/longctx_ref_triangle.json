@@ -8,7 +8,7 @@
     "fixtures": [
       {
         "name": "real_cpp_2560",
-        "path": "/data/silex/tests/fixtures/real_cpp_2560.bin",
+        "path": "./tests/fixtures/real_cpp_2560.bin",
         "len": 2560,
         "re_len": 2560,
         "roundtrip_exact": true,
@@ -16,7 +16,7 @@
       },
       {
         "name": "real_prose_2563",
-        "path": "/data/silex/tests/fixtures/real_prose_2563.bin",
+        "path": "./tests/fixtures/real_prose_2563.bin",
         "len": 2563,
         "re_len": 2563,
         "roundtrip_exact": true,
@@ -24,7 +24,7 @@
       },
       {
         "name": "real_python_2601",
-        "path": "/data/silex/tests/fixtures/real_python_2601.bin",
+        "path": "./tests/fixtures/real_python_2601.bin",
         "len": 2601,
         "re_len": 2601,
         "roundtrip_exact": true,
@@ -32,7 +32,7 @@
       },
       {
         "name": "kl_01_pcie_2512",
-        "path": "/data/silex/tests/fixtures/kl_01_pcie_2512.bin",
+        "path": "./tests/fixtures/kl_01_pcie_2512.bin",
         "len": 2512,
         "re_len": 2512,
         "roundtrip_exact": true,
@@ -40,7 +40,7 @@
       },
       {
         "name": "kl_02_kvcache_2527",
-        "path": "/data/silex/tests/fixtures/kl_02_kvcache_2527.bin",
+        "path": "./tests/fixtures/kl_02_kvcache_2527.bin",
         "len": 2527,
         "re_len": 2527,
         "roundtrip_exact": true,
@@ -48,7 +48,7 @@
       },
       {
         "name": "len_8192",
-        "path": "/data/silex/tests/fixtures/len_8192.bin",
+        "path": "./tests/fixtures/len_8192.bin",
         "len": 8192,
         "re_len": 8192,
         "roundtrip_exact": true,

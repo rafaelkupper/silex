@@ -53,11 +53,15 @@ run_case() {
     local name="$1"
     local log_file="$2"
     shift 2
+    local cmd_str="$*"
+    if [[ -n "${MODELS_DIR:-}" ]]; then
+        cmd_str="${cmd_str//${MODELS_DIR}/\${MODELS_DIR}}"
+    fi
     {
         echo ""
         echo "########################################################################"
         echo "# CASE: ${name}"
-        echo "# CMD:  $*"
+        echo "# CMD:  ${cmd_str}"
         echo "########################################################################"
     } | tee -a "$log_file"
     "$@" 2>&1 | tee -a "$log_file"

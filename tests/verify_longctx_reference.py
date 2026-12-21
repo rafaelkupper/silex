@@ -100,7 +100,8 @@ def query_strata_cli_top20(strata_bin: str, base_args: list, id_list: list, tmp_
         logits_file.unlink()
     tok_file.write_text(",".join(str(x) for x in id_list) + "\n", encoding="utf-8")
     env = os.environ.copy()
-    env["LD_LIBRARY_PATH"] = "/opt/ninfer-2026-12-03:/app/venv/lib/python3.12/site-packages/nvidia/cu13/lib"
+    if os.environ.get("STRATA_LD_LIBRARY_PATH"):
+        env["LD_LIBRARY_PATH"] = os.environ["STRATA_LD_LIBRARY_PATH"]
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     env["STRATA_NO_ARENA_THP"] = "1"
     env["STRATA_DUMP_FIRST_LOGITS"] = str(logits_file)
@@ -224,8 +225,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     mdir = os.environ.get("MODELS_DIR", "./models/Qwen4-35B-A3B")
     ap.add_argument("--strata-cli", action="store_true", help="Invoke Strata binary directly with STRATA_DUMP_FIRST_LOGITS on exact token IDs")
-    ap.add_argument("--strata-bin", default="/opt/strata-qwen4-sm86/bin/strata")
-    ap.add_argument("--strata-models-dir", default="/data/Strata-data/models/Qwen4-35B-A3B")
+    ap.add_argument("--strata-bin", default=os.environ.get("STRATA_BIN", "strata"))
+    ap.add_argument("--strata-models-dir", default=os.environ.get("STRATA_MODELS_DIR", mdir))
     ap.add_argument("--strata-url", default="http://127.0.0.1:18020")
     ap.add_argument("--strata-q8-url", default="", help="Override URL for Strata Q8_0 server")
     ap.add_argument("--strata-iq4-url", default="", help="Override URL for Strata UD-IQ4_XS server")
@@ -237,7 +238,7 @@ def main():
     ap.add_argument("--trunk-q8", default=os.environ.get("SILEX_TRUNK_Q8", f"{mdir}/qwen4-35b-a3b-Q8_0-trunk40.gguf"))
     ap.add_argument("--trunk-iq4", default=os.environ.get("SILEX_TRUNK_IQ4", f"{mdir}/qwen4-35b-a3b-UD-IQ4_XS-trunk40.gguf"))
     ap.add_argument("--ple", default=os.environ.get("SILEX_PLE", f"{mdir}/Qwen4-35B-A3B-PLE-Q8_0.gguf"))
-    ap.add_argument("--gpu1-id", type=int, default=1)
+    ap.add_argument("--gpu1-id", type=int, default=0)
     ap.add_argument("--git-commit", default=os.environ.get("GIT_COMMIT", "unknown"))
     ap.add_argument("--out-json", default="build/longctx_ref_triangle.json")
     ap.add_argument("--strata-only-cache", default="", help="Optional cache JSON for Strata responses")
@@ -256,7 +257,7 @@ def main():
         sha = hashlib.sha256(raw).hexdigest()[:16]
         fixtures.append({
             "name": name,
-            "path": str(p),
+            "path": rel,
             "len": len(id_list),
             "re_len": len(re_ids),
             "roundtrip_exact": (re_ids == id_list),

@@ -247,6 +247,18 @@ def main():
         git_dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], stderr=subprocess.DEVNULL, text=True).strip())
     except Exception:
         pass
+    tuning_allowlist = {
+        "SILEX_ADAPTIVE_K", "SILEX_ALLOW_UNVERIFIED_VRAM", "SILEX_AR_MODE",
+        "SILEX_BLOCK_VERIFY", "SILEX_DENSE_Q41", "SILEX_DF2_AR_MODE",
+        "SILEX_DF2_LM_Q41", "SILEX_DF2_Q41", "SILEX_DF2_QSCALE",
+        "SILEX_DF2_U3_LM", "SILEX_DF2_VOCAB", "SILEX_DR_MS", "SILEX_EP_G1_WT",
+        "SILEX_EP_RESERVE_GB", "SILEX_EP_SHARED", "SILEX_F32_ALLREDUCE",
+        "SILEX_F32_ROUTER", "SILEX_GAMMA", "SILEX_GLIMMER_NVFP4", "SILEX_MINK",
+        "SILEX_MOE_HW16", "SILEX_NO_Q6K", "SILEX_OPTK", "SILEX_Q6K_HC",
+        "SILEX_STOCH_TREE", "SILEX_STOCH_TREE_BRANCH", "SILEX_STOCH_TREE_T",
+        "SILEX_SUF_MIN", "SILEX_TH3", "SILEX_TH5", "SILEX_TREE_MAX_T",
+        "SILEX_TREE_SPEC", "SILEX_VR_MS", "SILEX_VRAM_GUARD",
+    }
     report = {
         "_meta": {
             "git_commit": git_commit,
@@ -255,7 +267,7 @@ def main():
             "ingest": ingest_mode,
             "gpu_id": gpu_id if engine_mode == "1gpu" else "0,1",
             "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "silex_env": {k: v for k, v in sorted(os.environ.items()) if k.startswith("SILEX_")},
+            "silex_env": {k: v for k, v in sorted(os.environ.items()) if k in tuning_allowlist},
         },
         "trunk": os.path.basename(trunk_path),
         "mean_raw_t1_tok_s": round(sum(gen_tps) / len(gen_tps), 2) if gen_tps else 0.0,
