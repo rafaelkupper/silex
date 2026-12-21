@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 376" width="1200" height="376" role="img" aria-labelledby="t d">
+  <title id="t">Silex Muse-Glimmer-1.5-30B single-stream decode speed on the 18-task coding suite</title>
+  <desc id="d">Median decode throughput in tokens per second over 18 coding tasks (greedy, low reasoning, 350 W per card, one run per Silex row): 2x 3090 U4xS8 329.0, 2x 3090 Lossless NVFP4 324.9, 1x 3090 U4xS8 234.9, 1x 3090 Lossless NVFP4 184.8, 1x 3090 Strata reference 225.7.</desc>
+  <defs>
+    <linearGradient id="amber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#b8591a"/>
+      <stop offset="1" stop-color="#f59a45"/>
+    </linearGradient>
+    <linearGradient id="hair" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#f59a45" stop-opacity="0"/>
+      <stop offset="0.35" stop-color="#f59a45" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#f59a45" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="card"><rect width="1200" height="376" rx="18"/></clipPath>
+  </defs>
+
+  <g clip-path="url(#card)">
+    <rect width="1200" height="376" fill="#0c0e11"/>
+    <rect width="1200" height="2" fill="url(#hair)"/>
+  </g>
+  <rect x="0.5" y="0.5" width="1199" height="375" rx="17.5" fill="none" stroke="#23272e"/>
+
+  <g font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace">
+    <text x="36" y="50" font-size="15" letter-spacing="2.2" fill="#8b929c">SINGLE-STREAM DECODE · 18-TASK CODING SUITE</text>
+    <text x="1164" y="50" font-size="15" letter-spacing="2.2" fill="#8b929c" text-anchor="end">TOK/S</text>
+
+    <!-- gridlines: x = 320 + value * 1.8 (0 to 400 over 720 px) -->
+    <g stroke="#1b1f25" stroke-width="1">
+      <path d="M320 74V288M500 74V288M680 74V288M860 74V288M1040 74V288"/>
+    </g>
+
+    <!-- tracks -->
+    <g fill="#15181d">
+      <rect x="320" y="88" width="720" height="18" rx="4"/>
+      <rect x="320" y="128" width="720" height="18" rx="4"/>
+      <rect x="320" y="168" width="720" height="18" rx="4"/>
+      <rect x="320" y="208" width="720" height="18" rx="4"/>
+      <rect x="320" y="258" width="720" height="18" rx="4"/>
+    </g>
+
+    <!-- bars -->
+    <g fill="url(#amber)">
+      <rect x="320" y="88" width="592.2" height="18" rx="4"/>
+      <rect x="320" y="128" width="584.82" height="18" rx="4"/>
+      <rect x="320" y="168" width="422.82" height="18" rx="4"/>
+      <rect x="320" y="208" width="332.64" height="18" rx="4"/>
+    </g>
+    <rect x="320" y="258" width="406.26" height="18" rx="4" fill="#4a505a"/>
+
+    <!-- labels -->
+    <g font-size="17" fill="#c9cdd3">
+      <text x="36" y="103">2× 3090 · U4xS8</text>
+      <text x="36" y="143">2× 3090 · Lossless NVFP4</text>
+      <text x="36" y="183">1× 3090 · U4xS8</text>
+      <text x="36" y="223">1× 3090 · Lossless NVFP4</text>
+      <text x="36" y="273" fill="#8b929c">1× 3090 · Strata</text>
+    </g>
+
+    <!-- values -->
+    <g font-size="19" font-weight="700" fill="#ffffff" text-anchor="end">
+      <text x="1164" y="104" fill="#f59a45">329.0</text>
+      <text x="1164" y="144">324.9</text>
+      <text x="1164" y="184">234.9</text>
+      <text x="1164" y="224">184.8</text>
+      <text x="1164" y="274" fill="#8b929c" font-weight="400">225.7</text>
+    </g>
+
+    <!-- baseline separator and axis -->
+    <path d="M36 242H1164" stroke="#1b1f25" stroke-width="1"/>
+    <g font-size="13" fill="#6b727c" text-anchor="middle">
+      <text x="320" y="314">0</text>
+      <text x="500" y="314">100</text>
+      <text x="680" y="314">200</text>
+      <text x="860" y="314">300</text>
+      <text x="1040" y="314">400</text>
+    </g>
+
+    <!-- caption -->
+    <text x="36" y="352" font-size="12.5" fill="#6b727c">Median decode over 18 coding tasks · greedy · low reasoning · 350 W per card · one run per Silex row</text>
+  </g>
+</svg>

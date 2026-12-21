@@ -1,0 +1,417 @@
+{
+  "benchmark": "Muse-Glimmer-1.5-30B same-prompt single-stream decode",
+  "date": "2026-12-20",
+  "hardware": "2x RTX 3090 (24 GB each), 350 W power limit per card, PCIe 3.0, no NVLink",
+  "method": "One request at a time against the OpenAI-compatible /v1/chat/completions endpoint with stream=true. decode_tok_s and prefill_tok_s are the server-reported timings (predicted_per_second, prompt_per_second); wall_s and ttft_s are measured by the client and include HTTP and proxy overhead. Each profile was loaded, warmed with one short request and one 256-token request, then measured. Greedy runs use temperature=0; sampled runs use temperature=0.6, top_p=0.95, min_p=0.05. loop_passes=1 throughout.",
+  "workloads": {
+    "cache_low_greedy": "TTL + LRU cache task (Python), reasoning_effort=low, greedy, 3 runs",
+    "cache_low_t0.6": "same task, reasoning_effort=low, temperature=0.6, 3 runs",
+    "physics_medium_greedy": "single-file HTML5 rigid-body physics sandbox (the README demo prompt), reasoning_effort=medium, greedy, 1 run"
+  },
+  "profiles": [
+    {
+      "profile": "2x RTX 3090, lossless NVFP4 (SILEX_GLIMMER_NVFP4=31)",
+      "workloads": [
+        {
+          "name": "cache_low_greedy",
+          "reasoning_effort": "low",
+          "temperature": 0.0,
+          "top_p": 1.0,
+          "min_p": 0.0,
+          "max_tokens": 4096,
+          "mean_decode_tok_s": 315.0,
+          "runs": [
+            {
+              "wall_s": 3.802,
+              "ttft_s": 0.236,
+              "finish_reason": "stop",
+              "completion_tokens": 1129,
+              "prompt_tokens": 279,
+              "decode_tok_s": 315.59,
+              "prefill_tok_s": 1328.07
+            },
+            {
+              "wall_s": 3.814,
+              "ttft_s": 0.238,
+              "finish_reason": "stop",
+              "completion_tokens": 1129,
+              "prompt_tokens": 279,
+              "decode_tok_s": 314.82,
+              "prefill_tok_s": 1320.34
+            },
+            {
+              "wall_s": 3.818,
+              "ttft_s": 0.239,
+              "finish_reason": "stop",
+              "completion_tokens": 1129,
+              "prompt_tokens": 279,
+              "decode_tok_s": 314.5,
+              "prefill_tok_s": 1320.52
+            }
+          ]
+        },
+        {
+          "name": "cache_low_t0.6",
+          "reasoning_effort": "low",
+          "temperature": 0.6,
+          "top_p": 0.95,
+          "min_p": 0.05,
+          "max_tokens": 4096,
+          "mean_decode_tok_s": 211.9,
+          "runs": [
+            {
+              "wall_s": 6.374,
+              "ttft_s": 0.251,
+              "finish_reason": "stop",
+              "completion_tokens": 1274,
+              "prompt_tokens": 279,
+              "decode_tok_s": 207.54,
+              "prefill_tok_s": 1300.34
+            },
+            {
+              "wall_s": 5.102,
+              "ttft_s": 0.243,
+              "finish_reason": "stop",
+              "completion_tokens": 1146,
+              "prompt_tokens": 279,
+              "decode_tok_s": 235.31,
+              "prefill_tok_s": 1298.04
+            },
+            {
+              "wall_s": 5.975,
+              "ttft_s": 0.247,
+              "finish_reason": "stop",
+              "completion_tokens": 1107,
+              "prompt_tokens": 279,
+              "decode_tok_s": 192.82,
+              "prefill_tok_s": 1297.92
+            }
+          ]
+        },
+        {
+          "name": "physics_medium_greedy",
+          "reasoning_effort": "medium",
+          "temperature": 0.0,
+          "top_p": 1.0,
+          "min_p": 0.0,
+          "max_tokens": 32768,
+          "mean_decode_tok_s": 310.9,
+          "runs": [
+            {
+              "wall_s": 38.52,
+              "ttft_s": 0.259,
+              "finish_reason": "stop",
+              "completion_tokens": 11889,
+              "prompt_tokens": 289,
+              "decode_tok_s": 310.94,
+              "prefill_tok_s": 1327.82
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "profile": "1x RTX 3090, U4xS8 INT8-TC (SILEX_GLIMMER_NVFP4=0)",
+      "workloads": [
+        {
+          "name": "cache_low_greedy",
+          "reasoning_effort": "low",
+          "temperature": 0.0,
+          "top_p": 1.0,
+          "min_p": 0.0,
+          "max_tokens": 4096,
+          "mean_decode_tok_s": 234.5,
+          "runs": [
+            {
+              "wall_s": 6.786,
+              "ttft_s": 0.22,
+              "finish_reason": "stop",
+              "completion_tokens": 1545,
+              "prompt_tokens": 279,
+              "decode_tok_s": 234.83,
+              "prefill_tok_s": 1469.27
+            },
+            {
+              "wall_s": 6.795,
+              "ttft_s": 0.222,
+              "finish_reason": "stop",
+              "completion_tokens": 1545,
+              "prompt_tokens": 279,
+              "decode_tok_s": 234.56,
+              "prefill_tok_s": 1454.79
+            },
+            {
+              "wall_s": 6.809,
+              "ttft_s": 0.225,
+              "finish_reason": "stop",
+              "completion_tokens": 1545,
+              "prompt_tokens": 279,
+              "decode_tok_s": 234.14,
+              "prefill_tok_s": 1441.79
+            }
+          ]
+        },
+        {
+          "name": "cache_low_t0.6",
+          "reasoning_effort": "low",
+          "temperature": 0.6,
+          "top_p": 0.95,
+          "min_p": 0.05,
+          "max_tokens": 4096,
+          "mean_decode_tok_s": 189.4,
+          "runs": [
+            {
+              "wall_s": 7.107,
+              "ttft_s": 0.23,
+              "finish_reason": "stop",
+              "completion_tokens": 1331,
+              "prompt_tokens": 279,
+              "decode_tok_s": 193.01,
+              "prefill_tok_s": 1424.71
+            },
+            {
+              "wall_s": 7.38,
+              "ttft_s": 0.225,
+              "finish_reason": "stop",
+              "completion_tokens": 1325,
+              "prompt_tokens": 279,
+              "decode_tok_s": 184.77,
+              "prefill_tok_s": 1430.26
+            },
+            {
+              "wall_s": 8.073,
+              "ttft_s": 0.226,
+              "finish_reason": "stop",
+              "completion_tokens": 1496,
+              "prompt_tokens": 279,
+              "decode_tok_s": 190.29,
+              "prefill_tok_s": 1418.91
+            }
+          ]
+        },
+        {
+          "name": "physics_medium_greedy",
+          "reasoning_effort": "medium",
+          "temperature": 0.0,
+          "top_p": 1.0,
+          "min_p": 0.0,
+          "max_tokens": 32768,
+          "mean_decode_tok_s": 247.4,
+          "runs": [
+            {
+              "wall_s": 56.636,
+              "ttft_s": 0.227,
+              "finish_reason": "stop",
+              "completion_tokens": 13953,
+              "prompt_tokens": 289,
+              "decode_tok_s": 247.44,
+              "prefill_tok_s": 1472.84
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "profile": "1x RTX 3090, hybrid (SILEX_GLIMMER_NVFP4=15)",
+      "workloads": [
+        {
+          "name": "cache_low_greedy",
+          "reasoning_effort": "low",
+          "temperature": 0.0,
+          "top_p": 1.0,
+          "min_p": 0.0,
+          "max_tokens": 4096,
+          "mean_decode_tok_s": 185.5,
+          "runs": [
+            {
+              "wall_s": 7.448,
+              "ttft_s": 0.265,
+              "finish_reason": "stop",
+              "completion_tokens": 1340,
+              "prompt_tokens": 279,
+              "decode_tok_s": 186.09,
+              "prefill_tok_s": 1249.16
+            },
+            {
+              "wall_s": 7.467,
+              "ttft_s": 0.259,
+              "finish_reason": "stop",
+              "completion_tokens": 1340,
+              "prompt_tokens": 279,
+              "decode_tok_s": 185.46,
+              "prefill_tok_s": 1237.42
+            },
+            {
+              "wall_s": 7.492,
+              "ttft_s": 0.26,
+              "finish_reason": "stop",
+              "completion_tokens": 1340,
+              "prompt_tokens": 279,
+              "decode_tok_s": 184.83,
+              "prefill_tok_s": 1231.19
+            }
+          ]
+        },
+        {
+          "name": "cache_low_t0.6",
+          "reasoning_effort": "low",
+          "temperature": 0.6,
+          "top_p": 0.95,
+          "min_p": 0.05,
+          "max_tokens": 4096,
+          "mean_decode_tok_s": 169.8,
+          "runs": [
+            {
+              "wall_s": 7.115,
+              "ttft_s": 0.267,
+              "finish_reason": "stop",
+              "completion_tokens": 1158,
+              "prompt_tokens": 279,
+              "decode_tok_s": 168.53,
+              "prefill_tok_s": 1215.21
+            },
+            {
+              "wall_s": 7.403,
+              "ttft_s": 0.261,
+              "finish_reason": "stop",
+              "completion_tokens": 1203,
+              "prompt_tokens": 279,
+              "decode_tok_s": 167.99,
+              "prefill_tok_s": 1222.13
+            },
+            {
+              "wall_s": 7.787,
+              "ttft_s": 0.264,
+              "finish_reason": "stop",
+              "completion_tokens": 1303,
+              "prompt_tokens": 279,
+              "decode_tok_s": 172.81,
+              "prefill_tok_s": 1216.48
+            }
+          ]
+        },
+        {
+          "name": "physics_medium_greedy",
+          "reasoning_effort": "medium",
+          "temperature": 0.0,
+          "top_p": 1.0,
+          "min_p": 0.0,
+          "max_tokens": 32768,
+          "mean_decode_tok_s": 209.2,
+          "runs": [
+            {
+              "wall_s": 66.349,
+              "ttft_s": 0.268,
+              "finish_reason": "stop",
+              "completion_tokens": 13823,
+              "prompt_tokens": 289,
+              "decode_tok_s": 209.22,
+              "prefill_tok_s": 1263.61
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "profile": "1x RTX 3090, lossless NVFP4 (SILEX_GLIMMER_NVFP4=31)",
+      "workloads": [
+        {
+          "name": "cache_low_greedy",
+          "reasoning_effort": "low",
+          "temperature": 0.0,
+          "top_p": 1.0,
+          "min_p": 0.0,
+          "max_tokens": 4096,
+          "mean_decode_tok_s": 199.7,
+          "runs": [
+            {
+              "wall_s": 5.782,
+              "ttft_s": 0.329,
+              "finish_reason": "stop",
+              "completion_tokens": 1096,
+              "prompt_tokens": 279,
+              "decode_tok_s": 200.14,
+              "prefill_tok_s": 944.32
+            },
+            {
+              "wall_s": 5.807,
+              "ttft_s": 0.329,
+              "finish_reason": "stop",
+              "completion_tokens": 1096,
+              "prompt_tokens": 279,
+              "decode_tok_s": 199.29,
+              "prefill_tok_s": 941.77
+            },
+            {
+              "wall_s": 5.798,
+              "ttft_s": 0.331,
+              "finish_reason": "stop",
+              "completion_tokens": 1096,
+              "prompt_tokens": 279,
+              "decode_tok_s": 199.77,
+              "prefill_tok_s": 936.65
+            }
+          ]
+        },
+        {
+          "name": "cache_low_t0.6",
+          "reasoning_effort": "low",
+          "temperature": 0.6,
+          "top_p": 0.95,
+          "min_p": 0.05,
+          "max_tokens": 4096,
+          "mean_decode_tok_s": 129.7,
+          "runs": [
+            {
+              "wall_s": 9.577,
+              "ttft_s": 0.338,
+              "finish_reason": "stop",
+              "completion_tokens": 1195,
+              "prompt_tokens": 279,
+              "decode_tok_s": 128.99,
+              "prefill_tok_s": 927.9
+            },
+            {
+              "wall_s": 5.005,
+              "ttft_s": 0.334,
+              "finish_reason": "stop",
+              "completion_tokens": 476,
+              "prompt_tokens": 279,
+              "decode_tok_s": 101.41,
+              "prefill_tok_s": 933.83
+            },
+            {
+              "wall_s": 7.966,
+              "ttft_s": 0.338,
+              "finish_reason": "stop",
+              "completion_tokens": 1214,
+              "prompt_tokens": 279,
+              "decode_tok_s": 158.74,
+              "prefill_tok_s": 924.61
+            }
+          ]
+        },
+        {
+          "name": "physics_medium_greedy",
+          "reasoning_effort": "medium",
+          "temperature": 0.0,
+          "top_p": 1.0,
+          "min_p": 0.0,
+          "max_tokens": 32768,
+          "mean_decode_tok_s": 203.6,
+          "runs": [
+            {
+              "wall_s": 66.69,
+              "ttft_s": 0.336,
+              "finish_reason": "stop",
+              "completion_tokens": 13509,
+              "prompt_tokens": 289,
+              "decode_tok_s": 203.64,
+              "prefill_tok_s": 959.85
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
