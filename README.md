@@ -18,12 +18,13 @@
 </p>
 
 <p align="center">
-  <img src="assets/silex-glimmer-metrics.png" alt="Silex Muse-Glimmer headline metrics: 325 tok/s median coding on 2× 3090 lossless NVFP4, 18 coding tasks in 46.5 s, 235 tok/s on 1× 3090, KL 3.0e-5 vs Hugging Face FP32, 928 tok/s 16-slot batching" width="100%" />
+  <img src="assets/silex-glimmer-metrics.png" alt="Silex Muse-Glimmer headline metrics: 325 tok/s median coding on 2× 3090 lossless NVFP4, 18 coding tasks in 46.5 s, 941 tok/s at 8K prefill, 250 tok/s U4xS8 and 222 tok/s NVFP4 coding on 1× 3090, KL 3.0e-5 vs Hugging Face FP32, 928 tok/s 16-slot batching" width="100%" />
 </p>
 
 Silex is a from-scratch engine for two models on one GPU family: Muse-Glimmer-1.5-30B and Qwen4-35B-A3B on Ampere (SM86). It uses no cuBLAS, PyTorch, or NCCL, runs two cards over plain PCIe 3.0 without NVLink, and serves an OpenAI-compatible HTTP/SSE API.
 
-- **Fast single stream.** Muse-Glimmer decodes at a 325 tok/s median (438 peak) across an 18-task coding suite on two 3090s and finishes it in 46.5 s, against 70.5 s for the Strata reference on one card. A single 3090 runs it at 235 tok/s in the INT8 `U4xS8` mode, or 185 tok/s with lossless weights.
+- **Fast single stream.** Muse-Glimmer decodes at a 325 tok/s median (438 peak) across an 18-task coding suite on two 3090s and finishes it in 46.5 s, against 70.5 s for the earlier Strata INT4 reference on one card. In the [single-card comparison](#coding-throughput), one 3090 reached 250 tok/s in `U4xS8` mode and 222 tok/s with the published NVFP4 weights.
+- **[FP16 prefill](#fp16-prefill-on-one-rtx-3090).** One 3090 processed an 8,192-token prompt at 941 tok/s, up from 784 tok/s with the original kernel.
 - **The published weights, unconverted.** Silex computes directly on the Hugging Face NVFP4 safetensors. It loads in 4.5 to 6.8 s and matches the FP32 reference logits to a KL of 5.4e-6 on one card and 3.0e-5 on two.
 - **Exact speculative decoding.** A native DFlash-2 drafter proposes a tree of up to 24 candidate tokens per step and one CUDA-graphed pass verifies it, greedy or sampled (0-KL vs. Silex's own target distribution).
 - **Serving.** Ragged continuous batching up to 16 slots (928 tok/s aggregate in the engine-level test), streaming, and native tool calling.
@@ -35,7 +36,7 @@ Silex is a from-scratch engine for two models on one GPU family: Muse-Glimmer-1.
 | Drafter | DFlash-2 assistant checkpoint, tree speculation | DFlash2 pack + Wide-64 suffix drafter |
 | Daemon | `silex-glimmer-daemon` (`--gpus 1` or `2`) | `silex-daemon`, `silex-1gpu-daemon` |
 | Coding, 2× RTX 3090 | 325 tok/s median, 438 peak | 458 to 491 tok/s, 560 peak |
-| Coding, 1× RTX 3090 | 235 tok/s (U4xS8), 185 tok/s (lossless NVFP4) | 369 to 406 tok/s |
+| Coding, 1× RTX 3090 | 250 tok/s (U4xS8), 222 tok/s (lossless NVFP4) | 369 to 406 tok/s |
 | Also | Tool calling, 16-slot batching | Tool calling, vision, 16-slot batching, `256K` paged KV |
 
 ## Demo
@@ -221,9 +222,38 @@ See [configs/llama-swap.example.yaml](configs/llama-swap.example.yaml) for a rea
 
 ### Muse-Glimmer-1.5-30B benchmarks
 
+#### FP16 prefill on one RTX 3090
+
 <p align="center">
-  <img src="assets/silex-glimmer-single-stream.svg" alt="Muse-Glimmer single-stream median decode on the 18-task coding suite, tok/s: 2× 3090 U4xS8 329.0, 2× 3090 lossless NVFP4 324.9, 1× 3090 U4xS8 234.9, 1× 3090 lossless NVFP4 184.8, Strata on 1× 3090 225.7" width="100%" />
+  <img src="assets/silex-glimmer-prefill.svg" alt="At 8,192 prompt tokens, FP16 Tensor Cores processed 941.3 tok/s and the original kernel processed 784.2 tok/s. Both retrieved all six codes." width="100%" />
 </p>
+
+With full NVFP4 weights, FP16 global attention increased prefill throughput by **20.0%** and cut total request time by **1.74 s**. At 513 tokens, the difference was just 6 ms.
+
+The [2026-12-23 measurements](benchmarks/glimmer/prefill_and_decode_2026-12-23.json) used `a80758b`, DFlash-2, one slot, a 32K context pool and greedy decoding. Each mode ran once per length with the same synthetic log and no prefix reuse. Timing starts at request submission and ends after generation. Both modes returned all six codes in order at both lengths.
+
+An earlier instrumented prototype ran five pairs at 8,192 tokens with a 256K pool. Median throughput rose from 770.5 (769.2 to 774.0) to 916.9 (916.6 to 921.4) tok/s. All ten answers were exact.
+
+#### Coding throughput
+
+<p align="center">
+  <img src="assets/silex-glimmer-single-stream.svg" alt="Median greedy decode in tok/s on two RTX 3090s was 329.0 for U4xS8 and 324.9 for NVFP4. On one card, U4xS8 reached 250.3, NVFP4 221.8 and Strata IQ3_XXS 224.3. With sampling, NVFP4 reached 158.5 and Strata 24.4." width="100%" />
+</p>
+
+The [single-card comparison](benchmarks/glimmer/prefill_and_decode_2026-12-23.json) used identical prompt IDs across engines, low reasoning, a 32K context pool and a 350 W limit. Each profile ran 18 coding tasks once. Prefix reuse was disabled, and Silex used the original global prefill kernel. Wall time includes prompt processing and generation. Output lengths varied.
+
+| One RTX 3090 | Sampling | Median decode | Wall time | Passed |
+|---|---|---:|---:|---:|
+| Silex U4xS8 | Greedy | 250.3 tok/s | 69.38 s | 16/18 |
+| Silex NVFP4 | Greedy | 221.8 tok/s | 74.08 s | 16/18 |
+| Strata GSQ-RCO IQ3_XXS | Greedy | 224.3 tok/s | 76.00 s | 17/18 |
+| Silex NVFP4 | `T=0.6` | 158.5 tok/s | 96.52 s | 17/18 |
+| Strata GSQ-RCO IQ3_XXS | `T=0.6` | 24.4 tok/s | 596.16 s | 16/18 |
+
+At `T=0.6` and `top_p=0.95`, Silex kept DFlash-2 speculation active. The [tested Strata runner](https://github.com/alesha-pro/Strata/blob/bf172658fe448c9697a03ee63ec41270eeee2924/engine/src/glimmer15/runner/glimmer_runner.cu#L1384) switched to serial decoding. The timing gap includes that difference, so it cannot isolate the cost of the weight format. The sampled Strata run saved all answers before a software thermal flag during teardown. Other GPU activity varied during the separate greedy run.
+
+<details>
+<summary>Earlier 18-task suite on one and two RTX 3090s, including the Strata INT4 reference</summary>
 
 **18-task coding suite.** 18 short single-turn coding tasks with executable graders, `low` reasoning, one request at a time, `350 W` per card. Wall time covers all 18 requests, including prefill and reasoning. Sampled rows use `T=0.6` with exact speculative decoding (0-KL vs. Silex's own target distribution).
 
@@ -246,7 +276,11 @@ Decode columns are tok/s. Each Silex row is a single run, and the Strata row is 
 - **Scores.** With one run per row, 15 to 17 passes out of 18 is within run-to-run variation and does not rank the modes. The suite covers short single-turn tasks only.
 - **Tuning.** The sampled rows and the one-card greedy rows predate the final tree-budget defaults, which measured 5 to 10% faster on one card in a four-task subset.
 
-**Same-prompt runs.** One request at a time through the HTTP server on 2026-12-20, decode tok/s as reported by the server. Raw JSON is in [`benchmarks/glimmer/`](benchmarks/glimmer/single_stream_2026-12-20.json).
+</details>
+
+#### Same-prompt runs
+
+One request at a time through the HTTP server on 2026-12-20, decode tok/s as reported by the server. Raw JSON is in [`benchmarks/glimmer/`](benchmarks/glimmer/single_stream_2026-12-20.json).
 
 | Profile | Cache task, greedy<br/>(3-run mean) | Cache task, `T=0.6`<br/>(3-run mean) | Physics sandbox, greedy<br/>(1 run) |
 |---|---:|---:|---:|
@@ -504,7 +538,7 @@ The full kernel-level write-up of the Qwen4 engine is in [`docs/architecture.md`
 | `src/glimmer/*` | Muse-Glimmer-1.5-30B-NVFP4 SM86 engine, lossless NVFP4 FP16-MMA & U4xS8 INT8-TC kernels, refcounted prefix/KV cache reuse, native DFlash-2 tree drafter, zero-dep 50L ViT (`silex-glimmer-vision`), and `silex-glimmer-daemon` (`1×` and `2× RTX 3090`) |
 | `server/server.py`, `server/glimmer_chat.py`, `server/tokenizer_loader.py` | OpenAI HTTP/SSE server (Qwen4 & Muse-Glimmer chat templates, streaming tools, multi-turn tools, multi-image SVE1, `CANCEL`, `/health` 503) |
 | `configs/` | Portable `llama-swap.example.yaml` and optional machine/workload profile (`custom-profile.example.env`) |
-| `benchmarks/` | Muse-Glimmer same-prompt runs (`glimmer/`) and Qwen4 raw JSON benchmark outputs (`dec11/`: 5-run sweeps across all 5 profiles — `*_t1_fidelity.json`, `*_prefill.json`, `*_shootout.json`, `*_agg_*.json`), `SILEX_DENSE_Q41=0` A/B fidelity JSONs (`fidelity_q41_off_*.json`), direct GPU kernel verify (`gpu_kernel_verify.txt`), sparse parity & layer bisect, 20-prompt KL sweep, 5-profile `verify-vs-step` & `length-scan`, and `64K`/`128K`/`256K` needle recall (`needle_recall.txt`) |
+| `benchmarks/` | Muse-Glimmer prefill, coding and same-prompt runs (`glimmer/`) and Qwen4 raw JSON benchmark outputs (`dec11/`: 5-run sweeps across all 5 profiles — `*_t1_fidelity.json`, `*_prefill.json`, `*_shootout.json`, `*_agg_*.json`), `SILEX_DENSE_Q41=0` A/B fidelity JSONs (`fidelity_q41_off_*.json`), direct GPU kernel verify (`gpu_kernel_verify.txt`), sparse parity & layer bisect, 20-prompt KL sweep, 5-profile `verify-vs-step` & `length-scan`, and `64K`/`128K`/`256K` needle recall (`needle_recall.txt`) |
 | `tests/` | Host C++20 & Python unit tests (`make test-cpu` — 27 tests, CI workflow in `.github/workflows/ci.yml`), GPU kernel verify (`test_gpu_sampler_verify.cu`), 20 frozen 2.5K–2.7K prompt fixtures (`tests/fixtures/`), `make verify-sparse`, `make verify-kl-sweep`, live GPU hardening (`verify_gpu_hardening.py`), Muse-Glimmer kernel, parity, batching, and HTTP tests (`test_glimmer_*`, `verify_glimmer_hf_parity.py`), fidelity (`verify_m1_parity.py`), shootout (`bench_shootout.py`), and concurrent aggregate (`bench_aggregate.py`) |
 
 </details>
@@ -520,6 +554,7 @@ The defaults give lossless NVFP4 and exact tree speculation. The one you are mos
 | Variable | Default | Scope / Purpose |
 |---|---|---|
 | `SILEX_GLIMMER_NVFP4` | `31` (`all`) | Bitmask of target projections using lossless NVFP4 FP16-MMA (`31`/`all` = full lossless NVFP4, `15`/`hybrid` = NVFP4 except MLP gate/up, `0`/`u4s8` = re-quantized U4xS8 INT8-TC) |
+| `SILEX_GLIMMER_TC_PREFILL` | Auto | Use FP16 Tensor Cores for global prefill on one GPU with full NVFP4. Set `0` for the original kernel or `1` to opt in on other Glimmer profiles. |
 | `SILEX_NVFP4_F16ACC` | `1` | `1` uses scale-premultiplied 142-TFLOPS `mma.m16n8k16.f16` with per-`K=64` FP32 flush (`+18–27%` faster prefill, `KL=5.37e-6`); `0` uses `mma.f32` |
 | `SILEX_PREFIX_CACHE` | `1` | `1` enables cross-turn & system-prompt Prefix/KV cache reuse (`SILEX_PREFIX_CACHE_SLOTS` defaults to `8` on TP=2, `4` on TP=1); `0` disables |
 | `SILEX_AR_MODE` | `2` (`q8`) | TP=2 PHB AllReduce mode (`2`/`q8` default symmetric Q8, `4`/`q6` or `5`/`q6_16` opt-in higher-speed Q6, `0`/`f32`, `1`/`f16`) |

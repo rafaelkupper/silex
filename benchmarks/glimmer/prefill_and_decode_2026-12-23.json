@@ -1,0 +1,293 @@
+{
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpu": "1x RTX 3090",
+  "power_limit_w": 350,
+  "prefix_reuse": false,
+  "prefill": {
+    "commit": "a80758b5ef0bebf351239df1e2f809a7f0d530a2",
+    "target": "NVFP4",
+    "assistant": "DFlash-2",
+    "temperature": 0,
+    "seed": 42,
+    "max_seq": 32768,
+    "slots": 1,
+    "fixture": "Six ordered codes in a synthetic log",
+    "runs_per_setting": 1,
+    "monitor": "passed",
+    "requests": [
+      {
+        "prompt_tokens": 513,
+        "tc_prefill": false,
+        "prefill_tps": 1203.265,
+        "wall_s": 0.495281,
+        "correct_codes": 6
+      },
+      {
+        "prompt_tokens": 513,
+        "tc_prefill": true,
+        "prefill_tps": 1223.555,
+        "wall_s": 0.488962,
+        "correct_codes": 6
+      },
+      {
+        "prompt_tokens": 8192,
+        "tc_prefill": false,
+        "prefill_tps": 784.17,
+        "wall_s": 10.666168,
+        "correct_codes": 6
+      },
+      {
+        "prompt_tokens": 8192,
+        "tc_prefill": true,
+        "prefill_tps": 941.266,
+        "wall_s": 8.921521,
+        "correct_codes": 6
+      }
+    ]
+  },
+  "prototype": {
+    "base": "a6824c8",
+    "instrumented": true,
+    "prompt_tokens": 8192,
+    "target": "NVFP4",
+    "max_seq": 262144,
+    "slots": 1,
+    "temperature": 0,
+    "order": "Rotating order after warmup, excluding the experimental INT8 arm",
+    "requests": [
+      {
+        "seed": 42,
+        "tc_prefill": false,
+        "prefill_tps": 773.991,
+        "wall_s": 10.806884,
+        "exact": true
+      },
+      {
+        "seed": 42,
+        "tc_prefill": true,
+        "prefill_tps": 921.403,
+        "wall_s": 9.112762,
+        "exact": true
+      },
+      {
+        "seed": 43,
+        "tc_prefill": true,
+        "prefill_tps": 921.323,
+        "wall_s": 9.138988,
+        "exact": true
+      },
+      {
+        "seed": 43,
+        "tc_prefill": false,
+        "prefill_tps": 772.041,
+        "wall_s": 10.856469,
+        "exact": true
+      },
+      {
+        "seed": 44,
+        "tc_prefill": false,
+        "prefill_tps": 770.505,
+        "wall_s": 10.820471,
+        "exact": true
+      },
+      {
+        "seed": 44,
+        "tc_prefill": true,
+        "prefill_tps": 916.563,
+        "wall_s": 9.127626,
+        "exact": true
+      },
+      {
+        "seed": 45,
+        "tc_prefill": false,
+        "prefill_tps": 769.741,
+        "wall_s": 10.889421,
+        "exact": true
+      },
+      {
+        "seed": 45,
+        "tc_prefill": true,
+        "prefill_tps": 916.881,
+        "wall_s": 9.180877,
+        "exact": true
+      },
+      {
+        "seed": 46,
+        "tc_prefill": true,
+        "prefill_tps": 916.89,
+        "wall_s": 9.154766,
+        "exact": true
+      },
+      {
+        "seed": 46,
+        "tc_prefill": false,
+        "prefill_tps": 769.228,
+        "wall_s": 10.869417,
+        "exact": true
+      }
+    ]
+  },
+  "coding": {
+    "silex_base_commit": "a6824c8",
+    "strata_commit": "bf172658fe448c9697a03ee63ec41270eeee2924",
+    "reasoning": "low",
+    "max_seq": 32768,
+    "max_output_tokens": 8192,
+    "tc_prefill": false,
+    "pass_count": 1,
+    "tasks": 18,
+    "notes": "Identical prompt IDs within each comparison. Greedy and sampled runs were separate. Other GPU activity varied during greedy runs. Strata completed sampled output before a software thermal flag during teardown.",
+    "profiles": [
+      {
+        "engine": "Silex",
+        "weights": "U4xS8",
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "mode": "spec",
+        "passed": 16,
+        "output_tokens": 15438,
+        "wall_s": 69.3797,
+        "decode_tps": [
+          234.13,
+          266.42,
+          297.61,
+          201.58,
+          304.82,
+          318.27,
+          202.33,
+          200.83,
+          206.67,
+          323.03,
+          286.56,
+          312.59,
+          207.87,
+          196.98,
+          310.42,
+          320.08,
+          206.42,
+          202.75
+        ]
+      },
+      {
+        "engine": "Silex",
+        "weights": "NVFP4",
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "mode": "spec",
+        "passed": 16,
+        "output_tokens": 14322,
+        "wall_s": 74.0754,
+        "decode_tps": [
+          212.66,
+          187.68,
+          219.74,
+          171.3,
+          241.17,
+          264.0,
+          166.4,
+          224.94,
+          175.84,
+          294.6,
+          239.77,
+          313.88,
+          212.17,
+          212.54,
+          237.82,
+          305.19,
+          167.36,
+          223.85
+        ]
+      },
+      {
+        "engine": "Strata",
+        "weights": "GSQ-RCO IQ3_XXS",
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "mode": "graph",
+        "passed": 17,
+        "output_tokens": 14784,
+        "wall_s": 76.0032,
+        "decode_tps": [
+          205.6,
+          213.61,
+          252.24,
+          168.28,
+          301.79,
+          311.68,
+          218.56,
+          229.98,
+          189.47,
+          254.13,
+          256.7,
+          284.66,
+          201.68,
+          157.14,
+          233.92,
+          292.39,
+          163.14,
+          161.76
+        ]
+      },
+      {
+        "engine": "Silex",
+        "weights": "NVFP4",
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "mode": "spec",
+        "passed": 17,
+        "output_tokens": 13349,
+        "wall_s": 96.5214,
+        "decode_tps": [
+          123.3,
+          159.15,
+          157.89,
+          141.16,
+          181.04,
+          213.68,
+          111.35,
+          172.05,
+          124.29,
+          240.93,
+          160.62,
+          252.07,
+          143.1,
+          150.9,
+          165.93,
+          175.56,
+          112.78,
+          140.37
+        ]
+      },
+      {
+        "engine": "Strata",
+        "weights": "GSQ-RCO IQ3_XXS",
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "mode": "serial",
+        "passed": 16,
+        "output_tokens": 14448,
+        "wall_s": 596.1626,
+        "decode_tps": [
+          24.31,
+          24.35,
+          24.38,
+          24.32,
+          24.31,
+          24.34,
+          24.32,
+          24.3,
+          24.39,
+          24.44,
+          24.34,
+          24.38,
+          24.35,
+          24.37,
+          24.37,
+          24.39,
+          24.25,
+          24.48
+        ]
+      }
+    ]
+  }
+}

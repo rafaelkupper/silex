@@ -1,81 +1,55 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 376" width="1200" height="376" role="img" aria-labelledby="t d">
-  <title id="t">Silex Muse-Glimmer-1.5-30B single-stream decode speed on the 18-task coding suite</title>
-  <desc id="d">Median decode throughput in tokens per second over 18 coding tasks (greedy, low reasoning, 350 W per card, one run per Silex row): 2x 3090 U4xS8 329.0, 2x 3090 Lossless NVFP4 324.9, 1x 3090 U4xS8 234.9, 1x 3090 Lossless NVFP4 184.8, 1x 3090 Strata reference 225.7.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 624" width="1200" height="624" role="img" aria-labelledby="t d">
+  <title id="t">Muse-Glimmer single-stream decode over 18 coding tasks</title>
+  <desc id="d">Median greedy tokens per second on two RTX 3090s were 329.0 for U4xS8 and 324.9 for NVFP4. On one card, Silex U4xS8 reached 250.3, Silex NVFP4 221.8 and Strata IQ3_XXS 224.3. At temperature 0.6, Silex NVFP4 with speculation reached 158.5 and serial Strata 24.4.</desc>
   <defs>
-    <linearGradient id="amber" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#b8591a"/>
-      <stop offset="1" stop-color="#f59a45"/>
+    <linearGradient id="amber">
+      <stop offset="0" stop-color="#bc5916"/>
+      <stop offset="1" stop-color="#ffa253"/>
     </linearGradient>
-    <linearGradient id="hair" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#f59a45" stop-opacity="0"/>
-      <stop offset="0.35" stop-color="#f59a45" stop-opacity="0.9"/>
-      <stop offset="1" stop-color="#f59a45" stop-opacity="0"/>
-    </linearGradient>
-    <clipPath id="card"><rect width="1200" height="376" rx="18"/></clipPath>
   </defs>
-
-  <g clip-path="url(#card)">
-    <rect width="1200" height="376" fill="#0c0e11"/>
-    <rect width="1200" height="2" fill="url(#hair)"/>
-  </g>
-  <rect x="0.5" y="0.5" width="1199" height="375" rx="17.5" fill="none" stroke="#23272e"/>
-
-  <g font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace">
-    <text x="36" y="50" font-size="15" letter-spacing="2.2" fill="#8b929c">SINGLE-STREAM DECODE · 18-TASK CODING SUITE</text>
-    <text x="1164" y="50" font-size="15" letter-spacing="2.2" fill="#8b929c" text-anchor="end">TOK/S</text>
-
-    <!-- gridlines: x = 320 + value * 1.8 (0 to 400 over 720 px) -->
-    <g stroke="#1b1f25" stroke-width="1">
-      <path d="M320 74V288M500 74V288M680 74V288M860 74V288M1040 74V288"/>
-    </g>
-
-    <!-- tracks -->
-    <g fill="#15181d">
-      <rect x="320" y="88" width="720" height="18" rx="4"/>
-      <rect x="320" y="128" width="720" height="18" rx="4"/>
-      <rect x="320" y="168" width="720" height="18" rx="4"/>
-      <rect x="320" y="208" width="720" height="18" rx="4"/>
-      <rect x="320" y="258" width="720" height="18" rx="4"/>
-    </g>
-
-    <!-- bars -->
-    <g fill="url(#amber)">
-      <rect x="320" y="88" width="592.2" height="18" rx="4"/>
-      <rect x="320" y="128" width="584.82" height="18" rx="4"/>
-      <rect x="320" y="168" width="422.82" height="18" rx="4"/>
-      <rect x="320" y="208" width="332.64" height="18" rx="4"/>
-    </g>
-    <rect x="320" y="258" width="406.26" height="18" rx="4" fill="#4a505a"/>
-
-    <!-- labels -->
-    <g font-size="17" fill="#c9cdd3">
-      <text x="36" y="103">2× 3090 · U4xS8</text>
-      <text x="36" y="143">2× 3090 · Lossless NVFP4</text>
-      <text x="36" y="183">1× 3090 · U4xS8</text>
-      <text x="36" y="223">1× 3090 · Lossless NVFP4</text>
-      <text x="36" y="273" fill="#8b929c">1× 3090 · Strata</text>
-    </g>
-
-    <!-- values -->
-    <g font-size="19" font-weight="700" fill="#ffffff" text-anchor="end">
-      <text x="1164" y="104" fill="#f59a45">329.0</text>
-      <text x="1164" y="144">324.9</text>
-      <text x="1164" y="184">234.9</text>
-      <text x="1164" y="224">184.8</text>
-      <text x="1164" y="274" fill="#8b929c" font-weight="400">225.7</text>
-    </g>
-
-    <!-- baseline separator and axis -->
-    <path d="M36 242H1164" stroke="#1b1f25" stroke-width="1"/>
-    <g font-size="13" fill="#6b727c" text-anchor="middle">
-      <text x="320" y="314">0</text>
-      <text x="500" y="314">100</text>
-      <text x="680" y="314">200</text>
-      <text x="860" y="314">300</text>
-      <text x="1040" y="314">400</text>
-    </g>
-
-    <!-- caption -->
-    <text x="36" y="352" font-size="12.5" fill="#6b727c">Median decode over 18 coding tasks · greedy · low reasoning · 350 W per card · one run per Silex row</text>
+  <rect x="0.5" y="0.5" width="1199" height="623" rx="18" fill="#0c0e11" stroke="#272d35"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace">
+    <text x="36" y="47" font-size="21" fill="#f6f7f9" font-weight="700">Muse-Glimmer  ·  Single-stream decode</text>
+    <text x="1164" y="47" font-size="16" fill="#a6b0bf" text-anchor="end">MEDIAN TOK/S</text>
+    <path d="M36 70H1164" stroke="#272d35"/>
+    <text x="36" y="100" font-size="16" fill="#ffa253" letter-spacing="1.1">2× RTX 3090  ·  GREEDY  ·  EARLIER SUITE</text>
+    <text x="36" y="145" font-size="19" fill="#e5e8ee">Silex U4xS8</text>
+    <rect x="398" y="128" width="640" height="20" rx="4" fill="#1b2027"/>
+    <rect x="398" y="128" width="526.40" height="20" rx="4" fill="url(#amber)"/>
+    <text x="1164" y="145" font-size="22" fill="#fff" text-anchor="end" font-weight="700">329.0</text>
+    <text x="36" y="189" font-size="19" fill="#e5e8ee">Silex NVFP4</text>
+    <rect x="398" y="172" width="640" height="20" rx="4" fill="#1b2027"/>
+    <rect x="398" y="172" width="519.84" height="20" rx="4" fill="url(#amber)"/>
+    <text x="1164" y="189" font-size="22" fill="#fff" text-anchor="end" font-weight="700">324.9</text>
+    <path d="M36 211H1164" stroke="#272d35"/>
+    <text x="36" y="241" font-size="16" fill="#ffa253" letter-spacing="1.1">1× RTX 3090  ·  GREEDY</text>
+    <text x="36" y="286" font-size="19" fill="#e5e8ee">Silex U4xS8</text>
+    <rect x="398" y="269" width="640" height="20" rx="4" fill="#1b2027"/>
+    <rect x="398" y="269" width="400.48" height="20" rx="4" fill="url(#amber)"/>
+    <text x="1164" y="286" font-size="22" fill="#fff" text-anchor="end" font-weight="700">250.3</text>
+    <text x="36" y="330" font-size="19" fill="#e5e8ee">Silex NVFP4</text>
+    <rect x="398" y="313" width="640" height="20" rx="4" fill="#1b2027"/>
+    <rect x="398" y="313" width="354.88" height="20" rx="4" fill="url(#amber)"/>
+    <text x="1164" y="330" font-size="22" fill="#fff" text-anchor="end" font-weight="700">221.8</text>
+    <text x="36" y="374" font-size="19" fill="#a6b0bf">Strata GSQ-RCO IQ3_XXS</text>
+    <rect x="398" y="357" width="640" height="20" rx="4" fill="#1b2027"/>
+    <rect x="398" y="357" width="358.88" height="20" rx="4" fill="#758297"/>
+    <text x="1164" y="374" font-size="22" fill="#c4cbd5" text-anchor="end" font-weight="700">224.3</text>
+    <path d="M36 395H1164" stroke="#272d35"/>
+    <text x="36" y="425" font-size="16" fill="#ffa253" letter-spacing="1.1">1× RTX 3090  ·  TEMPERATURE 0.6  ·  TOP-P 0.95</text>
+    <text x="36" y="470" font-size="19" fill="#e5e8ee">Silex NVFP4 · speculative</text>
+    <rect x="398" y="453" width="640" height="20" rx="4" fill="#1b2027"/>
+    <rect x="398" y="453" width="253.60" height="20" rx="4" fill="url(#amber)"/>
+    <text x="1164" y="470" font-size="22" fill="#fff" text-anchor="end" font-weight="700">158.5</text>
+    <text x="36" y="514" font-size="19" fill="#a6b0bf">Strata IQ3_XXS · serial</text>
+    <rect x="398" y="497" width="640" height="20" rx="4" fill="#1b2027"/>
+    <rect x="398" y="497" width="39.04" height="20" rx="4" fill="#758297"/>
+    <text x="1164" y="514" font-size="22" fill="#c4cbd5" text-anchor="end" font-weight="700">24.4</text>
+    <text x="398" y="558" font-size="15" fill="#a6b0bf" text-anchor="middle">0</text>
+    <text x="558" y="558" font-size="15" fill="#a6b0bf" text-anchor="middle">100</text>
+    <text x="718" y="558" font-size="15" fill="#a6b0bf" text-anchor="middle">200</text>
+    <text x="878" y="558" font-size="15" fill="#a6b0bf" text-anchor="middle">300</text>
+    <text x="1038" y="558" font-size="15" fill="#a6b0bf" text-anchor="middle">400</text>
+    <text x="36" y="601" font-size="16" fill="#a6b0bf">18 coding tasks per row  ·  Low reasoning  ·  One pass per profile  ·  FP16 global prefill off</text>
   </g>
 </svg>

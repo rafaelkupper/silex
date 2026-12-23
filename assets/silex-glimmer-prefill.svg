@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 304" width="1200" height="304" role="img" aria-labelledby="t d">
+  <title id="t">Muse-Glimmer NVFP4 prefill on one RTX 3090</title>
+  <desc id="d">One cold request per mode at 8,192 tokens. FP16 Tensor Cores processed 941.3 tokens per second versus 784.2 with the original kernel. Both returned all six codes correctly.</desc>
+  <defs>
+    <linearGradient id="amber">
+      <stop offset="0" stop-color="#bc5916"/>
+      <stop offset="1" stop-color="#ffa253"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.5" y="0.5" width="1199" height="303" rx="18" fill="#0c0e11" stroke="#272d35"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace">
+    <text x="36" y="47" font-size="21" fill="#f6f7f9" font-weight="700">Muse-Glimmer  ·  8,192-token prefill</text>
+    <text x="1164" y="47" font-size="16" fill="#a6b0bf" text-anchor="end">PROMPT TOK/S</text>
+    <path d="M36 74H1164" stroke="#272d35"/>
+    <text x="36" y="104" font-size="16" fill="#ffa253" letter-spacing="1.1">1× RTX 3090  ·  NVFP4  ·  350 W</text>
+    <text x="36" y="149" font-size="19" fill="#e5e8ee">FP16 Tensor Cores · default</text>
+    <rect x="398" y="132" width="640" height="20" rx="4" fill="#1b2027"/>
+    <rect x="398" y="132" width="602.43" height="20" rx="4" fill="url(#amber)"/>
+    <text x="1164" y="149" font-size="22" fill="#fff" text-anchor="end" font-weight="700">941.3</text>
+    <text x="36" y="193" font-size="19" fill="#a6b0bf">Original kernel · fallback</text>
+    <rect x="398" y="176" width="640" height="20" rx="4" fill="#1b2027"/>
+    <rect x="398" y="176" width="501.89" height="20" rx="4" fill="#758297"/>
+    <text x="1164" y="193" font-size="22" fill="#c4cbd5" text-anchor="end" font-weight="700">784.2</text>
+    <text x="398" y="238" font-size="15" fill="#a6b0bf" text-anchor="middle">0</text>
+    <text x="558" y="238" font-size="15" fill="#a6b0bf" text-anchor="middle">250</text>
+    <text x="718" y="238" font-size="15" fill="#a6b0bf" text-anchor="middle">500</text>
+    <text x="878" y="238" font-size="15" fill="#a6b0bf" text-anchor="middle">750</text>
+    <text x="1038" y="238" font-size="15" fill="#a6b0bf" text-anchor="middle">1000</text>
+    <text x="36" y="281" font-size="16" fill="#a6b0bf">One cold request per mode  ·  6/6 codes correct in both  ·  Total time fell from 10.666 s to 8.922 s</text>
+  </g>
+</svg>
