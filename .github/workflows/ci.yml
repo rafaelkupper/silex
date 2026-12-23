@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   test-cpu:
-    runs-on: instabox-medium
+    runs-on: boat
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
