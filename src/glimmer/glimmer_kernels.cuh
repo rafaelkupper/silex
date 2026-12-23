@@ -923,19 +923,14 @@ static __global__ __launch_bounds__(256, 2) void k_glimmer_attn_splitk_t4(
     }
 }
 
-// =============================================================================
-// 3c. SM86 FP16 Tensor-Core GQA-16:1 Split-K FlashDecoding (T = 1..16!)
-// =============================================================================
 // Exploits Muse Glimmer's exact 16:1 GQA ratio (16 Q heads per 1 KV head = one M=16 MMA tile!):
 //   - Each warp computes ALL 16 Q heads for 1 Q token against 16 KV tokens per tile using
 //     mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 (71 TFLOPS!).
 //   - Q[16, 128] is loaded into registers ONCE before the KV loop.
 //   - Output fragment of Q@K^T is ALREADY in the exact A-fragment layout of P@V (zero smem!).
-//   - 4 warps/CTA = 4 consecutive Q tokens sharing 16 KV tokens in shared memory (64x KV reuse!).
-//   - For T=1, launch with 1 warp (32 threads) or WT=1; for T=2..16, WT=4!
 // Launch: grid = dim3(H_kv, split_k, (T + WT - 1) / WT), block = WT * 32
 template <int TP, bool IS_LOCAL, int WT, typename PktT>
-static __global__ __launch_bounds__(WT * 32, 4) void k_glimmer_attn_tc_splitk(
+static __global__ __launch_bounds__(WT * 32, WT == 4 ? 3 : 4) void k_glimmer_attn_tc_splitk(
     const float*   __restrict__ q_buf,        // [T, H_q, 128]
     const half*    __restrict__ local_k_ring,
     const half*    __restrict__ local_v_ring,

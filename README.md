@@ -115,6 +115,10 @@ The one-card profile is sized for `32K` context. Replace `--gpus 2 --max-seq 655
   --gpus 1 --gpu-id 0 --max-seq 32768 \
 ```
 
+Single-GPU Glimmer with full NVFP4 weights uses FP16 Tensor Cores for global attention during prompt processing. Four query rows share each key/value tile. This uses about 2 MiB of extra scratch space on one GPU. The weight format, KV cache, sliding-window attention and decoding kernels stay the same.
+
+Set `SILEX_GLIMMER_TC_PREFILL=0` to use the original prefill kernel or `1` to opt in on other Glimmer profiles. With the variable unset or empty, two-GPU, hybrid and U4xS8 runs keep the original kernel. The daemon reports the selected path in the `tc_prefill` boolean of its `READY` record.
+
 `SILEX_GLIMMER_NVFP4` selects how the target weights run. The default keeps every projection in the published NVFP4 format. On one card the re-quantized `U4xS8` path is faster, because INT8 Tensor-Core throughput is twice the FP16 rate, at a measurable cost in fidelity and startup time:
 
 | `SILEX_GLIMMER_NVFP4` | Weights | 1× 3090 coding, greedy | KL vs. HF FP32 | Load |

@@ -120,14 +120,30 @@ static bool run_mode(const std::string& model_dir, int tp, int dev0, int dev1,
                 match16, v_ms, 7.0 * 1000.0 / v_ms);
 
     // 5. Prefill throughput benchmark (T=512 & T=2048)
-    for (int plen : {512, 2048}) {
+    for (int plen : {kPrefillChunkMax, 2048}) {
         std::vector<int32_t> pbuf(static_cast<size_t>(plen));
         for (int i = 0; i < plen; ++i) pbuf[size_t(i)] = prompt[size_t(i % prompt.size())];
         engine.reset_slot(sid);
+        engine.clear_prefix_cache();
         auto pt0 = std::chrono::steady_clock::now();
-        engine.prefill_slot(sid, pbuf.data(), plen, sp, rng);
+        const auto prefill = engine.prefill_slot(sid, pbuf.data(), plen, sp, rng);
         double p_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pt0).count();
+        if (prefill.out_of_kv) {
+            std::fprintf(stderr, "Prefill ran out of KV space at %d tokens\n", plen);
+            all_ok = false;
+            break;
+        }
         std::printf("  Prefill pp%d: %.1f ms -> %.1f tok/s\n", plen, p_ms, plen * 1000.0 / p_ms);
+        if (engine.tc_prefill() && plen == kPrefillChunkMax) {
+            pbuf.push_back(prompt[size_t(plen) % prompt.size()]);
+            const auto step = engine.step_slot(sid, pbuf.back(), sp, rng);
+            engine.reset_slot(sid);
+            engine.clear_prefix_cache();
+            const auto full = engine.prefill_slot(sid, pbuf.data(), plen + 1, sp, rng);
+            const bool match = !step.out_of_kv && !full.out_of_kv && full.next_token == step.next_token;
+            std::printf("  Prefill %d vs %d + decode: %s\n", plen + 1, plen, match ? "MATCH" : "DIFF");
+            all_ok &= match;
+        }
     }
 
     engine.destroy();

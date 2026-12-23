@@ -89,10 +89,9 @@ struct GlimmerRankState {
     ActI8_G64 d_act    = {};      // Dynamic per-64 INT8 activation staging [512, max(H, inter_loc)]
     ActI8_G64 d_act_mlp = {};     // Non-aliasing MLP intermediate ActI8_G64 [512, inter_loc]
 
-    // Split-K attention scratch (sized for T <= kMaxVerifyT = 24)
-    float* d_split_o   = nullptr; // [24, H_q, kAttnMaxSplitK, 128]
-    float* d_split_m   = nullptr; // [24, H_q, kAttnMaxSplitK]
-    float* d_split_l   = nullptr; // [24, H_q, kAttnMaxSplitK]
+    float* d_split_o   = nullptr;
+    float* d_split_m   = nullptr;
+    float* d_split_l   = nullptr;
 
     // LM head logits & argmax staging (sized for T <= kMaxVerifyT = 24)
     float*    d_logits        = nullptr; // [24, lm_rows]
@@ -173,6 +172,7 @@ public:
     int free_pages() const { return free_kv_pages(); }
     int free_kv_pages() const;
     int tp() const { return tp_; }
+    bool tc_prefill() const { return tc_prefill_; }
     int last_prefix_hit_tokens() const { return last_prefix_hit_tokens_; }
     uint64_t prefix_cache_hits() const { return prefix_cache_hits_; }
     uint64_t prefix_cache_tokens() const { return prefix_cache_tokens_; }
@@ -285,6 +285,7 @@ private:
     int  max_slots_ = 8;
     int  max_pages_ = 512;
     bool use_graphs_ = true;
+    bool tc_prefill_ = false;
     int  ar_mode_   = 1; // 0=q4, 1=q8(default), 2=f16, 3=q5, 4=q6, 5=q6_16
 
     GlimmerRankState st_[2];

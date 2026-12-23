@@ -13,6 +13,8 @@ namespace glimmer {
 
 namespace {
 
+constexpr int kPrefillSplits = 1;
+
 template <typename T>
 void alloc_dev(T** ptr, size_t count) {
     Q4_CUDA_CHECK(cudaMalloc(ptr, count * sizeof(T)));
@@ -39,6 +41,17 @@ bool GlimmerEngine::init(const GlimmerModel* model, int max_seq, bool use_graphs
     max_seq_    = std::max(256, max_seq);
     max_slots_  = std::max(1, max_slots);
     use_graphs_ = use_graphs;
+    const char* tc = std::getenv("SILEX_GLIMMER_TC_PREFILL");
+    if (!tc || !*tc) {
+        tc_prefill_ = tp_ == 1 && model->nvfp4_mask == kNvAll;
+    } else if (std::strcmp(tc, "0") == 0) {
+        tc_prefill_ = false;
+    } else if (std::strcmp(tc, "1") == 0) {
+        tc_prefill_ = true;
+    } else {
+        std::fprintf(stderr, "[glimmer] SILEX_GLIMMER_TC_PREFILL must be 0, 1, empty or unset\n");
+        return false;
+    }
     max_pages_  = (max_seq_ + GlimmerConfig::kKvPageSize - 1) / GlimmerConfig::kKvPageSize;
     // Centralized TP=2 AllReduce mode: 0=q4, 1=q8(default), 2=f16, 3=q5, 4=q6, 5=q6_16
     ar_mode_ = []() {
@@ -146,10 +159,12 @@ bool GlimmerEngine::init(const GlimmerModel* model, int max_seq, bool use_graphs
         alloc_dev(&s.d_compact_pkt, 1);
         Q4_CUDA_CHECK(cudaHostAlloc(&s.h_compact_pkt, sizeof(GlimmerCompactPacket), cudaHostAllocDefault));
 
-        // 5. Split-K attention scratch (T <= kMaxVerifyT)
-        alloc_dev(&s.d_split_o, size_t(kMaxVerifyT) * size_t(H_q) * kAttnMaxSplitK * 128ULL);
-        alloc_dev(&s.d_split_m, size_t(kMaxVerifyT) * size_t(H_q) * kAttnMaxSplitK);
-        alloc_dev(&s.d_split_l, size_t(kMaxVerifyT) * size_t(H_q) * kAttnMaxSplitK);
+        constexpr int verify_rows = kMaxVerifyT * kAttnMaxSplitK;
+        constexpr int prefill_rows = kPrefillChunkMax * kPrefillSplits;
+        const size_t split_count = size_t(H_q) * std::max(verify_rows, tc_prefill_ ? prefill_rows : 0);
+        alloc_dev(&s.d_split_o, split_count * GlimmerConfig::kHeadDim);
+        alloc_dev(&s.d_split_m, split_count);
+        alloc_dev(&s.d_split_l, split_count);
 
         // 6. Logits & argmax scratch (T <= kMaxVerifyT)
         const size_t lm_rows = size_t(model->gpu[r].lm_rows);
@@ -982,6 +997,28 @@ void GlimmerEngine::enqueue_layers_t1(int r, bool record_taps) {
         s.d_argmax_blk_v, s.d_argmax_blk_i, s.d_argmax_v, s.d_argmax_i);
 }
 
+template <int TP>
+static void prefill_global(GlimmerRankState& s, int gi, int T, int pos_base, int slot_id, bool tc) {
+    constexpr int H_kv = GlimmerConfig::kNKVHead / TP;
+    constexpr int H_q = GlimmerConfig::kNHead / TP;
+    if (!tc) {
+        k_glimmer_attn_prefill_gated_f16<TP, false><<<dim3(2 * H_kv, T), 256, 0, s.stream>>>(
+            s.d_q_buf, s.d_qkv_gate, nullptr, nullptr,
+            s.d_glob_k_qs[gi], s.d_glob_k_d[gi], s.d_glob_v_qs[gi], s.d_glob_v_d[gi],
+            s.d_page_tbl, pos_base, slot_id, s.d_attn_f16);
+        return;
+    }
+
+    constexpr int warps = 4;
+    const dim3 grid(H_kv, kPrefillSplits, (T + warps - 1) / warps);
+    k_glimmer_attn_tc_splitk<TP, false, warps, GlimmerBatchPacket><<<grid, warps * 32, 0, s.stream>>>(
+        s.d_q_buf, nullptr, nullptr,
+        s.d_glob_k_qs[gi], s.d_glob_k_d[gi], s.d_glob_v_qs[gi], s.d_glob_v_d[gi],
+        s.d_page_tbl, s.d_batch_pkt, s.d_split_o, s.d_split_m, s.d_split_l, kPrefillSplits);
+    k_glimmer_attn_merge_gate_f16<TP><<<dim3(H_q, T), 128, 0, s.stream>>>(
+        s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_attn_f16, kPrefillSplits);
+}
+
 // =============================================================================
 // Core Forward Pass Enqueue: T = 2..24 (Verify, Graph-safe!) & T = 1..512 (Prefill)
 // =============================================================================
@@ -1051,10 +1088,7 @@ void GlimmerEngine::enqueue_layers_batch(int r, int T, bool is_prefill, bool rec
                     s.d_glob_k_qs[gi], s.d_glob_k_d[gi], s.d_glob_v_qs[gi], s.d_glob_v_d[gi],
                     s.d_page_tbl, s.d_batch_pkt);
                 if (is_prefill) {
-                    k_glimmer_attn_prefill_gated_f16<1, false><<<dim3(2 * H_kv, T), 256, 0, st>>>(
-                        s.d_q_buf, s.d_qkv_gate, nullptr, nullptr,
-                        s.d_glob_k_qs[gi], s.d_glob_k_d[gi], s.d_glob_v_qs[gi], s.d_glob_v_d[gi],
-                        s.d_page_tbl, pos_base, slot_id, s.d_attn_f16);
+                    prefill_global<1>(s, gi, T, pos_base, slot_id, tc_prefill_);
                     if (!nv_o) quantize_f16_to_i8_g64(s.d_attn_f16, s.d_act, T, lw.o_proj.cols, st);
                 } else {
                     k_glimmer_attn_tc_splitk<1, false, 2, GlimmerBatchPacket><<<dim3(H_kv, split_k, (T + 1) / 2), 64, 0, st>>>(
@@ -1100,10 +1134,7 @@ void GlimmerEngine::enqueue_layers_batch(int r, int T, bool is_prefill, bool rec
                     s.d_glob_k_qs[gi], s.d_glob_k_d[gi], s.d_glob_v_qs[gi], s.d_glob_v_d[gi],
                     s.d_page_tbl, s.d_batch_pkt);
                 if (is_prefill) {
-                    k_glimmer_attn_prefill_gated_f16<2, false><<<dim3(2 * H_kv, T), 256, 0, st>>>(
-                        s.d_q_buf, s.d_qkv_gate, nullptr, nullptr,
-                        s.d_glob_k_qs[gi], s.d_glob_k_d[gi], s.d_glob_v_qs[gi], s.d_glob_v_d[gi],
-                        s.d_page_tbl, pos_base, slot_id, s.d_attn_f16);
+                    prefill_global<2>(s, gi, T, pos_base, slot_id, tc_prefill_);
                     if (!nv_o) quantize_f16_to_i8_g64(s.d_attn_f16, s.d_act, T, lw.o_proj.cols, st);
                 } else {
                     k_glimmer_attn_tc_splitk<2, false, 2, GlimmerBatchPacket><<<dim3(H_kv, split_k, (T + 1) / 2), 64, 0, st>>>(

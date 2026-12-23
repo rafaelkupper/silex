@@ -195,6 +195,7 @@ inline std::string format_daemon_provenance_json(const DaemonRuntimeConfig& cfg)
         "SILEX_F32_ROUTER",
         "SILEX_GAMMA",
         "SILEX_GLIMMER_NVFP4",
+        "SILEX_GLIMMER_TC_PREFILL",
         "SILEX_MINK",
         "SILEX_MOE_HW16",
         "SILEX_NO_Q6K",

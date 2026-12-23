@@ -152,17 +152,17 @@ int main(int argc, char** argv) {
     if (gpus == 2) {
         std::printf(
             "READY {\"arch\":\"muse_glimmer\",\"gpus\":2,\"checkpoint_quant\":\"NVFP4\",\"quant\":\"%s\",\"max_seq\":%d,\"max_slots\":%d,"
-            "\"dflash2\":%s,\"loop\":false,\"cvec\":false,"
+            "\"dflash2\":%s,\"tc_prefill\":%s,\"loop\":false,\"cvec\":false,"
             "\"free_mib_gpu0\":%.1f,\"free_mib_gpu1\":%.1f,%s}\n",
             active_quant, max_seq, engine.max_slots(), df2_ok ? "true" : "false",
-            f0 / 1048576.0, f1 / 1048576.0, prov.c_str());
+            engine.tc_prefill() ? "true" : "false", f0 / 1048576.0, f1 / 1048576.0, prov.c_str());
     } else {
         std::printf(
             "READY {\"arch\":\"muse_glimmer\",\"gpus\":1,\"gpu_id\":%d,\"checkpoint_quant\":\"NVFP4\",\"quant\":\"%s\",\"max_seq\":%d,\"max_slots\":%d,"
-            "\"dflash2\":%s,\"loop\":false,\"cvec\":false,"
+            "\"dflash2\":%s,\"tc_prefill\":%s,\"loop\":false,\"cvec\":false,"
             "\"free_mib\":%.1f,%s}\n",
             dev0, active_quant, max_seq, engine.max_slots(), df2_ok ? "true" : "false",
-            f0 / 1048576.0, prov.c_str());
+            engine.tc_prefill() ? "true" : "false", f0 / 1048576.0, prov.c_str());
     }
     std::fflush(stdout);
 
