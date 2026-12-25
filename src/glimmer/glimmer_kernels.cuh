@@ -3,6 +3,7 @@
 #include "../comm_pcie.cuh"
 #include "../kernels_q8.cuh"
 #include "glimmer_config.hpp"
+#include "glimmer_nvfp4.cuh"
 #include "glimmer_u4s8.cuh"
 
 #include <cuda_fp16.h>
@@ -29,13 +30,15 @@ struct GlimmerStepPacket {
     int32_t pad;
 };
 
-static constexpr int kMaxTreeT = 24;
+static constexpr int kMaxTreeT = 32;
 
 struct GlimmerBatchPacket {
-    int32_t  pos_base;  // First token position
-    int32_t  T;         // Number of tokens in this batch (1..2048)
-    int32_t  slot_id;   // Active slot index
-    int32_t  is_tree;   // 0 = linear causal [pos_base+t], 1 = speculative tree (T <= 24)
+    int32_t  pos_base;      // First token position
+    int32_t  T;             // Number of tokens in this batch (1..2048)
+    int32_t  slot_id;       // Active slot index
+    int32_t  is_tree;       // 0 = linear causal [pos_base+t], 1 = speculative tree (T <= 32)
+    float    inv_t;         // 1.0f / max(temperature, 1e-5f) for graph-captured vocab stats
+    int32_t  has_draft_ids; // 1 iff d_vs_draft_id is populated for linear stochastic verify
     int32_t  tree_depth[kMaxTreeT]; // RoPE position offset: rope_pos = pos_base + tree_depth[t]
     uint32_t tree_mask[kMaxTreeT];  // bit j (0..T-1) is 1 iff tree node j is an ancestor of t (incl. t)
 };
@@ -311,6 +314,204 @@ static __global__ void k_glimmer_post_res_prenorm(
     }
 }
 
+// MEGA-FUSION -> DIRECT K-tile-packed NVFP4 X (eliminates d_h_f16 write + 104 k_pack_x launches for T=8,16,24,32!)
+// Launch: grid = T, block = 256 (8 warps x 13 pairs of 2 = 26 elements/thread)
+template <int NTILES>
+static __global__ void k_glimmer_post_res_prenorm_xpk(
+    float*       __restrict__ residual,   // [T, 6656] updated in-place
+    const float* __restrict__ delta,      // [T, 6656]
+    const float* __restrict__ post_w,     // [6656]
+    const float* __restrict__ next_pre_w, // [6656]
+    uint2*       __restrict__ next_xpk,   // K-tile-packed FP16 X for next NVFP4 projection
+    float*       __restrict__ tap_out,    // [T, 6656] or nullptr
+    int tap_stride,
+    int tap_offset
+) {
+    constexpr int H = GlimmerConfig::kEmbd; // 6656 = 104 * 64
+    const int t    = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+
+    float*       rt = residual + size_t(t) * H;
+    const float* dt = delta    + size_t(t) * H;
+
+    float d0[13], d1[13];
+    float ss_d = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 13; ++k) {
+        const int i = (wid + k * 8) * 64 + lane * 2;
+        const float2 dv = *reinterpret_cast<const float2*>(dt + i);
+        d0[k] = dv.x; d1[k] = dv.y;
+        ss_d = fmaf(dv.x, dv.x, fmaf(dv.y, dv.y, ss_d));
+    }
+    ss_d = q4::warp_sum(ss_d);
+    __shared__ float sm[8];
+    if (lane == 0) sm[wid] = ss_d;
+    __syncthreads();
+    __shared__ float inv_d;
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) tot += sm[i];
+        inv_d = rsqrtf(tot * (1.0f / float(H)) + GlimmerConfig::kPostNormEps);
+    }
+    __syncthreads();
+    const float sd = inv_d;
+
+    float r0[13], r1[13];
+    float ss_r = 0.0f;
+    float* tp = tap_out ? (tap_out + size_t(t) * size_t(tap_stride) + size_t(tap_offset)) : nullptr;
+    #pragma unroll
+    for (int k = 0; k < 13; ++k) {
+        const int i = (wid + k * 8) * 64 + lane * 2;
+        const float2 rv = *reinterpret_cast<const float2*>(rt + i);
+        const float2 pw = *reinterpret_cast<const float2*>(post_w + i);
+        const float nr0 = rv.x + d0[k] * sd * pw.x;
+        const float nr1 = rv.y + d1[k] * sd * pw.y;
+        r0[k] = nr0; r1[k] = nr1;
+        *reinterpret_cast<float2*>(rt + i) = make_float2(nr0, nr1);
+        if (tp) *reinterpret_cast<float2*>(tp + i) = make_float2(nr0, nr1);
+        ss_r = fmaf(nr0, nr0, fmaf(nr1, nr1, ss_r));
+    }
+    ss_r = q4::warp_sum(ss_r);
+    if (lane == 0) sm[wid] = ss_r;
+    __syncthreads();
+    __shared__ float inv_r;
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) tot += sm[i];
+        inv_r = rsqrtf(tot * (1.0f / float(H)) + GlimmerConfig::kRmsEps);
+    }
+    __syncthreads();
+    const float sr = inv_r;
+
+    #pragma unroll
+    for (int k = 0; k < 13; ++k) {
+        const int i = (wid + k * 8) * 64 + lane * 2;
+        const float2 nw = *reinterpret_cast<const float2*>(next_pre_w + i);
+        const half2 h2 = __floats2half2_rn(r0[k] * sr * nw.x, r1[k] * sr * nw.y);
+        store_x_pk_h2<NTILES>(next_xpk, t, i, *reinterpret_cast<const uint32_t*>(&h2));
+    }
+}
+
+// Warp-level quantize 64 floats (2 per lane) -> K-tile-packed uint4 qpk[K/64, NTILES, 32] + ActI8_G64 meta!
+template <int NTILES>
+__device__ __forceinline__ void warp_quant64_store_i8_kpk(
+    float v0, float v1, uint4* __restrict__ qpk, float2* __restrict__ meta, int kg, int t, int lane
+) {
+    v0 = __half2float(__float2half(v0));
+    v1 = __half2float(__float2half(v1));
+    float amax = fmaxf(fabsf(v0), fabsf(v1));
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    const float sc  = amax * (1.0f / 127.0f);
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const int q0 = max(-127, min(127, __float2int_rn(v0 * inv)));
+    const int q1 = max(-127, min(127, __float2int_rn(v1 * inv)));
+    const uint32_t p2 = uint32_t(q0 & 0xFF) | (uint32_t(q1 & 0xFF) << 8);
+    const uint32_t p2_hi = __shfl_xor_sync(0xFFFFFFFFu, p2, 1);
+    if ((lane & 1) == 0) {
+        const uint32_t p4 = p2 | (p2_hi << 16);
+        const int ni       = t >> 3;
+        const int gid      = t & 7;
+        const int out_lane = (gid << 2) | ((lane >> 1) & 3);
+        const int word     = lane >> 3; // 0..3 -> x, y, z, w
+        reinterpret_cast<uint32_t*>(
+            qpk + (size_t(kg) * size_t(NTILES) + size_t(ni)) * 32ULL + out_lane)[word] = p4;
+    }
+    int sum = q0 + q1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, off);
+    if (lane == 0 && t < ActI8_G64::kMetaMaxT) {
+        const half sc_h = __float2half(sc);
+        meta[size_t(kg) * ActI8_G64::kMetaMaxT + size_t(t)] = make_float2(__half2float(sc_h), float(sum * 8));
+    }
+}
+
+// MEGA-FUSION -> DIRECT K-tile-packed ActI8_G64 (zero scatter in U4xS8 MLP Gate+Up for T=8,16,24!)
+template <int NTILES>
+static __global__ void k_glimmer_post_res_prenorm_i8_kpk(
+    float*       __restrict__ residual,
+    const float* __restrict__ delta,
+    const float* __restrict__ post_w,
+    const float* __restrict__ next_pre_w,
+    uint4*       __restrict__ next_qpk,
+    float2*      __restrict__ next_meta,
+    float*       __restrict__ tap_out,
+    int tap_stride,
+    int tap_offset
+) {
+    constexpr int H  = GlimmerConfig::kEmbd; // 6656 = 104 * 64
+    const int t    = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+
+    float*       rt = residual + size_t(t) * H;
+    const float* dt = delta    + size_t(t) * H;
+
+    float d0[13], d1[13];
+    float ss_d = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 13; ++k) {
+        const int d = (wid + k * 8) * 64 + lane * 2;
+        const float2 dv = *reinterpret_cast<const float2*>(dt + d);
+        d0[k] = dv.x; d1[k] = dv.y;
+        ss_d = fmaf(dv.x, dv.x, fmaf(dv.y, dv.y, ss_d));
+    }
+    ss_d = q4::warp_sum(ss_d);
+    __shared__ float sm[8];
+    if (lane == 0) sm[wid] = ss_d;
+    __syncthreads();
+    __shared__ float inv_d;
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) tot += sm[i];
+        inv_d = rsqrtf(tot * (1.0f / float(H)) + GlimmerConfig::kPostNormEps);
+    }
+    __syncthreads();
+    const float sd = inv_d;
+
+    float r0[13], r1[13];
+    float ss_r = 0.0f;
+    float* tp = tap_out ? (tap_out + size_t(t) * size_t(tap_stride) + size_t(tap_offset)) : nullptr;
+    #pragma unroll
+    for (int k = 0; k < 13; ++k) {
+        const int d = (wid + k * 8) * 64 + lane * 2;
+        const float2 rv = *reinterpret_cast<const float2*>(rt + d);
+        const float2 pw = *reinterpret_cast<const float2*>(post_w + d);
+        const float nr0 = rv.x + d0[k] * sd * pw.x;
+        const float nr1 = rv.y + d1[k] * sd * pw.y;
+        r0[k] = nr0; r1[k] = nr1;
+        *reinterpret_cast<float2*>(rt + d) = make_float2(nr0, nr1);
+        if (tp) *reinterpret_cast<float2*>(tp + d) = make_float2(nr0, nr1);
+        ss_r = fmaf(nr0, nr0, fmaf(nr1, nr1, ss_r));
+    }
+    ss_r = q4::warp_sum(ss_r);
+    if (lane == 0) sm[wid] = ss_r;
+    __syncthreads();
+    __shared__ float inv_r;
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) tot += sm[i];
+        inv_r = rsqrtf(tot * (1.0f / float(H)) + GlimmerConfig::kRmsEps);
+    }
+    __syncthreads();
+    const float sr = inv_r;
+
+    #pragma unroll
+    for (int k = 0; k < 13; ++k) {
+        const int kg = wid + k * 8;
+        const int d  = kg * 64 + lane * 2;
+        const float2 nw = *reinterpret_cast<const float2*>(next_pre_w + d);
+        warp_quant64_store_i8_kpk<NTILES>(r0[k] * sr * nw.x, r1[k] * sr * nw.y, next_qpk, next_meta, kg, t, lane);
+    }
+}
+
 // Warp-level quantize 64 floats (2 per lane) -> ActI8_G64 (coalesced 2-byte int8 store + half sc + bias8 + meta)
 __device__ __forceinline__ void warp_quant64_store_i8(
     float v0, float v1, ActI8_G64 dst, size_t tok_elem_base, size_t tok_grp_base, int kg, int t, int lane
@@ -388,6 +589,54 @@ static __global__ void k_glimmer_rmsnorm_f32_to_i8_g64(
         const int d  = kg * 64 + lane * 2;
         const float2 wv = *reinterpret_cast<const float2*>(w + d);
         warp_quant64_store_i8(r0[k] * s * wv.x, r1[k] * s * wv.y, dst, ebase, gbase, kg, t, lane);
+    }
+}
+
+// Fused RMSNorm [T, 6656] FP32 -> DIRECT K-tile-packed ActI8_G64 (T = NTILES * 8!)
+template <int NTILES>
+static __global__ void k_glimmer_rmsnorm_f32_to_i8_kpk(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    uint4*       __restrict__ next_qpk,
+    float2*      __restrict__ next_meta,
+    float eps
+) {
+    constexpr int H = GlimmerConfig::kEmbd; // 6656 = 104 * 64
+    const int t    = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+
+    const float* xt = x + size_t(t) * H;
+    float r0[13], r1[13];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 13; ++k) {
+        const int kg = wid + k * 8;
+        const int d  = kg * 64 + lane * 2;
+        const float2 fv = *reinterpret_cast<const float2*>(xt + d);
+        r0[k] = fv.x; r1[k] = fv.y;
+        ss = fmaf(fv.x, fv.x, fmaf(fv.y, fv.y, ss));
+    }
+    ss = q4::warp_sum(ss);
+    __shared__ float sm[8];
+    if (lane == 0) sm[wid] = ss;
+    __syncthreads();
+    __shared__ float inv_rms;
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) tot += sm[i];
+        inv_rms = rsqrtf(tot * (1.0f / float(H)) + eps);
+    }
+    __syncthreads();
+    const float s = inv_rms;
+    #pragma unroll
+    for (int k = 0; k < 13; ++k) {
+        const int kg = wid + k * 8;
+        const int d  = kg * 64 + lane * 2;
+        const float2 wv = *reinterpret_cast<const float2*>(w + d);
+        warp_quant64_store_i8_kpk<NTILES>(r0[k] * s * wv.x, r1[k] * s * wv.y, next_qpk, next_meta, kg, t, lane);
     }
 }
 
@@ -930,7 +1179,7 @@ static __global__ __launch_bounds__(256, 2) void k_glimmer_attn_splitk_t4(
 //   - Output fragment of Q@K^T is ALREADY in the exact A-fragment layout of P@V (zero smem!).
 // Launch: grid = dim3(H_kv, split_k, (T + WT - 1) / WT), block = WT * 32
 template <int TP, bool IS_LOCAL, int WT, typename PktT>
-static __global__ __launch_bounds__(WT * 32, WT == 4 ? 3 : 4) void k_glimmer_attn_tc_splitk(
+static __global__ __launch_bounds__(WT * 32, WT == 8 ? 2 : (WT == 4 ? 3 : 4)) void k_glimmer_attn_tc_splitk(
     const float*   __restrict__ q_buf,        // [T, H_q, 128]
     const half*    __restrict__ local_k_ring,
     const half*    __restrict__ local_v_ring,
@@ -1284,6 +1533,52 @@ static __global__ void k_glimmer_attn_merge_gate_f16(
     out_f16[size_t(t) * Q_dim + qh * 128 + d] = __float2half(gated);
 }
 
+// Stage 2 (Fused): Merge Split-K + Attention Output Sigmoid Gate -> DIRECT K-tile-packed NVFP4 X!
+// Eliminates d_attn_f16 write + 52 k_pack_x_f16_nvfp4 launches when T == NTILES * 8!
+// Launch: grid = dim3(H_q, T), block = 64 (2 dims/thread -> half2 -> store_x_pk_h2!)
+template <int TP, int NTILES>
+static __global__ void k_glimmer_attn_merge_gate_xpk(
+    const float* __restrict__ split_o,
+    const float* __restrict__ split_m,
+    const float* __restrict__ split_l,
+    const float* __restrict__ qkv_gate,
+    uint2*       __restrict__ out_xpk,
+    int split_k
+) {
+    constexpr int H_q     = GlimmerConfig::kNHead / TP;
+    constexpr int H_kv    = GlimmerConfig::kNKVHead / TP;
+    constexpr int Q_dim   = H_q * 128;
+    constexpr int KV_dim  = H_kv * 128;
+    constexpr int Stride  = 2 * Q_dim + 2 * KV_dim;
+    constexpr int GateOff = Q_dim + 2 * KV_dim;
+
+    const int qh = blockIdx.x;
+    const int t  = blockIdx.y;
+    const int d0 = threadIdx.x * 2; // 0, 2, ..., 126
+
+    const size_t base_ml = (size_t(t) * H_q + qh) * size_t(split_k);
+    float m_max = -1e30f;
+    for (int sk = 0; sk < split_k; ++sk) m_max = fmaxf(m_max, split_m[base_ml + sk]);
+
+    float l_sum = 0.0f, acc0 = 0.0f, acc1 = 0.0f;
+    for (int sk = 0; sk < split_k; ++sk) {
+        const float ls = split_l[base_ml + sk];
+        if (ls > 0.0f) {
+            const float w = expf(split_m[base_ml + sk] - m_max);
+            l_sum += ls * w;
+            const float2 ov = *reinterpret_cast<const float2*>(split_o + (base_ml + sk) * 128ULL + d0);
+            acc0 += ov.x * w;
+            acc1 += ov.y * w;
+        }
+    }
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    const float2 gv = *reinterpret_cast<const float2*>(qkv_gate + size_t(t) * Stride + GateOff + qh * 128 + d0);
+    const half2 h2 = __floats2half2_rn(
+        (acc0 * inv_l) * (1.0f / (1.0f + expf(-gv.x))),
+        (acc1 * inv_l) * (1.0f / (1.0f + expf(-gv.y))));
+    store_x_pk_h2<NTILES>(out_xpk, t, qh * 128 + d0, *reinterpret_cast<const uint32_t*>(&h2));
+}
+
 // Stage 2 (Fused): Merge Split-K + Attention Output Sigmoid Gate -> DIRECT ActI8_G64!
 // Each head (128 dims) = 2 warps (block=64, 2 dims/lane = 64 dims/warp = 1 exact quant group!).
 // Zero __syncthreads(), zero shared memory, eliminates d_attn_f16 round-trip & 52 k_quant launches!
@@ -1332,6 +1627,54 @@ static __global__ void k_glimmer_attn_merge_gate_i8_g64(
     const float v1 = (acc1 * inv_l) * (1.0f / (1.0f + expf(-gv.y)));
 
     warp_quant64_store_i8(v0, v1, dst, size_t(t) * Q_dim, size_t(t) * Q_ng, qh * 2 + wid, t, lane);
+}
+
+// Stage 2 (Fused): Merge Split-K + Attention Output Sigmoid Gate -> DIRECT K-tile-packed ActI8_G64!
+// Launch: grid = dim3(H_q, T), block = 64
+template <int TP, int NTILES>
+static __global__ void k_glimmer_attn_merge_gate_i8_kpk(
+    const float* __restrict__ split_o,
+    const float* __restrict__ split_m,
+    const float* __restrict__ split_l,
+    const float* __restrict__ qkv_gate,
+    uint4*       __restrict__ out_qpk,
+    float2*      __restrict__ out_meta,
+    int split_k
+) {
+    constexpr int H_q     = GlimmerConfig::kNHead / TP;
+    constexpr int H_kv    = GlimmerConfig::kNKVHead / TP;
+    constexpr int Q_dim   = H_q * 128;
+    constexpr int KV_dim  = H_kv * 128;
+    constexpr int Stride  = 2 * Q_dim + 2 * KV_dim;
+    constexpr int GateOff = Q_dim + 2 * KV_dim;
+
+    const int qh   = blockIdx.x;
+    const int t    = blockIdx.y;
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int d0   = wid * 64 + lane * 2;
+
+    const size_t base_ml = (size_t(t) * H_q + qh) * size_t(split_k);
+    float m_max = -1e30f;
+    for (int sk = 0; sk < split_k; ++sk) m_max = fmaxf(m_max, split_m[base_ml + sk]);
+
+    float l_sum = 0.0f, acc0 = 0.0f, acc1 = 0.0f;
+    for (int sk = 0; sk < split_k; ++sk) {
+        const float ls = split_l[base_ml + sk];
+        if (ls > 0.0f) {
+            const float w = expf(split_m[base_ml + sk] - m_max);
+            l_sum += ls * w;
+            const float2 ov = *reinterpret_cast<const float2*>(split_o + (base_ml + sk) * 128ULL + d0);
+            acc0 += ov.x * w;
+            acc1 += ov.y * w;
+        }
+    }
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    const float2 gv = *reinterpret_cast<const float2*>(qkv_gate + size_t(t) * Stride + GateOff + qh * 128 + d0);
+    const float v0 = (acc0 * inv_l) * (1.0f / (1.0f + expf(-gv.x)));
+    const float v1 = (acc1 * inv_l) * (1.0f / (1.0f + expf(-gv.y)));
+
+    warp_quant64_store_i8_kpk<NTILES>(v0, v1, out_qpk, out_meta, qh * 2 + wid, t, lane);
 }
 
 // =============================================================================
@@ -3126,6 +3469,282 @@ static __global__ __launch_bounds__(128, 6) void k_mlp_gu_silu_i8_4w_nosk(
     }
 }
 
+// Fused 4-Warp No-SplitK MLP Gate+Up+SiLU reading K-tile-packed x_qpk -> DIRECT K-tile-packed y_qpk!
+// Eliminates 52 quantize_f16_to_i8_g64 launches, 50 MB d_mlp_mid DRAM round-trip, and 8-way X scatter at T=8/16/24!
+template <int NTILES>
+static __global__ __launch_bounds__(128, 4) void k_mlp_gu_silu_i8_4w_nosk_kpk(
+    const MatU4S8_MMA W_gate,
+    const MatU4S8_MMA W_up,
+    const uint4*  __restrict__ x_qpk,
+    const float2* __restrict__ x_meta,
+    uint4*        __restrict__ y_qpk,
+    float2*       __restrict__ y_meta,
+    int T
+) {
+    const int kg_out = blockIdx.x;
+    const int tid    = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int gid    = lane >> 2, tid4 = lane & 3;
+    const int mt     = kg_out * 4 + wid;
+    const int K      = W_gate.cols;
+    const int n_kg64 = K >> 6;
+    const uint4* wg_base = W_gate.w_u4 + size_t(mt) * size_t(n_kg64) * 32ULL;
+    const half2* sg_base = reinterpret_cast<const half2*>(W_gate.scales) + size_t(mt) * size_t(n_kg64) * 8ULL;
+    const uint4* wu_base = W_up.w_u4   + size_t(mt) * size_t(n_kg64) * 32ULL;
+    const half2* su_base = reinterpret_cast<const half2*>(W_up.scales)   + size_t(mt) * size_t(n_kg64) * 8ULL;
+
+    float g0[NTILES], g1[NTILES], g2[NTILES], g3[NTILES];
+    float u0[NTILES], u1[NTILES], u2[NTILES], u3[NTILES];
+    #pragma unroll
+    for (int ni = 0; ni < NTILES; ++ni) {
+        g0[ni] = g1[ni] = g2[ni] = g3[ni] = 0.0f;
+        u0[ni] = u1[ni] = u2[ni] = u3[ni] = 0.0f;
+    }
+
+    for (int kg = 0; kg < n_kg64; ++kg) {
+        const uint4 wg4 = __ldcs(wg_base + size_t(kg) * 32ULL + lane);
+        const uint4 wu4 = __ldcs(wu_base + size_t(kg) * 32ULL + lane);
+        const float2 sg = __half22float2(__ldg(sg_base + size_t(kg) * 8ULL + gid));
+        const float2 su = __half22float2(__ldg(su_base + size_t(kg) * 8ULL + gid));
+
+        const uint32_t ga0_0 = wg4.x & 0x0F0F0F0Fu, ga1_0 = (wg4.x >> 4) & 0x0F0F0F0Fu;
+        const uint32_t ga2_0 = wg4.y & 0x0F0F0F0Fu, ga3_0 = (wg4.y >> 4) & 0x0F0F0F0Fu;
+        const uint32_t ga0_1 = wg4.z & 0x0F0F0F0Fu, ga1_1 = (wg4.z >> 4) & 0x0F0F0F0Fu;
+        const uint32_t ga2_1 = wg4.w & 0x0F0F0F0Fu, ga3_1 = (wg4.w >> 4) & 0x0F0F0F0Fu;
+
+        const uint32_t ua0_0 = wu4.x & 0x0F0F0F0Fu, ua1_0 = (wu4.x >> 4) & 0x0F0F0F0Fu;
+        const uint32_t ua2_0 = wu4.y & 0x0F0F0F0Fu, ua3_0 = (wu4.y >> 4) & 0x0F0F0F0Fu;
+        const uint32_t ua0_1 = wu4.z & 0x0F0F0F0Fu, ua1_1 = (wu4.z >> 4) & 0x0F0F0F0Fu;
+        const uint32_t ua2_1 = wu4.w & 0x0F0F0F0Fu, ua3_1 = (wu4.w >> 4) & 0x0F0F0F0Fu;
+
+        const uint4*  xpk_kg = x_qpk  + size_t(kg) * size_t(NTILES) * 32ULL + lane;
+        const float2* xm_kg  = x_meta + size_t(kg) * ActI8_G64::kMetaMaxT;
+
+        #pragma unroll
+        for (int ni = 0; ni < NTILES; ++ni) {
+            const uint4  xb  = __ldg(xpk_kg + size_t(ni) * 32ULL);
+            const float4 m01 = __ldg(reinterpret_cast<const float4*>(xm_kg + ni * 8 + tid4 * 2));
+            const float xs0 = m01.x, b80 = m01.y, xs1 = m01.z, b81 = m01.w;
+
+            int32_t c0, c1, c2, c3;
+            mma_m16n8k32_u8s8_zero(c0, c1, c2, c3, ga0_0, ga1_0, ga2_0, ga3_0, xb.x, xb.y);
+            mma_m16n8k32_u8s8_acc (c0, c1, c2, c3, ga0_1, ga1_1, ga2_1, ga3_1, xb.z, xb.w);
+            g0[ni] = fmaf(float(c0) - b80, sg.x * xs0, g0[ni]);
+            g1[ni] = fmaf(float(c1) - b81, sg.x * xs1, g1[ni]);
+            g2[ni] = fmaf(float(c2) - b80, sg.y * xs0, g2[ni]);
+            g3[ni] = fmaf(float(c3) - b81, sg.y * xs1, g3[ni]);
+
+            mma_m16n8k32_u8s8_zero(c0, c1, c2, c3, ua0_0, ua1_0, ua2_0, ua3_0, xb.x, xb.y);
+            mma_m16n8k32_u8s8_acc (c0, c1, c2, c3, ua0_1, ua1_1, ua2_1, ua3_1, xb.z, xb.w);
+            u0[ni] = fmaf(float(c0) - b80, su.x * xs0, u0[ni]);
+            u1[ni] = fmaf(float(c1) - b81, su.x * xs1, u1[ni]);
+            u2[ni] = fmaf(float(c2) - b80, su.y * xs0, u2[ni]);
+            u3[ni] = fmaf(float(c3) - b81, su.y * xs1, u3[ni]);
+        }
+    }
+
+    __shared__ float s_y[NTILES * 8][64];
+    const float so_g = W_gate.s_out, so_u = W_up.s_out;
+    auto silu_mul = [](float g, float u) -> float { return (g / (1.0f + expf(-g))) * u; };
+    const int r_lo = wid * 16 + gid, r_hi = r_lo + 8;
+    #pragma unroll
+    for (int ni = 0; ni < NTILES; ++ni) {
+        const int c0 = ni * 8 + tid4 * 2;
+        s_y[c0    ][r_lo] = silu_mul(g0[ni] * so_g, u0[ni] * so_u);
+        s_y[c0 + 1][r_lo] = silu_mul(g1[ni] * so_g, u1[ni] * so_u);
+        s_y[c0    ][r_hi] = silu_mul(g2[ni] * so_g, u2[ni] * so_u);
+        s_y[c0 + 1][r_hi] = silu_mul(g3[ni] * so_g, u3[ni] * so_u);
+    }
+    __syncthreads();
+
+    __shared__ int8_t s_q[NTILES * 8][64];
+    for (int t = wid; t < NTILES * 8; t += 4) {
+        if (t < T) {
+            const float v0 = __half2float(__float2half(s_y[t][lane * 2 + 0]));
+            const float v1 = __half2float(__float2half(s_y[t][lane * 2 + 1]));
+            float amax = fmaxf(fabsf(v0), fabsf(v1));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+            const float sc  = amax * (1.0f / 127.0f);
+            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            int q0 = max(-127, min(127, __float2int_rn(v0 * inv)));
+            int q1 = max(-127, min(127, __float2int_rn(v1 * inv)));
+            s_q[t][lane * 2 + 0] = int8_t(q0);
+            s_q[t][lane * 2 + 1] = int8_t(q1);
+            int sum = q0 + q1;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, off);
+            if (lane == 0) {
+                y_meta[size_t(kg_out) * ActI8_G64::kMetaMaxT + size_t(t)] =
+                    make_float2(__half2float(__float2half(sc)), float(sum * 8));
+            }
+        } else {
+            s_q[t][lane * 2 + 0] = 0;
+            s_q[t][lane * 2 + 1] = 0;
+            if (lane == 0) {
+                y_meta[size_t(kg_out) * ActI8_G64::kMetaMaxT + size_t(t)] = make_float2(0.0f, 0.0f);
+            }
+        }
+    }
+    __syncthreads();
+    if (wid < NTILES) {
+        const int tok = wid * 8 + gid;
+        const int8_t* sq = s_q[tok] + tid4 * 4;
+        uint4 pk;
+        pk.x = *reinterpret_cast<const uint32_t*>(sq + 0);
+        pk.y = *reinterpret_cast<const uint32_t*>(sq + 16);
+        pk.z = *reinterpret_cast<const uint32_t*>(sq + 32);
+        pk.w = *reinterpret_cast<const uint32_t*>(sq + 48);
+        y_qpk[(size_t(kg_out) * size_t(NTILES) + size_t(wid)) * 32ULL + lane] = pk;
+    }
+}
+
+// Fused 4-Warp 3-Bit MSE MLP Gate+Up+SiLU -> Direct K-tile-packed ActI8_G64 (ZERO d_mlp_mid DRAM traffic!)
+template <int NTILES>
+static __global__ __launch_bounds__(128, 4) void k_mlp_gu_silu_u3_4w_nosk_kpk(
+    const MatU3S8_MMA W_gate,
+    const MatU3S8_MMA W_up,
+    const uint4*  __restrict__ x_qpk,
+    const float2* __restrict__ x_meta,
+    uint4*        __restrict__ y_qpk,
+    float2*       __restrict__ y_meta,
+    int T
+) {
+    const int kg_out  = blockIdx.x;
+    const int tid     = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int gid     = lane >> 2, tid4 = lane & 3;
+    const int mt      = kg_out * 4 + wid;
+    const int K       = W_gate.cols;
+    const int n_kg64  = K >> 6;
+    const int n_kg128 = K >> 7;
+    const uint4* glo_b = W_gate.w_lo2 + size_t(mt) * size_t(n_kg128) * 32ULL;
+    const uint2* ghi_b = W_gate.w_hi1 + size_t(mt) * size_t(n_kg128) * 32ULL;
+    const half2* sg_b  = reinterpret_cast<const half2*>(W_gate.scales) + size_t(mt) * size_t(n_kg64) * 8ULL;
+    const uint4* ulo_b = W_up.w_lo2   + size_t(mt) * size_t(n_kg128) * 32ULL;
+    const uint2* uhi_b = W_up.w_hi1   + size_t(mt) * size_t(n_kg128) * 32ULL;
+    const half2* su_b  = reinterpret_cast<const half2*>(W_up.scales)   + size_t(mt) * size_t(n_kg64) * 8ULL;
+
+    float g0[NTILES], g1[NTILES], g2[NTILES], g3[NTILES];
+    float u0[NTILES], u1[NTILES], u2[NTILES], u3[NTILES];
+    #pragma unroll
+    for (int ni = 0; ni < NTILES; ++ni) {
+        g0[ni] = g1[ni] = g2[ni] = g3[ni] = 0.0f;
+        u0[ni] = u1[ni] = u2[ni] = u3[ni] = 0.0f;
+    }
+
+    for (int k2 = 0; k2 < n_kg128; ++k2) {
+        const uint4 glo = __ldcs(glo_b + size_t(k2) * 32ULL + lane);
+        const uint2 ghi = __ldcs(ghi_b + size_t(k2) * 32ULL + lane);
+        const uint4 ulo = __ldcs(ulo_b + size_t(k2) * 32ULL + lane);
+        const uint2 uhi = __ldcs(uhi_b + size_t(k2) * 32ULL + lane);
+
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int kg = k2 * 2 + sub;
+            const uint32_t glx = (sub == 0) ? glo.x : glo.z, gly = (sub == 0) ? glo.y : glo.w, ghz = (sub == 0) ? ghi.x : ghi.y;
+            const uint32_t ulx = (sub == 0) ? ulo.x : ulo.z, uly = (sub == 0) ? ulo.y : ulo.w, uhz = (sub == 0) ? uhi.x : uhi.y;
+            const uint32_t ga0_0 = ((glx >> 0) & 0x03030303u) | ((ghz << 2) & 0x04040404u);
+            const uint32_t ga1_0 = ((glx >> 2) & 0x03030303u) | ((ghz << 1) & 0x04040404u);
+            const uint32_t ga2_0 = ((glx >> 4) & 0x03030303u) | ((ghz >> 0) & 0x04040404u);
+            const uint32_t ga3_0 = ((glx >> 6) & 0x03030303u) | ((ghz >> 1) & 0x04040404u);
+            const uint32_t ga0_1 = ((gly >> 0) & 0x03030303u) | ((ghz >> 2) & 0x04040404u);
+            const uint32_t ga1_1 = ((gly >> 2) & 0x03030303u) | ((ghz >> 3) & 0x04040404u);
+            const uint32_t ga2_1 = ((gly >> 4) & 0x03030303u) | ((ghz >> 4) & 0x04040404u);
+            const uint32_t ga3_1 = ((gly >> 6) & 0x03030303u) | ((ghz >> 5) & 0x04040404u);
+
+            const uint32_t ua0_0 = ((ulx >> 0) & 0x03030303u) | ((uhz << 2) & 0x04040404u);
+            const uint32_t ua1_0 = ((ulx >> 2) & 0x03030303u) | ((uhz << 1) & 0x04040404u);
+            const uint32_t ua2_0 = ((ulx >> 4) & 0x03030303u) | ((uhz >> 0) & 0x04040404u);
+            const uint32_t ua3_0 = ((ulx >> 6) & 0x03030303u) | ((uhz >> 1) & 0x04040404u);
+            const uint32_t ua0_1 = ((uly >> 0) & 0x03030303u) | ((uhz >> 2) & 0x04040404u);
+            const uint32_t ua1_1 = ((uly >> 2) & 0x03030303u) | ((uhz >> 3) & 0x04040404u);
+            const uint32_t ua2_1 = ((uly >> 4) & 0x03030303u) | ((uhz >> 4) & 0x04040404u);
+            const uint32_t ua3_1 = ((uly >> 6) & 0x03030303u) | ((uhz >> 5) & 0x04040404u);
+
+            const float2 sg = __half22float2(__ldg(sg_b + size_t(kg) * 8ULL + gid));
+            const float2 su = __half22float2(__ldg(su_b + size_t(kg) * 8ULL + gid));
+            const uint4*  xpk_kg = x_qpk  + size_t(kg) * size_t(NTILES) * 32ULL + lane;
+            const float2* xm_kg  = x_meta + size_t(kg) * ActI8_G64::kMetaMaxT;
+
+            #pragma unroll
+            for (int ni = 0; ni < NTILES; ++ni) {
+                const uint4  xb  = __ldg(xpk_kg + size_t(ni) * 32ULL);
+                const float4 m01 = __ldg(reinterpret_cast<const float4*>(xm_kg + ni * 8 + tid4 * 2));
+                const float xs0 = m01.x, b35_0 = m01.y * 0.4375f;
+                const float xs1 = m01.z, b35_1 = m01.w * 0.4375f;
+                int32_t c0, c1, c2, c3;
+                mma_m16n8k32_u8s8_zero(c0, c1, c2, c3, ga0_0, ga1_0, ga2_0, ga3_0, xb.x, xb.y);
+                mma_m16n8k32_u8s8_acc (c0, c1, c2, c3, ga0_1, ga1_1, ga2_1, ga3_1, xb.z, xb.w);
+                g0[ni] = fmaf(float(c0) - b35_0, sg.x * xs0, g0[ni]);
+                g1[ni] = fmaf(float(c1) - b35_1, sg.x * xs1, g1[ni]);
+                g2[ni] = fmaf(float(c2) - b35_0, sg.y * xs0, g2[ni]);
+                g3[ni] = fmaf(float(c3) - b35_1, sg.y * xs1, g3[ni]);
+
+                mma_m16n8k32_u8s8_zero(c0, c1, c2, c3, ua0_0, ua1_0, ua2_0, ua3_0, xb.x, xb.y);
+                mma_m16n8k32_u8s8_acc (c0, c1, c2, c3, ua0_1, ua1_1, ua2_1, ua3_1, xb.z, xb.w);
+                u0[ni] = fmaf(float(c0) - b35_0, su.x * xs0, u0[ni]);
+                u1[ni] = fmaf(float(c1) - b35_1, su.x * xs1, u1[ni]);
+                u2[ni] = fmaf(float(c2) - b35_0, su.y * xs0, u2[ni]);
+                u3[ni] = fmaf(float(c3) - b35_1, su.y * xs1, u3[ni]);
+            }
+        }
+    }
+
+    __shared__ float s_y[NTILES * 8][64];
+    const float so_g = W_gate.s_out, so_u = W_up.s_out;
+    auto silu_mul = [](float g, float u) -> float { return (g / (1.0f + expf(-g))) * u; };
+    const int r_lo = wid * 16 + gid, r_hi = r_lo + 8;
+    #pragma unroll
+    for (int ni = 0; ni < NTILES; ++ni) {
+        const int c0 = ni * 8 + tid4 * 2;
+        s_y[c0    ][r_lo] = silu_mul(g0[ni] * so_g, u0[ni] * so_u);
+        s_y[c0 + 1][r_lo] = silu_mul(g1[ni] * so_g, u1[ni] * so_u);
+        s_y[c0    ][r_hi] = silu_mul(g2[ni] * so_g, u2[ni] * so_u);
+        s_y[c0 + 1][r_hi] = silu_mul(g3[ni] * so_g, u3[ni] * so_u);
+    }
+    __syncthreads();
+
+    __shared__ int8_t s_q[NTILES * 8][64];
+    for (int t = wid; t < NTILES * 8; t += 4) {
+        if (t < T) {
+            const float v0 = __half2float(__float2half(s_y[t][lane * 2 + 0]));
+            const float v1 = __half2float(__float2half(s_y[t][lane * 2 + 1]));
+            float amax = fmaxf(fabsf(v0), fabsf(v1));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+            const float sc  = amax * (1.0f / 127.0f);
+            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            int q0 = max(-127, min(127, __float2int_rn(v0 * inv)));
+            int q1 = max(-127, min(127, __float2int_rn(v1 * inv)));
+            s_q[t][lane * 2 + 0] = int8_t(q0);
+            s_q[t][lane * 2 + 1] = int8_t(q1);
+            int sum = q0 + q1;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, off);
+            if (lane == 0) {
+                y_meta[size_t(kg_out) * ActI8_G64::kMetaMaxT + size_t(t)] =
+                    make_float2(__half2float(__float2half(sc)), float(sum * 8));
+            }
+        } else {
+            s_q[t][lane * 2 + 0] = 0;
+            s_q[t][lane * 2 + 1] = 0;
+            if (lane == 0) {
+                y_meta[size_t(kg_out) * ActI8_G64::kMetaMaxT + size_t(t)] = make_float2(0.0f, 0.0f);
+            }
+        }
+    }
+    __syncthreads();
+    if (wid < NTILES) {
+        const int tok = wid * 8 + gid;
+        const int8_t* sq = s_q[tok] + tid4 * 4;
+        uint4 pk;
+        pk.x = *reinterpret_cast<const uint32_t*>(sq + 0);
+        pk.y = *reinterpret_cast<const uint32_t*>(sq + 16);
+        pk.z = *reinterpret_cast<const uint32_t*>(sq + 32);
+        pk.w = *reinterpret_cast<const uint32_t*>(sq + 48);
+        y_qpk[(size_t(kg_out) * size_t(NTILES) + size_t(wid)) * 32ULL + lane] = pk;
+    }
+}
+
 inline void launch_mlp_gate_up_silu_to_i8_g64(
     const MatU4S8_MMA& W_gate,
     const MatU4S8_MMA& W_up,
@@ -3629,16 +4248,18 @@ static constexpr int kVocabStatChunks = 64;
 static constexpr int kVocabChunkTopK  = 8;   // 64 * 8 = 512 candidates into stage 2
 static constexpr int kVocabFinalTopK  = 128; // top-128 per shard (256 merged across TP=2!)
 
-// Stage 1: grid = dim3(64, T), block = 256
+// Stage 1 (Single-Pass Online Softmax + Warp-Reduced Top-8): grid = dim3(64, T), block = 256
+// Reads logits from DRAM ONCE (halving DRAM traffic) and uses 9x fewer barriers!
 static __global__ void k_glimmer_vocab_stats_topk_s1(
     const float* __restrict__ logits, // [T, V_local]
     int V_local, int row_off,
-    float inv_t,
+    const GlimmerBatchPacket* __restrict__ pkt,
     float*   __restrict__ blk_max,    // [T, 64]
     float*   __restrict__ blk_sum,    // [T, 64]
     float*   __restrict__ blk_v,      // [T, 64 * 8]
     int32_t* __restrict__ blk_i       // [T, 64 * 8]
 ) {
+    const float inv_t = pkt->inv_t;
     const int chunk = blockIdx.x;
     const int t     = blockIdx.y;
     const int tid   = threadIdx.x;
@@ -3650,14 +4271,22 @@ static __global__ void k_glimmer_vocab_stats_topk_s1(
     const int lo = chunk * per_chunk;
     const int hi = min(V_local, lo + per_chunk);
 
-    // 1. Per-thread top-8 + chunk max
+    // 1. Single-pass online softmax (m_loc, s_loc) + per-thread top-8
     float   tv[kVocabChunkTopK];
     int32_t ti[kVocabChunkTopK];
     #pragma unroll
     for (int k = 0; k < kVocabChunkTopK; ++k) { tv[k] = -1e30f; ti[k] = -1; }
 
+    float m_loc = -1e30f;
+    float s_loc = 0.0f;
     for (int i = lo + tid; i < hi; i += 256) {
-        float v = lt[i];
+        const float v = lt[i];
+        if (v > m_loc) {
+            s_loc = (m_loc > -1e29f) ? (s_loc * expf((m_loc - v) * inv_t) + 1.0f) : 1.0f;
+            m_loc = v;
+        } else {
+            s_loc += expf((v - m_loc) * inv_t);
+        }
         if (v > tv[kVocabChunkTopK - 1]) {
             tv[kVocabChunkTopK - 1] = v;
             ti[kVocabChunkTopK - 1] = row_off + i;
@@ -3671,69 +4300,85 @@ static __global__ void k_glimmer_vocab_stats_topk_s1(
         }
     }
 
-    float tmax = tv[0];
-    tmax = q4::warp_max_broadcast(tmax);
+    // Warp-level online softmax reduction
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float om = __shfl_xor_sync(0xFFFFFFFFu, m_loc, off);
+        const float os = __shfl_xor_sync(0xFFFFFFFFu, s_loc, off);
+        if (om > -1e29f) {
+            if (m_loc <= -1e29f) {
+                m_loc = om; s_loc = os;
+            } else {
+                const float mn = fmaxf(m_loc, om);
+                s_loc = s_loc * expf((m_loc - mn) * inv_t) + os * expf((om - mn) * inv_t);
+                m_loc = mn;
+            }
+        }
+    }
     __shared__ float sm_m[8];
-    if (lane == 0) sm_m[wid] = tmax;
-    __syncthreads();
-    __shared__ float cmax;
-    if (tid == 0) {
-        float m = sm_m[0];
-        #pragma unroll
-        for (int w = 1; w < 8; ++w) m = fmaxf(m, sm_m[w]);
-        cmax = m;
-        blk_max[t * kVocabStatChunks + chunk] = m;
-    }
-    __syncthreads();
-    const float m_ref = cmax;
-
-    // 2. Exact sum_exp((v - m_ref) * inv_t) over this chunk
-    float lsum = 0.0f;
-    for (int i = lo + tid; i < hi; i += 256) {
-        lsum += expf((lt[i] - m_ref) * inv_t);
-    }
-    lsum = q4::warp_sum(lsum);
-    if (lane == 0) sm_m[wid] = lsum;
+    __shared__ float sm_s[8];
+    if (lane == 0) { sm_m[wid] = m_loc; sm_s[wid] = s_loc; }
     __syncthreads();
     if (tid == 0) {
-        float tot = 0.0f;
+        float gm = -1e30f, gs = 0.0f;
         #pragma unroll
-        for (int w = 0; w < 8; ++w) tot += sm_m[w];
-        blk_sum[t * kVocabStatChunks + chunk] = tot;
+        for (int w = 0; w < 8; ++w) {
+            const float wm = sm_m[w], ws = sm_s[w];
+            if (wm > -1e29f) {
+                if (gm <= -1e29f) { gm = wm; gs = ws; }
+                else {
+                    const float mn = fmaxf(gm, wm);
+                    gs = gs * expf((gm - mn) * inv_t) + ws * expf((wm - mn) * inv_t);
+                    gm = mn;
+                }
+            }
+        }
+        blk_max[t * kVocabStatChunks + chunk] = gm;
+        blk_sum[t * kVocabStatChunks + chunk] = gs;
     }
 
-    // 3. Extract chunk's top-8 across 256 threads
-    __shared__ float   scv[256];
-    __shared__ int32_t sci[256];
-    __shared__ int     sidx[256];
+    // 2. Fast warp-reduced top-8 extraction across 8 warps (only 2 syncs/k -> 16 syncs total vs 72!)
+    __shared__ float   sm_v[8];
+    __shared__ int32_t sm_i[8];
+    __shared__ int     sm_t[8];
+    __shared__ int     s_win;
     int cur = 0;
     for (int out_k = 0; out_k < kVocabChunkTopK; ++out_k) {
-        scv[tid] = (cur < kVocabChunkTopK) ? tv[cur] : -1e30f;
-        sci[tid] = (cur < kVocabChunkTopK) ? ti[cur] : -1;
-        sidx[tid] = tid;
-        __syncthreads();
-        for (int s = 128; s > 0; s >>= 1) {
-            if (tid < s) {
-                int a = sidx[tid], b = sidx[tid + s];
-                if (scv[b] > scv[a] || (scv[b] == scv[a] && sci[b] < sci[a])) sidx[tid] = b;
-            }
-            __syncthreads();
+        float   wv = (cur < kVocabChunkTopK) ? tv[cur] : -1e30f;
+        int32_t wi = (cur < kVocabChunkTopK) ? ti[cur] : -1;
+        int     wt = tid;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float   ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
+            const int     ot = __shfl_xor_sync(0xFFFFFFFFu, wt, off);
+            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; wt = ot; }
         }
-        int w = sidx[0];
+        if (lane == 0) { sm_v[wid] = wv; sm_i[wid] = wi; sm_t[wid] = wt; }
+        __syncthreads();
         if (tid == 0) {
-            blk_v[(t * kVocabStatChunks + chunk) * kVocabChunkTopK + out_k] = scv[w];
-            blk_i[(t * kVocabStatChunks + chunk) * kVocabChunkTopK + out_k] = sci[w];
+            float bv = sm_v[0]; int32_t bi = sm_i[0]; int bt = sm_t[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (sm_v[w] > bv || (sm_v[w] == bv && sm_i[w] < bi)) {
+                    bv = sm_v[w]; bi = sm_i[w]; bt = sm_t[w];
+                }
+            }
+            blk_v[(t * kVocabStatChunks + chunk) * kVocabChunkTopK + out_k] = bv;
+            blk_i[(t * kVocabStatChunks + chunk) * kVocabChunkTopK + out_k] = bi;
+            s_win = bt;
         }
-        if (tid == w) cur++;
         __syncthreads();
+        if (tid == s_win) cur++;
     }
 }
 
-// Stage 2: grid = T, block = 256 -> exact shard_max, exact shard_sum_exp, top-128, + optional draft logit
+// Stage 2 (Bitonic-Sort Top-128): grid = T, block = 256 -> exact shard_max, exact shard_sum_exp, top-128
+// 45 syncs via in-place 512-element bitonic sort vs 1,152 syncs previously!
 static __global__ void k_glimmer_vocab_stats_topk_s2(
     const float*   __restrict__ logits,    // [T, V_local] (only for draft_id lookup!)
     int V_local, int row_off,
-    float inv_t,
+    const GlimmerBatchPacket* __restrict__ pkt,
     const int32_t* __restrict__ draft_ids, // [T] or nullptr
     const float*   __restrict__ blk_max,   // [T, 64]
     const float*   __restrict__ blk_sum,   // [T, 64]
@@ -3745,6 +4390,8 @@ static __global__ void k_glimmer_vocab_stats_topk_s2(
     float*         __restrict__ out_v,     // [T, 128]
     int32_t*       __restrict__ out_i      // [T, 128]
 ) {
+    const float inv_t = pkt->inv_t;
+    const bool use_dids = (draft_ids != nullptr && pkt->has_draft_ids != 0);
     const int t   = blockIdx.x;
     const int tid = threadIdx.x;
 
@@ -3755,7 +4402,15 @@ static __global__ void k_glimmer_vocab_stats_topk_s2(
         sm_m[tid] = blk_max[t * 64 + tid];
         sm_s[tid] = blk_sum[t * 64 + tid];
     }
+    // Load 512 candidates into shared memory in parallel
+    __shared__ float   sv[512];
+    __shared__ int32_t si[512];
+    sv[tid]       = blk_v[t * 512 + tid];
+    si[tid]       = blk_i[t * 512 + tid];
+    sv[tid + 256] = blk_v[t * 512 + tid + 256];
+    si[tid + 256] = blk_i[t * 512 + tid + 256];
     __syncthreads();
+
     if (tid == 0) {
         float gmax = sm_m[0];
         for (int c = 1; c < 64; ++c) gmax = fmaxf(gmax, sm_m[c]);
@@ -3764,7 +4419,7 @@ static __global__ void k_glimmer_vocab_stats_topk_s2(
         out_max[t] = gmax;
         out_sum[t] = gsum;
         float dl = -1e30f;
-        if (draft_ids) {
+        if (use_dids) {
             int32_t did = draft_ids[t];
             if (did >= row_off && did < row_off + V_local) {
                 dl = logits[size_t(t) * size_t(V_local) + size_t(did - row_off)];
@@ -3773,34 +4428,27 @@ static __global__ void k_glimmer_vocab_stats_topk_s2(
         out_draft_l[t] = dl;
     }
 
-    // 2. Extract top-128 from 512 candidates
-    __shared__ float   sv[512];
-    __shared__ int32_t si[512];
-    __shared__ int     sidx[256];
-    sv[tid]       = blk_v[t * 512 + tid];
-    si[tid]       = blk_i[t * 512 + tid];
-    sv[tid + 256] = blk_v[t * 512 + tid + 256];
-    si[tid + 256] = blk_i[t * 512 + tid + 256];
-    __syncthreads();
-
-    for (int k = 0; k < kVocabFinalTopK; ++k) {
-        int a = tid, b = tid + 256;
-        sidx[tid] = (sv[b] > sv[a] || (sv[b] == sv[a] && si[b] < si[a])) ? b : a;
-        __syncthreads();
-        for (int s = 128; s > 0; s >>= 1) {
-            if (tid < s) {
-                int ia = sidx[tid], ib = sidx[tid + s];
-                if (sv[ib] > sv[ia] || (sv[ib] == sv[ia] && si[ib] < si[ia])) sidx[tid] = ib;
+    // 2. Full 512-element descending bitonic sort (tie-break smaller token ID first)
+    for (int k = 2; k <= 512; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int low_mask = j - 1;
+            const int ix = ((tid & ~low_mask) << 1) | (tid & low_mask);
+            const int iy = ix | j;
+            const float   va = sv[ix], vb = sv[iy];
+            const int32_t ia = si[ix], ib = si[iy];
+            const bool desc = ((ix & k) == 0);
+            const bool a_better = (va > vb) || (va == vb && ia < ib);
+            if (desc ? (!a_better) : a_better) {
+                sv[ix] = vb; si[ix] = ib;
+                sv[iy] = va; si[iy] = ia;
             }
             __syncthreads();
         }
-        if (tid == 0) {
-            int w = sidx[0];
-            out_v[t * kVocabFinalTopK + k] = sv[w];
-            out_i[t * kVocabFinalTopK + k] = si[w];
-            sv[w] = -1e30f;
-        }
-        __syncthreads();
+    }
+
+    if (tid < kVocabFinalTopK) {
+        out_v[t * kVocabFinalTopK + tid] = sv[tid];
+        out_i[t * kVocabFinalTopK + tid] = si[tid];
     }
 }
 

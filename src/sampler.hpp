@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <vector>
 
 namespace q4 {
@@ -158,7 +159,8 @@ public:
         const SamplingParams& sp,
         FastRng& rng,
         const DraftDist* draft_dists = nullptr,       // [T - 1] optional full proposal q_i
-        int block_verify_mode = -1                    // -1 => env SILEX_BLOCK_VERIFY (default 0)
+        int block_verify_mode = -1,                   // -1 => env SILEX_BLOCK_VERIFY (default 0)
+        const std::function<void(int)>& ensure_node = nullptr
     ) {
         VerifyDecision dec;
         dec.accepted_tokens.reserve(T);
@@ -263,6 +265,7 @@ public:
 
             // 1. Forward pass: compute warped target distributions & capped joint likelihood ratios rho[1..gamma]
             for (int i = 0; i < gamma; ++i) {
+                if (ensure_node) ensure_node(i);
                 const int32_t x = draft_tokens[i];
                 const DraftDist* qd = (draft_dists[i].n > 0) ? &draft_dists[i] : nullptr;
                 const float q_x = (qd != nullptr) ? qd->prob_of(x)
@@ -282,6 +285,7 @@ public:
             if (rho[gamma] > 0.0 && double(rng.uniform()) < rho[gamma]) {
                 for (int i = 0; i < gamma; ++i) dec.accepted_tokens.push_back(draft_tokens[i]);
                 dec.n_draft_accepted = gamma;
+                if (ensure_node) ensure_node(gamma);
                 float dummy = 0.0f;
                 build_warped_probs(pos_dists[gamma], all_probs[gamma], -1, dummy);
                 dec.accepted_tokens.push_back(
@@ -332,6 +336,7 @@ public:
         // Classic token-by-token Leviathan/Chen verification (also used for T == 1 and T == 2)
         std::vector<std::pair<int32_t, float>> probs;
         for (int i = 0; i < T - 1; ++i) {
+            if (ensure_node) ensure_node(i);
             int32_t x = draft_tokens[i];
             const DraftDist* qd = (draft_dists != nullptr && draft_dists[i].n > 0) ? &draft_dists[i] : nullptr;
             float q_x = (qd != nullptr) ? qd->prob_of(x)
@@ -353,6 +358,7 @@ public:
         }
 
         // All T-1 draft tokens accepted -> sample bonus token from position T-1!
+        if (ensure_node) ensure_node(T - 1);
         float dummy = 0.0f;
         build_warped_probs(pos_dists[T - 1], probs, -1, dummy);
         dec.accepted_tokens.push_back(sample_from_scaled_probs(probs, 1.0, nullptr, -1, 0.0f));
@@ -382,7 +388,8 @@ public:
         const DraftDist* node_q,                      // [T] (node_q[i] = proposal q^{(j)} used to draw tok[i])
         int T,
         const SamplingParams& sp,
-        FastRng& rng
+        FastRng& rng,
+        const std::function<void(int)>& ensure_node = nullptr
     ) {
         TreeVerifyDecision dec;
         if (T <= 0) return dec;
@@ -436,9 +443,12 @@ public:
         int cur = 0;
         dec.win_nodes.push_back(0);
         while (true) {
+            if (ensure_node) ensure_node(cur);
             build_warped_double(pos_dists[size_t(cur)], p_res);
+
             int accepted_child = -1;
-            for (int child : children[size_t(cur)]) {
+            for (size_t ci = 0; ci < children[size_t(cur)].size(); ++ci) {
+                const int child = children[size_t(cur)][ci];
                 const int32_t x = tok[child];
                 const DraftDist& qd = node_q[child];
                 const double q_x = (qd.n > 0) ? double(qd.prob_of(x)) : 1.0;

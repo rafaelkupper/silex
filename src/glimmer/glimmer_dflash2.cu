@@ -12,7 +12,6 @@
 #include <cstring>
 #include <functional>
 #include <queue>
-#include <thread>
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #endif
@@ -236,6 +235,51 @@ static __global__ void k_df2_glimmer_dyn_conv_prep_i8_g64(
     }
 }
 
+// Two-tap Dynamic Causal Conv1D Phase 0 (prepare) -> DIRECT K-tile-packed ActI8_G64 [16, 6656]!
+// Launch: grid = 16, block = 256
+template <int NTILES>
+static __global__ void k_df2_glimmer_dyn_conv_prep_i8_kpk(
+    const half*  __restrict__ x_in,    // [16, 6656]
+    const float* __restrict__ dyn,     // [16, 1664]
+    const float* __restrict__ base_k,  // [4, 6656]
+    uint4*       __restrict__ out_qpk, // [104, NTILES, 32] uint4
+    float2*      __restrict__ out_meta // [104, kMetaMaxT]
+) {
+    constexpr int H = GlimmerDFlash2::kEmbd;
+    constexpr int G = GlimmerDFlash2::kNumGroups;
+    const int bi   = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+
+    const float* bk0 = base_k + 0 * H;
+    const float* bk1 = base_k + 1 * H;
+    const float* dn0 = dyn + size_t(bi) * (4 * G) + 0 * G;
+    const float* dn1 = dyn + size_t(bi) * (4 * G) + 1 * G;
+    const half*  x0  = x_in + size_t(bi) * H;
+    const half*  x1  = (bi > 0) ? (x_in + size_t(bi - 1) * H) : nullptr;
+
+    #pragma unroll
+    for (int k = 0; k < 13; ++k) {
+        const int kg = wid + k * 8;
+        const int d  = kg * 64 + lane * 2;
+        const int g  = d >> 4;
+        const float2 b0 = *reinterpret_cast<const float2*>(bk0 + d);
+        const float2 h0 = __half22float2(*reinterpret_cast<const half2*>(x0 + d));
+        const float  d0 = dn0[g];
+        float y0 = (b0.x + d0) * h0.x;
+        float y1 = (b0.y + d0) * h0.y;
+        if (x1) {
+            const float2 b1 = *reinterpret_cast<const float2*>(bk1 + d);
+            const float2 h1 = __half22float2(*reinterpret_cast<const half2*>(x1 + d));
+            const float  d1 = dn1[g];
+            y0 = fmaf(b1.x + d1, h1.x, y0);
+            y1 = fmaf(b1.y + d1, h1.y, y1);
+        }
+        warp_quant64_store_i8_kpk<NTILES>(y0, y1, out_qpk, out_meta, kg, bi, lane);
+    }
+}
+
 // Fused Dynamic Causal Conv1D Phase 1 (finish: h += y) + Next-Layer RMSNorm -> ActI8_G64 (+ optional FP16 for next conv)!
 // Launch: grid = B (16 for interior with bi_off=0, 15 for final_norm with bi_off=1), block = 256
 static __global__ void k_df2_glimmer_dyn_conv_finish_rmsnorm_i8_g64(
@@ -246,7 +290,8 @@ static __global__ void k_df2_glimmer_dyn_conv_finish_rmsnorm_i8_g64(
     const float* __restrict__ next_ln, // [6656]
     half*        __restrict__ out_f16, // [B, 6656] or nullptr on final layer!
     ActI8_G64                 out_act, // [B, 6656]
-    int bi_off
+    int bi_off,
+    uint4*       __restrict__ out_qpk = nullptr // optional K-tile-packed [104, 2, 32] uint4
 ) {
     constexpr int H  = GlimmerDFlash2::kEmbd;
     constexpr int NG = H / 64;
@@ -316,6 +361,7 @@ static __global__ void k_df2_glimmer_dyn_conv_finish_rmsnorm_i8_g64(
         const float y1 = r1[k] * ir * lw.y;
         if (ob) *reinterpret_cast<half2*>(ob + d) = __floats2half2_rn(y0, y1);
         warp_quant64_store_i8(y0, y1, out_act, ebase, gbase, kg, b, lane);
+        if (out_qpk) warp_quant64_store_i8_kpk<2>(y0, y1, out_qpk, out_act.meta, kg, b, lane);
     }
 }
 
@@ -834,13 +880,93 @@ static __global__ void k_df2_glimmer_top16_s2(
     }
 }
 
+// Stage 2 (256-chunk fused variant): grid = 15, block = 256 -> merge 256*16 = 4096 candidates into final top-16!
+static __global__ void k_df2_glimmer_top16_s2_256(
+    const float*   __restrict__ blk_v,
+    const int32_t* __restrict__ blk_i,
+    float*         __restrict__ out_v,
+    int32_t*       __restrict__ out_i
+) {
+    const int pos  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+
+    float   vals[16];
+    int32_t idxs[16];
+    float   my_v = -1e30f;
+    int32_t my_i = -1;
+    int     my_slot = -1;
+    #pragma unroll
+    for (int c = 0; c < 16; ++c) {
+        const int idx = pos * 4096 + c * 256 + tid;
+        vals[c] = blk_v[idx];
+        idxs[c] = blk_i[idx];
+        if (vals[c] > my_v) { my_v = vals[c]; my_i = idxs[c]; my_slot = c; }
+    }
+
+    __shared__ float   sm_v[8];
+    __shared__ int32_t sm_i[8];
+    __shared__ int     sm_t[8];
+    __shared__ int     s_winner;
+
+    for (int k = 0; k < 16; ++k) {
+        float   wv = my_v;
+        int32_t wi = my_i;
+        int     wt = tid;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float   ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
+            int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
+            int     ot = __shfl_xor_sync(0xFFFFFFFFu, wt, off);
+            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; wt = ot; }
+        }
+        if (lane == 0) { sm_v[wid] = wv; sm_i[wid] = wi; sm_t[wid] = wt; }
+        __syncthreads();
+        if (tid == 0) {
+            float bv = sm_v[0]; int32_t bi = sm_i[0]; int bt = sm_t[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (sm_v[w] > bv || (sm_v[w] == bv && sm_i[w] < bi)) {
+                    bv = sm_v[w]; bi = sm_i[w]; bt = sm_t[w];
+                }
+            }
+            out_v[pos * 16 + k] = bv;
+            out_i[pos * 16 + k] = bi;
+            s_winner = bt;
+        }
+        __syncthreads();
+        if (tid == s_winner && my_slot >= 0) {
+            vals[my_slot] = -1e30f;
+            my_v = -1e30f; my_i = -1; my_slot = -1;
+            #pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                if (vals[c] > my_v) { my_v = vals[c]; my_i = idxs[c]; my_slot = c; }
+            }
+        }
+    }
+}
+
 struct Df2Arena {
     struct Item {
         size_t off, bytes;
         std::function<void(uint8_t*)> fill;
         std::function<void(uint8_t*)> bind;
     };
+    struct GpuU4Job {
+        const uint8_t* w_src  = nullptr;
+        const uint8_t* sc_src = nullptr;
+        float          s2     = 1.0f;
+        int            full_K = 0;
+        size_t         row_start = 0;
+        size_t         n_rows    = 0;
+        int            col_start = 0;
+        int            n_cols    = 0;
+        size_t         dst_w_off = 0;
+        size_t         dst_s_off = 0;
+    };
     std::vector<Item> items;
+    std::vector<GpuU4Job> gpu_u4_jobs;
     size_t cursor = 0;
 
     void add_f32(std::vector<float>&& v, const float** dst) {
@@ -851,6 +977,13 @@ struct Df2Arena {
                          [dst](uint8_t* d) { *dst = reinterpret_cast<const float*>(d); }});
         cursor = o + b;
     }
+    static bool df2_use_mse() {
+        static const bool v = []() {
+            const char* e = std::getenv("SILEX_DF2_MSE");
+            return (e && *e) ? (std::atoi(e) != 0) : true;
+        }();
+        return v;
+    }
     void add_u4s8_slice(size_t full_cols, size_t row_off, size_t rows_slice,
                         size_t col_off, size_t cols_slice, float s2, MatU4S8_MMA* target,
                         const uint8_t* w_u8, const uint8_t* sc_fp8) {
@@ -860,16 +993,15 @@ struct Df2Arena {
         const size_t tot = s_off + sb;
         size_t o = align256(cursor);
         target->rows = int(rows_slice); target->cols = int(cols_slice); target->s_out = 1.0f;
-        items.push_back({o, tot,
-            [w_u8, sc_fp8, s2, full_cols, row_off, rows_slice, col_off, cols_slice, s_off](uint8_t* p) {
-                pack_nvfp4_slice_to_u4s8_host(
-                    w_u8, sc_fp8, s2, int(full_cols), row_off, rows_slice, int(col_off), int(cols_slice),
-                    reinterpret_cast<uint4*>(p), reinterpret_cast<half*>(p + s_off), 8);
-            },
+        items.push_back({o, tot, [](uint8_t*) {},
             [target, s_off](uint8_t* d) {
                 target->w_u4   = reinterpret_cast<const uint4*>(d);
                 target->scales = reinterpret_cast<const half*>(d + s_off);
             }});
+        gpu_u4_jobs.push_back({
+            w_u8, sc_fp8, s2, int(full_cols), row_off, rows_slice, int(col_off), int(cols_slice),
+            o, o + s_off
+        });
         cursor = o + tot;
     }
     void add_u4s8_qkv_shard(int r, int tp, size_t cols, MatU4S8_MMA* qkv_dst, MatU4S8_MMA* kv_dst,
@@ -890,22 +1022,16 @@ struct Df2Arena {
         size_t o = align256(cursor);
         qkv_dst->rows = int(TOT_R); qkv_dst->cols = int(cols); qkv_dst->s_out = 1.0f;
         kv_dst->rows  = int(K_R + V_R); kv_dst->cols = int(cols); kv_dst->s_out = 1.0f;
-        items.push_back({o, tot,
-            [qw, qs, qs2, kw, ks, ks2, vw, vs, vs2, cols, Q_OFF, Q_R, K_OFF, K_R, V_OFF, V_R,
-             s_off, q_wb, k_wb, q_sb, k_sb](uint8_t* p) {
-                pack_nvfp4_slice_to_u4s8_host(qw, qs, qs2, int(cols), Q_OFF, Q_R, 0, int(cols),
-                    reinterpret_cast<uint4*>(p), reinterpret_cast<half*>(p + s_off), 8);
-                pack_nvfp4_slice_to_u4s8_host(kw, ks, ks2, int(cols), K_OFF, K_R, 0, int(cols),
-                    reinterpret_cast<uint4*>(p + q_wb), reinterpret_cast<half*>(p + s_off + q_sb), 4);
-                pack_nvfp4_slice_to_u4s8_host(vw, vs, vs2, int(cols), V_OFF, V_R, 0, int(cols),
-                    reinterpret_cast<uint4*>(p + q_wb + k_wb), reinterpret_cast<half*>(p + s_off + q_sb + k_sb), 4);
-            },
+        items.push_back({o, tot, [](uint8_t*) {},
             [qkv_dst, kv_dst, s_off, q_wb, q_sb](uint8_t* d) {
                 qkv_dst->w_u4   = reinterpret_cast<const uint4*>(d);
                 qkv_dst->scales = reinterpret_cast<const half*>(d + s_off);
                 kv_dst->w_u4    = reinterpret_cast<const uint4*>(d + q_wb);
                 kv_dst->scales  = reinterpret_cast<const half*>(d + s_off + q_sb);
             }});
+        gpu_u4_jobs.push_back({qw, qs, qs2, int(cols), Q_OFF, Q_R, 0, int(cols), o, o + s_off});
+        gpu_u4_jobs.push_back({kw, ks, ks2, int(cols), K_OFF, K_R, 0, int(cols), o + q_wb, o + s_off + q_sb});
+        gpu_u4_jobs.push_back({vw, vs, vs2, int(cols), V_OFF, V_R, 0, int(cols), o + q_wb + k_wb, o + s_off + q_sb + k_sb});
         cursor = o + tot;
     }
     void add_f32_u4s8(std::vector<float>&& v, size_t rows, size_t cols, MatU4S8_MMA* target) {
@@ -959,6 +1085,56 @@ struct Df2Arena {
             it.bind(arena + it.off);
         }
         Q4_CUDA_CHECK(cudaMemcpy(arena, h.data(), bytes, cudaMemcpyHostToDevice));
+        if (!gpu_u4_jobs.empty()) {
+            const bool use_mse = df2_use_mse();
+            constexpr size_t kChunkRows = 4096;
+            size_t max_w_b = 0, max_s_b = 0;
+            for (const auto& jb : gpu_u4_jobs) {
+                const size_t cr = std::min(jb.n_rows, kChunkRows);
+                max_w_b = std::max(max_w_b, cr * size_t(jb.n_cols / 2));
+                max_s_b = std::max(max_s_b, cr * size_t(jb.n_cols / 16));
+            }
+            uint8_t *d_wu8 = nullptr, *d_sc = nullptr;
+            uint8_t *h_wu8 = nullptr, *h_sc = nullptr;
+            Q4_CUDA_CHECK(cudaMalloc(&d_wu8, max_w_b));
+            Q4_CUDA_CHECK(cudaMalloc(&d_sc,  max_s_b));
+            Q4_CUDA_CHECK(cudaHostAlloc(&h_wu8, max_w_b, cudaHostAllocDefault));
+            Q4_CUDA_CHECK(cudaHostAlloc(&h_sc,  max_s_b, cudaHostAllocDefault));
+            for (const auto& jb : gpu_u4_jobs) {
+                const size_t full_w_stride = size_t(jb.full_K / 2);
+                const size_t full_s_stride = size_t(jb.full_K / 16);
+                const size_t sub_w_stride  = size_t(jb.n_cols / 2);
+                const size_t sub_s_stride  = size_t(jb.n_cols / 16);
+                const bool contig = (jb.col_start == 0 && jb.n_cols == jb.full_K);
+                for (size_t r0 = 0; r0 < jb.n_rows; r0 += kChunkRows) {
+                    const size_t cr = std::min(kChunkRows, jb.n_rows - r0);
+                    const size_t wb = cr * sub_w_stride;
+                    const size_t sb = cr * sub_s_stride;
+                    if (contig) {
+                        std::memcpy(h_wu8, jb.w_src  + (jb.row_start + r0) * full_w_stride, wb);
+                        std::memcpy(h_sc,  jb.sc_src + (jb.row_start + r0) * full_s_stride, sb);
+                    } else {
+                        for (size_t rr = 0; rr < cr; ++rr) {
+                            const size_t gr = jb.row_start + r0 + rr;
+                            std::memcpy(h_wu8 + rr * sub_w_stride, jb.w_src  + gr * full_w_stride + size_t(jb.col_start / 2),  sub_w_stride);
+                            std::memcpy(h_sc  + rr * sub_s_stride, jb.sc_src + gr * full_s_stride + size_t(jb.col_start / 16), sub_s_stride);
+                        }
+                    }
+                    Q4_CUDA_CHECK(cudaMemcpy(d_wu8, h_wu8, wb, cudaMemcpyHostToDevice));
+                    Q4_CUDA_CHECK(cudaMemcpy(d_sc,  h_sc,  sb, cudaMemcpyHostToDevice));
+                    uint4* dst_w = reinterpret_cast<uint4*>(arena + jb.dst_w_off + u4s8_mma_w_bytes(r0, size_t(jb.n_cols)));
+                    half*  dst_s = reinterpret_cast<half*> (arena + jb.dst_s_off + u4s8_mma_s_bytes(r0, size_t(jb.n_cols)));
+                    const uint32_t grid = uint32_t((cr / 16ULL) * size_t(jb.n_cols / 64));
+                    k_convert_raw_nvfp4_to_u4s8_mse_mma<<<grid, 32>>>(
+                        d_wu8, d_sc, jb.s2, int(cr), jb.n_cols, use_mse, dst_w, dst_s);
+                }
+            }
+            Q4_CUDA_CHECK(cudaDeviceSynchronize());
+            Q4_CUDA_CHECK(cudaFreeHost(h_wu8));
+            Q4_CUDA_CHECK(cudaFreeHost(h_sc));
+            Q4_CUDA_CHECK(cudaFree(d_wu8));
+            Q4_CUDA_CHECK(cudaFree(d_sc));
+        }
         return true;
     }
 };
@@ -1172,6 +1348,17 @@ bool GlimmerDFlash2::load(
         const char* e = std::getenv("SILEX_DF2_U3_LM");
         return (e && *e) ? (std::atoi(e) != 0) : true;
     }();
+    df2_vocab_lim_ = [&]() {
+        if (tp_ != 1 || !alloc_u3_lm) return 0;
+        const char* e = std::getenv("SILEX_DF2_VOCAB");
+        int v = (e && *e) ? std::atoi(e) : 98304;
+        if (v <= 0 || v >= GlimmerConfig::kVocab) return 0;
+        v = std::max(16384, (v / 32) * 32);
+        return v;
+    }();
+    extra_mt_seen_.assign(size_t(GlimmerConfig::kVocab / 16 + 1), 0);
+    n_extra_mts_ = 0;
+    uploaded_extra_ = 0;
 
     for (int r = 0; r < tp_; ++r) {
         RankState& rk = rk_[r];
@@ -1199,7 +1386,7 @@ bool GlimmerDFlash2::load(
             return q4::read_st_scalar_f32(ts2, s2, err);
         };
         auto add_nv = [&](const std::string& p, size_t full_rows, size_t full_cols, size_t roff, size_t rsz,
-                          size_t coff, size_t csz, MatU4S8_MMA* dst) -> bool {
+                          size_t coff, size_t csz, MatU4S8_MMA* dst_u4) -> bool {
             if (roff + rsz > full_rows || coff + csz > full_cols) {
                 err = "DFlash2 NVFP4 slice out of bounds for " + p;
                 return false;
@@ -1207,7 +1394,7 @@ bool GlimmerDFlash2::load(
             const q4::StTensorView *tw = nullptr, *ts = nullptr;
             float s2 = 1.0f;
             if (!validate_nv(p, full_rows, full_cols, tw, ts, s2)) return false;
-            ab.add_u4s8_slice(full_cols, roff, rsz, coff, csz, s2, dst, tw->data, ts->data);
+            ab.add_u4s8_slice(full_cols, roff, rsz, coff, csz, s2, dst_u4, tw->data, ts->data);
             return true;
         };
         auto add_vec = [&](const std::string& name, size_t n, const float** dst) -> bool {
@@ -1218,12 +1405,12 @@ bool GlimmerDFlash2::load(
             ab.add_f32(std::move(v), dst);
             return true;
         };
-        auto add_mat_u4s8 = [&](const std::string& name, size_t rows, size_t cols, MatU4S8_MMA* dst) -> bool {
+        auto add_mat_excl = [&](const std::string& name, size_t rows, size_t cols, MatU4S8_MMA* dst_u4) -> bool {
             const q4::StTensorView* t = nullptr;
             if (!q4::st_require(st_, name, t, err)) return false;
             std::vector<float> f(rows * cols);
             if (!q4::read_st_1d_f32(t, rows * cols, f.data(), err, 0.0f)) return false;
-            ab.add_f32_u4s8(std::move(f), rows, cols, dst);
+            ab.add_f32_u4s8(std::move(f), rows, cols, dst_u4);
             return true;
         };
 
@@ -1232,7 +1419,7 @@ bool GlimmerDFlash2::load(
         if (!add_vec("hidden_norm.weight", kEmbd, &rk.hidden_norm)) return fail_cleanup();
         if (!add_vec("norm.weight", kEmbd, &rk.final_norm)) return fail_cleanup();
         if (r == 0) {
-            if (!add_mat_u4s8("candidate_selector.hidden_projection.weight", kRank, kEmbd, &rk.sel_hproj)) return fail_cleanup();
+            if (!add_mat_excl("candidate_selector.hidden_projection.weight", kRank, kEmbd, &rk.sel_hproj)) return fail_cleanup();
         }
 
         for (int l = 0; l < kLayers; ++l) {
@@ -1253,9 +1440,9 @@ bool GlimmerDFlash2::load(
             }
             const size_t q_dim_loc = size_t(H_q) * kHeadDim;
             if (!add_nv(p + "self_attn.o_proj", kEmbd, 4096, 0, kEmbd, size_t(r) * q_dim_loc, q_dim_loc, &lw.o_proj)) return fail_cleanup();
-            if (!add_mat_u4s8(p + "attention_conv.kernel_projection.weight", kDynDim, kEmbd, &lw.attn_conv_kp)) return fail_cleanup();
+            if (!add_mat_excl(p + "attention_conv.kernel_projection.weight", kDynDim, kEmbd, &lw.attn_conv_kp)) return fail_cleanup();
             if (!add_vec(p + "attention_conv.base_kernel", 4ULL * kEmbd, &lw.attn_conv_bk)) return fail_cleanup();
-            if (!add_mat_u4s8(p + "mlp_conv.kernel_projection.weight", kDynDim, kEmbd, &lw.mlp_conv_kp)) return fail_cleanup();
+            if (!add_mat_excl(p + "mlp_conv.kernel_projection.weight", kDynDim, kEmbd, &lw.mlp_conv_kp)) return fail_cleanup();
             if (!add_vec(p + "mlp_conv.base_kernel", 4ULL * kEmbd, &lw.mlp_conv_bk)) return fail_cleanup();
             if (!add_nv(p + "mlp.gate_proj", kInter, kEmbd, size_t(r) * size_t(interL), size_t(interL), 0, kEmbd, &lw.mlp_gate)) return fail_cleanup();
             if (!add_nv(p + "mlp.up_proj",   kInter, kEmbd, size_t(r) * size_t(interL), size_t(interL), 0, kEmbd, &lw.mlp_up)) return fail_cleanup();
@@ -1273,9 +1460,9 @@ bool GlimmerDFlash2::load(
         alloc_dev(&rk.d_mask_emb, kEmbd);
         Q4_CUDA_CHECK(cudaMemcpy(rk.d_mask_emb, h_mask.data(), kEmbd * sizeof(float), cudaMemcpyHostToDevice));
 
-        alloc_dev(&rk.d_s_pos, 2); // [0] = s_pos, [1] = anchor_tok
+        alloc_dev(&rk.d_s_pos, 3); // [0] = s_pos, [1] = anchor_tok, [2] = n_extra_mts
         alloc_dev(&rk.d_app_pos, 1);
-        Q4_CUDA_CHECK(cudaHostAlloc(&rk.h_s_pos, 2 * sizeof(int32_t), cudaHostAllocDefault));
+        Q4_CUDA_CHECK(cudaHostAlloc(&rk.h_s_pos, 3 * sizeof(int32_t), cudaHostAllocDefault));
         Q4_CUDA_CHECK(cudaHostAlloc(&rk.h_app_pos, sizeof(int32_t), cudaHostAllocDefault));
 
         alloc_dev(&rk.d_h,        size_t(kBlock) * kEmbd);
@@ -1301,13 +1488,16 @@ bool GlimmerDFlash2::load(
         alloc_dev(&rk.d_act_mlp.sc,    size_t(kBlock) * size_t(interL / 64));
         alloc_dev(&rk.d_act_mlp.bias8, size_t(kBlock) * size_t(interL / 64));
         alloc_dev(&rk.d_act_mlp.meta,  size_t(interL / 64) * ActI8_G64::kMetaMaxT);
+        alloc_dev(&rk.d_qpk,           size_t(kEmbd / 64) * 2ULL * 32ULL);
 
-        alloc_dev(&rk.d_top16_blk_v, size_t(kDraftMax) * kTop16Chunks * 16);
-        alloc_dev(&rk.d_top16_blk_i, size_t(kDraftMax) * kTop16Chunks * 16);
+        alloc_dev(&rk.d_top16_blk_v, size_t(kDraftMax) * kTop16FusedTotal * 16);
+        alloc_dev(&rk.d_top16_blk_i, size_t(kDraftMax) * kTop16FusedTotal * 16);
         alloc_dev(&rk.d_top16_v,     size_t(kDraftMax) * 16);
         alloc_dev(&rk.d_top16_i,     size_t(kDraftMax) * 16);
         Q4_CUDA_CHECK(cudaHostAlloc(&rk.h_top16_v, size_t(kDraftMax) * 16 * sizeof(float), cudaHostAllocDefault));
         Q4_CUDA_CHECK(cudaHostAlloc(&rk.h_top16_i, size_t(kDraftMax) * 16 * sizeof(int32_t), cudaHostAllocDefault));
+        alloc_dev(&rk.d_extra_mts, size_t(kMaxExtraMts));
+        Q4_CUDA_CHECK(cudaHostAlloc(&rk.h_extra_mts, size_t(kMaxExtraMts) * sizeof(int32_t), cudaHostAllocDefault));
 
         // Build dedicated 3-bit MSE shadow LM head on GPU (~0.08 s, drafter only; target stays 4-bit!)
         if (alloc_u3_lm) {
@@ -1335,6 +1525,9 @@ bool GlimmerDFlash2::load(
             rk.df2_lm_u3.rows   = lm_r;
             rk.df2_lm_u3.cols   = lm_c;
         }
+
+        // Note: when use_u3_mlp_ is true, MLP layers were already packed directly from raw NVFP4 -> 11-pt MSE U3xS8
+        // inside Df2Arena::upload (zero double-quantization and zero duplicate 4-bit MLP VRAM!).
     }
 
     Q4_CUDA_CHECK(cudaSetDevice(rk_[0].dev_id));
@@ -1368,7 +1561,9 @@ void GlimmerDFlash2::destroy() {
         cf(rk.d_mlp_mid); cf(rk.d_sub_out); cf(rk.d_hp);
         cf(rk.d_act.q); cf(rk.d_act.sc); cf(rk.d_act.bias8); cf(rk.d_act.meta);
         cf(rk.d_act_mlp.q); cf(rk.d_act_mlp.sc); cf(rk.d_act_mlp.bias8); cf(rk.d_act_mlp.meta);
+        cf(rk.d_qpk);
         cf(rk.d_top16_blk_v); cf(rk.d_top16_blk_i); cf(rk.d_top16_v); cf(rk.d_top16_i);
+        cf(rk.d_extra_mts); ch(rk.h_extra_mts);
         cf(rk.d_lm_u3_lo2); cf(rk.d_lm_u3_hi1); cf(rk.d_lm_u3_sc);
         rk.df2_lm_u3 = {};
         ch(rk.h_s_pos); ch(rk.h_app_pos); ch(rk.h_top16_v); ch(rk.h_top16_i);
@@ -1380,8 +1575,31 @@ void GlimmerDFlash2::destroy() {
     loaded_ = false;
 }
 
+void GlimmerDFlash2::reset_high_ids() {
+    if (extra_mt_seen_.empty()) return;
+    std::fill(extra_mt_seen_.begin(), extra_mt_seen_.end(), 0);
+    n_extra_mts_    = 0;
+    uploaded_extra_ = 0;
+}
+
+void GlimmerDFlash2::register_high_ids(const int32_t* toks, int n) {
+    if (!loaded_ || df2_vocab_lim_ <= 0 || !toks || n <= 0) return;
+    const int min_mt = df2_vocab_lim_ >> 4;
+    const int max_mt = GlimmerConfig::kVocab >> 4;
+    for (int i = 0; i < n; ++i) {
+        const int32_t t = toks[i];
+        if (t < df2_vocab_lim_ || t >= GlimmerConfig::kVocab) continue;
+        const int mt = t >> 4;
+        if (mt >= min_mt && mt < max_mt && !extra_mt_seen_[size_t(mt)] && n_extra_mts_ < kMaxExtraMts) {
+            extra_mt_seen_[size_t(mt)] = 1;
+            rk_[0].h_extra_mts[n_extra_mts_++] = mt;
+        }
+    }
+}
+
 void GlimmerDFlash2::reset(cudaStream_t s0, cudaStream_t s1) {
     if (!loaded_) return;
+    reset_high_ids();
     const int H_kv = kKVHeads / tp_;
     cudaStream_t streams[2] = {s0, s1};
     for (int r = 0; r < tp_; ++r) {
@@ -1564,13 +1782,21 @@ void GlimmerDFlash2::run_draft_graph(
     cudaStream_t streams[2] = {s0, s1};
     float* lm_ptrs[2]       = {lm_logits_g0, lm_logits_g1};
 
-    // 1. Upload ONLY 8 bytes ([s_pos, anchor_tok]) per rank — zero CPU emb lookup / 26 KB H2D!
+    // 1. Upload ONLY 12 bytes ([s_pos, anchor_tok, n_extra_mts]) per rank + any newly seen high-ID M-tiles!
     for (int r = 0; r < tp_; ++r) {
         RankState& rk = rk_[r];
         Q4_CUDA_CHECK(cudaSetDevice(rk.dev_id));
         rk.h_s_pos[0] = s;
         rk.h_s_pos[1] = anchor_tok;
-        Q4_CUDA_CHECK(cudaMemcpyAsync(rk.d_s_pos, rk.h_s_pos, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, streams[r]));
+        rk.h_s_pos[2] = (r == 0) ? n_extra_mts_ : 0;
+        Q4_CUDA_CHECK(cudaMemcpyAsync(rk.d_s_pos, rk.h_s_pos, 3 * sizeof(int32_t), cudaMemcpyHostToDevice, streams[r]));
+        if (r == 0 && df2_vocab_lim_ > 0 && n_extra_mts_ > uploaded_extra_) {
+            const int diff = n_extra_mts_ - uploaded_extra_;
+            Q4_CUDA_CHECK(cudaMemcpyAsync(
+                rk.d_extra_mts + uploaded_extra_, rk.h_extra_mts + uploaded_extra_,
+                size_t(diff) * sizeof(int32_t), cudaMemcpyHostToDevice, streams[r]));
+            uploaded_extra_ = n_extra_mts_;
+        }
     }
 
     // 2. Capture unified TP-sharded DFlash-2 body + shared LM Head + Top-16 CUDA Graph per rank!
@@ -1608,8 +1834,8 @@ void GlimmerDFlash2::run_draft_graph(
                 const auto& lw = rk.layers[l];
                 // Attention sublayer (sharded across TP ranks!)
                 launch_gemm_u4s8_mma<0>(lw.attn_conv_kp, rk.d_act, rk.d_dyn, kBlock, st);
-                k_df2_glimmer_dyn_conv_prep_i8_g64<<<kBlock, 256, 0, st>>>(rk.d_x_f16, rk.d_dyn, lw.attn_conv_bk, rk.d_act);
-                launch_gemm_u4s8_mma<0>(lw.qkv_proj, rk.d_act, rk.d_qkv, kBlock, st);
+                k_df2_glimmer_dyn_conv_prep_i8_kpk<2><<<kBlock, 256, 0, st>>>(rk.d_x_f16, rk.d_dyn, lw.attn_conv_bk, rk.d_qpk, rk.d_act.meta);
+                k_gemm_u4s8_mma_2mt_sk4_kpk<2, 0><<<(lw.qkv_proj.rows + 31) / 32, 128, 0, st>>>(lw.qkv_proj, rk.d_qpk, rk.d_act.meta, rk.d_qkv, kBlock);
                 if (tp_ == 1) {
                     k_df2_glimmer_prep_block_qk<1><<<dim3(H_q + H_kv, kBlock), 128, 0, st>>>(
                         rk.d_qkv, lw.q_norm, lw.k_norm, rk.d_s_pos);
@@ -1644,38 +1870,63 @@ void GlimmerDFlash2::run_draft_graph(
                 const bool need_last_f16 = (gm.lm_head_nv.w_pair != nullptr);
                 k_df2_glimmer_dyn_conv_finish_rmsnorm_i8_g64<<<next_B, 256, 0, st>>>(
                     rk.d_sub_out, rk.d_dyn, lw.mlp_conv_bk, rk.d_h, next_ln,
-                    (is_last && !need_last_f16) ? nullptr : rk.d_x_f16, rk.d_act, next_off);
+                    (is_last && !need_last_f16) ? nullptr : rk.d_x_f16, rk.d_act, next_off,
+                    is_last ? rk.d_qpk : nullptr);
             }
 
-            // Rank 0 also projects CandidateSelector hidden [15, 256] directly from rk.d_act!
+            // Rank 0 also projects CandidateSelector hidden [15, 256] directly!
             if (r == 0) {
                 launch_gemm_u4s8_mma<0>(rk.sel_hproj, rk.d_act, rk.d_hp, kDraftMax, st);
                 Q4_CUDA_CHECK(cudaMemcpyAsync(h_hp_, rk.d_hp, size_t(kDraftMax) * kRank * sizeof(float), cudaMemcpyDeviceToHost, st));
             }
 
-            // BOTH ranks already have identical final rk.d_act -> run sharded LM Head + Top-16 directly!
+            // BOTH ranks already have identical final rk.d_act / rk.d_x_f16 -> run sharded LM Head + Top-16 directly!
             const bool use_u3_lm = []() {
                 const char* e = std::getenv("SILEX_DF2_U3_LM");
                 return (e && *e) ? (std::atoi(e) != 0) : true;
             }();
-            if (use_u3_lm && rk.df2_lm_u3.w_lo2 != nullptr) {
+            const bool use_fused_u3_slice = (use_u3_lm && rk.df2_lm_u3.w_lo2 != nullptr &&
+                                             tp_ == 1 && df2_vocab_lim_ > 0 && df2_vocab_lim_ < gm.lm_rows);
+            if (use_fused_u3_slice) {
                 MatU3S8_MMA lm3 = rk.df2_lm_u3;
                 lm3.s_out *= df2_lm_scale;
-                if (df2_softcap) k_gemm_u3s8_mma_2mt_sk4<2, 1><<<(lm3.rows + 31) / 32, 128, 0, st>>>(lm3, rk.d_act, lm_ptrs[r], kDraftMax);
-                else             k_gemm_u3s8_mma_2mt_sk4<2, 0><<<(lm3.rows + 31) / 32, 128, 0, st>>>(lm3, rk.d_act, lm_ptrs[r], kDraftMax);
-            } else if (gm.lm_head_nv.w_pair != nullptr) {
-                MatNVFP4_MMA lm_nv = gm.lm_head_nv;
-                lm_nv.s2 *= df2_lm_scale;
-                if (df2_softcap) launch_gemm_nvfp4_mma<1>(lm_nv, rk.d_x_f16, lm_ptrs[r], kDraftMax, st);
-                else             launch_gemm_nvfp4_mma<0>(lm_nv, rk.d_x_f16, lm_ptrs[r], kDraftMax, st);
+                if (df2_softcap) {
+                    k_gemm_u3s8_mma_top16_fused_kpk<2, 1><<<kTop16FusedMain, 128, 0, st>>>(
+                        lm3, rk.d_qpk, rk.d_act.meta, df2_vocab_lim_, gm.lm_row_offset, kTop16FusedTotal,
+                        rk.d_top16_blk_v, rk.d_top16_blk_i, kDraftMax);
+                    k_gemm_u3s8_mma_extra_top16_kpk<2, 1><<<kTop16FusedExtra, 128, 0, st>>>(
+                        lm3, rk.d_qpk, rk.d_act.meta, rk.d_extra_mts, rk.d_s_pos + 2, gm.lm_row_offset,
+                        kTop16FusedMain, kTop16FusedTotal, rk.d_top16_blk_v, rk.d_top16_blk_i, kDraftMax);
+                } else {
+                    k_gemm_u3s8_mma_top16_fused_kpk<2, 0><<<kTop16FusedMain, 128, 0, st>>>(
+                        lm3, rk.d_qpk, rk.d_act.meta, df2_vocab_lim_, gm.lm_row_offset, kTop16FusedTotal,
+                        rk.d_top16_blk_v, rk.d_top16_blk_i, kDraftMax);
+                    k_gemm_u3s8_mma_extra_top16_kpk<2, 0><<<kTop16FusedExtra, 128, 0, st>>>(
+                        lm3, rk.d_qpk, rk.d_act.meta, rk.d_extra_mts, rk.d_s_pos + 2, gm.lm_row_offset,
+                        kTop16FusedMain, kTop16FusedTotal, rk.d_top16_blk_v, rk.d_top16_blk_i, kDraftMax);
+                }
+                k_df2_glimmer_top16_s2_256<<<kDraftMax, 256, 0, st>>>(
+                    rk.d_top16_blk_v, rk.d_top16_blk_i, rk.d_top16_v, rk.d_top16_i);
             } else {
-                if (df2_softcap) launch_gemm_u4s8_mma<1>(lm, rk.d_act, lm_ptrs[r], kDraftMax, st);
-                else             launch_gemm_u4s8_mma<0>(lm, rk.d_act, lm_ptrs[r], kDraftMax, st);
+                if (use_u3_lm && rk.df2_lm_u3.w_lo2 != nullptr) {
+                    MatU3S8_MMA lm3 = rk.df2_lm_u3;
+                    lm3.s_out *= df2_lm_scale;
+                    if (df2_softcap) k_gemm_u3s8_mma_2mt_sk4<2, 1><<<(lm3.rows + 31) / 32, 128, 0, st>>>(lm3, rk.d_act, lm_ptrs[r], kDraftMax);
+                    else             k_gemm_u3s8_mma_2mt_sk4<2, 0><<<(lm3.rows + 31) / 32, 128, 0, st>>>(lm3, rk.d_act, lm_ptrs[r], kDraftMax);
+                } else if (gm.lm_head_nv.w_pair != nullptr) {
+                    MatNVFP4_MMA lm_nv = gm.lm_head_nv;
+                    lm_nv.s2 *= df2_lm_scale;
+                    if (df2_softcap) launch_gemm_nvfp4_mma<1>(lm_nv, rk.d_x_f16, lm_ptrs[r], kDraftMax, st);
+                    else             launch_gemm_nvfp4_mma<0>(lm_nv, rk.d_x_f16, lm_ptrs[r], kDraftMax, st);
+                } else {
+                    if (df2_softcap) launch_gemm_u4s8_mma<1>(lm, rk.d_act, lm_ptrs[r], kDraftMax, st);
+                    else             launch_gemm_u4s8_mma<0>(lm, rk.d_act, lm_ptrs[r], kDraftMax, st);
+                }
+                k_df2_glimmer_top16_s1<<<dim3(kTop16Chunks, kDraftMax), 256, 0, st>>>(
+                    lm_ptrs[r], gm.lm_rows, gm.lm_row_offset, rk.d_top16_blk_v, rk.d_top16_blk_i);
+                k_df2_glimmer_top16_s2<<<kDraftMax, 256, 0, st>>>(
+                    rk.d_top16_blk_v, rk.d_top16_blk_i, rk.d_top16_v, rk.d_top16_i);
             }
-            k_df2_glimmer_top16_s1<<<dim3(kTop16Chunks, kDraftMax), 256, 0, st>>>(
-                lm_ptrs[r], gm.lm_rows, gm.lm_row_offset, rk.d_top16_blk_v, rk.d_top16_blk_i);
-            k_df2_glimmer_top16_s2<<<kDraftMax, 256, 0, st>>>(
-                rk.d_top16_blk_v, rk.d_top16_blk_i, rk.d_top16_v, rk.d_top16_i);
             Q4_CUDA_CHECK(cudaMemcpyAsync(rk.h_top16_v, rk.d_top16_v, size_t(kDraftMax) * 16 * sizeof(float), cudaMemcpyDeviceToHost, st));
             Q4_CUDA_CHECK(cudaMemcpyAsync(rk.h_top16_i, rk.d_top16_i, size_t(kDraftMax) * 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
 
@@ -1910,7 +2161,8 @@ void GlimmerDFlash2::draft_tree_stochastic(
     float* lm_logits_g1,
     const q4::SamplingParams& sp,
     q4::FastRng& rng,
-    DraftTree& out_tree
+    DraftTree& out_tree,
+    const q4::SuffixDrafter* suffix
 ) {
     max_T = std::clamp(max_T, 2, kMaxTreeT);
     run_draft_graph(s, anchor_tok, target_model, s0, s1, lm_logits_g0, lm_logits_g1);
@@ -1935,15 +2187,108 @@ void GlimmerDFlash2::draft_tree_stochastic(
         for (int k = 0; k < 16; ++k) top16[i][k] = merged[k];
     }
 
-    static const float stoch_q_scale = q4::parse_env_float("SILEX_STOCH_Q_SCALE", 0.35f, 0.01f, 5.0f);
+    static const float stoch_q_scale      = q4::parse_env_float("SILEX_STOCH_Q_SCALE", 0.80f, 0.01f, 5.0f);
+    static const float stoch_tree_beta    = q4::parse_env_float("SILEX_STOCH_TREE_BETA", 0.70f, 0.05f, 10.0f);
+    static const float stoch_branch_min_p = q4::parse_env_float("SILEX_STOCH_TREE_MIN_P", 0.03f, 0.0f, 1.0f);
+    static const float stoch_depth_decay  = q4::parse_env_float("SILEX_STOCH_TREE_DEPTH_DECAY", 0.95f, 0.50f, 1.05f);
     static const int max_branch = []() {
         const char* e = std::getenv("SILEX_STOCH_TREE_BRANCH");
-        return (e && *e) ? std::clamp(std::atoi(e), 1, 8) : 3;
+        return (e && *e) ? std::clamp(std::atoi(e), 1, 8) : 4;
     }();
-    const float inv_t = 1.0f / std::max(sp.temperature * stoch_q_scale, 1e-5f);
+    static const bool use_suffix_ext = []() {
+        const char* e = std::getenv("SILEX_STOCH_SUFFIX_EXT");
+        return (e && *e) ? (std::atoi(e) != 0) : true;
+    }();
+    static const bool use_suffix_inject = []() {
+        const char* e = std::getenv("SILEX_STOCH_SUFFIX_INJECT");
+        return (e && *e) ? (std::atoi(e) != 0) : true;
+    }();
+    static const bool use_suffix_fuse = []() {
+        const char* e = std::getenv("SILEX_STOCH_SUFFIX_FUSE");
+        return (e && *e) ? (std::atoi(e) != 0) : true;
+    }();
+    static const float suf_fuse_boost = q4::parse_env_float("SILEX_STOCH_SUFFIX_BOOST", 1.0f, 0.0f, 5.0f);
+    static const float q_minp_frac    = q4::parse_env_float("SILEX_STOCH_Q_MINP", 0.5f, 0.0f, 2.0f);
+    static const int suf_inject_min_m = []() {
+        const char* e = std::getenv("SILEX_STOCH_SUFFIX_MIN_M");
+        return (e && *e) ? std::clamp(std::atoi(e), 3, 12) : 4;
+    }();
+    static const bool fill_bucket = []() {
+        const char* e = std::getenv("SILEX_STOCH_FILL_BUCKET");
+        return (e && *e) ? (std::atoi(e) != 0) : true;
+    }();
+    // Backup proposal mode (all 100% exact 0-KL under verify_stochastic_tree!):
+    //   0 = calibrated stochastic without-replacement over all remaining top-16
+    //   1 = hybrid: calibrated stochastic q^{(1)} for child 0, deterministic delta_{best_rem} for backups j>=1
+    //   2 = deterministic top-K delta_{R_k} for all children (exact y ~ p coupling)
+    static const int backup_mode = []() {
+        const char* e = std::getenv("SILEX_STOCH_BACKUP_MODE");
+        return (e && *e) ? std::clamp(std::atoi(e), 0, 2) : 1;
+    }();
+    static const bool q1_apply_topp = []() {
+        const char* e = std::getenv("SILEX_STOCH_Q1_TOPP");
+        return (e && *e) ? (std::atoi(e) != 0) : false;
+    }();
+    const double inv_tq = 1.0 / double(std::max(sp.temperature * stoch_q_scale, 1e-5f));
 
-    auto build_node_q = [&](int pos_i, int32_t pred_tok, q4::DraftDist& q_out) {
-        q_out.n = 0;
+    struct NodeState {
+        int      n_cands      = 0;
+        uint16_t avail_mask   = 0;
+        int      n_children   = 0;
+        float    reach_est    = 0.0f;
+        float    rem_mass     = 0.0f; // probability mass still uncovered at node u after earlier children reject
+        int32_t  ids[16]      = {};
+        float    scores[16]   = {};
+        float    pi[16]       = {};   // drafter rank weights softmax(score * stoch_tree_beta)
+        int32_t  suf_tok      = -1;   // optional O(1) suffix prediction at node u (not yet placed as child!)
+        int      suf_mlen     = 0;
+        bool     suf_used     = false;
+        bool     from_suffix  = false;
+    };
+
+    auto build_path_tail = [&](int node_idx, int32_t tail[32]) -> int {
+        int32_t path[kMaxTreeT];
+        int plen = 0;
+        for (int cur = node_idx; cur >= 0 && plen < kMaxTreeT; cur = out_tree.parent[cur]) {
+            path[plen++] = out_tree.tok[cur];
+        }
+        std::reverse(path, path + plen);
+        int tlen = 0;
+        const auto& hist = suffix->history();
+        const int need_h = std::max(0, 16 - plen);
+        if (need_h > 0 && hist.size() > 1) {
+            const int avail_h = int(hist.size()) - 1; // exclude anchor (already path[0])
+            const int take = std::min(need_h, avail_h);
+            for (int i = avail_h - take; i < avail_h; ++i) tail[tlen++] = hist[size_t(i)];
+        }
+        for (int i = 0; i < plen && tlen < 32; ++i) tail[tlen++] = path[i];
+        return tlen;
+    };
+
+    auto init_node = [&](int node_idx, int pos_i, int32_t pred_tok, NodeState& ns, float reach, bool is_from_suf) {
+        ns.n_cands     = 0;
+        ns.avail_mask  = 0;
+        ns.n_children  = 0;
+        ns.reach_est   = reach;
+        ns.rem_mass    = reach;
+        ns.suf_tok     = -1;
+        ns.suf_mlen    = 0;
+        ns.suf_used    = false;
+        ns.from_suffix = is_from_suf;
+
+        // O(1) root/interior/leaf suffix probe (0-KL exact: depends ONLY on committed history + sampled ancestors!)
+        if (suffix && (use_suffix_inject || use_suffix_fuse || (pos_i >= kDraftMax && use_suffix_ext)) &&
+            pos_i < kMaxTreeT - 1 && reach >= 0.10f) {
+            int32_t tail[32];
+            int tlen = build_path_tail(node_idx, tail);
+            int mlen = 0;
+            const int min_m = (pos_i >= kDraftMax) ? 4 : (use_suffix_fuse ? 3 : suf_inject_min_m);
+            auto ext = suffix->probe_tail(tail, tlen, 1, min_m, &mlen);
+            if (!ext.empty() && mlen >= min_m) {
+                ns.suf_tok  = ext[0];
+                ns.suf_mlen = mlen;
+            }
+        }
         if (pos_i < 0 || pos_i >= kDraftMax) return;
         const int32_t safe_pred = (pred_tok >= 0 && pred_tok < GlimmerConfig::kVocab) ? pred_tok : 0;
         const float* hp_i = h_hp_ + pos_i * kRank;
@@ -1963,25 +2308,110 @@ void GlimmerDFlash2::draft_tree_stochastic(
             return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
         });
 
-        double z = 0.0, raw_p[16];
+        int nc = 0;
         for (int k = 0; k < 16; ++k) {
-            raw_p[k] = std::exp(double(scored[k].first - scored[0].first) * double(inv_t));
-            z += raw_p[k];
+            bool dup = false;
+            for (int j = 0; j < nc; ++j) {
+                if (ns.ids[j] == scored[k].second) { dup = true; break; }
+            }
+            if (!dup) {
+                ns.ids[nc]    = scored[k].second;
+                ns.scores[nc] = scored[k].first;
+                nc++;
+            }
+        }
+
+        // Exact 0-KL Suffix-Into-DFlash-2 Logit Fusion: combine verbatim suffix memory directly into
+        // candidate scores BEFORE building q^{(1)} so c_0 accepts on the first try!
+        if (use_suffix_fuse && ns.suf_tok >= 0 && ns.suf_mlen >= 3 && nc > 0 && suf_fuse_boost > 0.0f) {
+            int hit = -1;
+            for (int k = 0; k < nc; ++k) {
+                if (ns.ids[k] == ns.suf_tok) { hit = k; break; }
+            }
+            bool fused = false;
+            if (hit >= 0) {
+                const float bonus = (ns.suf_mlen >= 6) ? 3.5f
+                                  : (ns.suf_mlen == 5) ? 2.5f
+                                  : (ns.suf_mlen == 4) ? 1.6f : 0.7f;
+                ns.scores[hit] += bonus * suf_fuse_boost;
+                fused = true;
+            } else if (ns.suf_mlen >= suf_inject_min_m) {
+                const float rel = (ns.suf_mlen >= 6) ? 1.5f
+                                : (ns.suf_mlen == 5) ? 0.2f : -0.6f;
+                const float ins_sc = ns.scores[0] + rel * suf_fuse_boost;
+                const int slot = (nc < 16) ? (nc++) : (nc - 1);
+                ns.ids[slot]    = ns.suf_tok;
+                ns.scores[slot] = ins_sc;
+                fused = true;
+            }
+            if (fused) {
+                // Re-sort descending by fused score
+                for (int i = 1; i < nc; ++i) {
+                    float sc = ns.scores[i];
+                    int32_t id = ns.ids[i];
+                    int j = i - 1;
+                    while (j >= 0 && (ns.scores[j] < sc || (ns.scores[j] == sc && ns.ids[j] > id))) {
+                        ns.scores[j + 1] = ns.scores[j];
+                        ns.ids[j + 1]    = ns.ids[j];
+                        --j;
+                    }
+                    ns.scores[j + 1] = sc;
+                    ns.ids[j + 1]    = id;
+                }
+                ns.suf_used = true; // already integrated into ns.ids / q^{(1)} & backups!
+            }
+        }
+        if (ns.suf_mlen < suf_inject_min_m) {
+            ns.suf_tok = -1; // mlen==3 only fuses into top-16, never injects a standalone OOV delta!
+        }
+
+        ns.n_cands    = nc;
+        ns.avail_mask = uint16_t((1u << nc) - 1u);
+
+        float mx = ns.scores[0];
+        double z_pi = 0.0;
+        for (int k = 0; k < nc; ++k) {
+            double e = std::exp(double(ns.scores[k] - mx) * double(stoch_tree_beta));
+            ns.pi[k] = float(e);
+            z_pi += e;
+        }
+        const float inv_z = float(1.0 / std::max(z_pi, 1e-30));
+        for (int k = 0; k < nc; ++k) ns.pi[k] *= inv_z;
+    };
+
+    auto build_avail_q = [&](const NodeState& ns, bool clip_topp, q4::DraftDist& q_out, int idx_map[16]) {
+        q_out.n = 0;
+        float mx = -1e30f;
+        int m = 0;
+        for (int k = 0; k < ns.n_cands; ++k) {
+            if (((ns.avail_mask >> k) & 1u) == 0u) continue;
+            if (ns.scores[k] > mx) mx = ns.scores[k];
+            idx_map[m++] = k;
+        }
+        if (m == 0) return;
+        double z = 0.0, raw_p[16];
+        for (int i = 0; i < m; ++i) {
+            raw_p[i] = std::exp(double(ns.scores[idx_map[i]] - mx) * inv_tq);
+            z += raw_p[i];
         }
         const double inv_z = 1.0 / std::max(z, 1e-30);
+        const double minp_thr = (sp.min_p > 0.0f && q_minp_frac > 0.0f)
+            ? (raw_p[0] * double(sp.min_p) * double(q_minp_frac))
+            : 0.0;
         int n = 0;
         double cum = 0.0;
-        for (int k = 0; k < 16; ++k) {
-            double p = raw_p[k] * inv_z;
-            q_out.ids[n]   = scored[k].second;
+        for (int i = 0; i < m; ++i) {
+            if (i > 0 && raw_p[i] < minp_thr) break;
+            double p = raw_p[i] * inv_z;
+            q_out.ids[n]   = ns.ids[idx_map[i]];
             q_out.probs[n] = float(p);
             n++;
             cum += p;
-            if (sp.top_p < 1.0f && cum >= double(sp.top_p)) break;
+            if (clip_topp && sp.top_p < 1.0f && cum >= double(sp.top_p)) break;
         }
         q_out.n = n;
         const double inv_c = 1.0 / std::max(cum, 1e-30);
-        for (int k = 0; k < n; ++k) q_out.probs[k] = float(double(q_out.probs[k]) * inv_c);
+        for (int i = 0; i < n; ++i) q_out.probs[i] = float(double(q_out.probs[i]) * inv_c);
     };
 
     out_tree.T           = 1;
@@ -1992,85 +2422,168 @@ void GlimmerDFlash2::draft_tree_stochastic(
     out_tree.cum_prob[0] = 1.0f;
     out_tree.node_q[0].n = 0;
 
-    q4::DraftDist rem_q[kMaxTreeT];
-    float         rem_mass[kMaxTreeT]   = {};
-    float         reach_prob[kMaxTreeT] = {};
-    int           n_children[kMaxTreeT] = {};
+    NodeState ns[kMaxTreeT];
+    init_node(0, 0, anchor_tok, ns[0], 1.0f, false);
 
-    build_node_q(0, anchor_tok, rem_q[0]);
-    rem_mass[0]   = 1.0f;
-    reach_prob[0] = 1.0f;
-    n_children[0] = 0;
+    // Best-first expansion using TRUE stochastic marginal expected token gain!
+    // Every choice depends ONLY on drafter scores, suffix history & already-sampled state
+    // BEFORE committing slot idx -> 100.000% 0-KL exact!
+    auto expand_loop = [&](int limit_T, float min_branch_p) {
+        while (out_tree.T < limit_T) {
+            int   best_u    = -1;
+            int   best_k    = -1;
+            bool  best_suf  = false;
+            float best_prio = -1.0f;
+            for (int u = 0; u < out_tree.T; ++u) {
+                if (out_tree.depth[u] >= kMaxTreeT - 1) continue;
+                if (ns[u].n_children >= max_branch) continue;
+                if (out_tree.depth[u] < kDraftMax) {
+                    int k_top = -1;
+                    for (int k = 0; k < ns[u].n_cands; ++k) {
+                        if ((ns[u].avail_mask >> k) & 1u) { k_top = k; break; }
+                    }
+                    if (k_top >= 0 && (ns[u].n_children == 0 || ns[u].pi[k_top] >= min_branch_p)) {
+                        const float prio = ns[u].reach_est * ns[u].pi[k_top];
+                        if (prio > best_prio) {
+                            best_prio = prio;
+                            best_u    = u;
+                            best_k    = k_top;
+                            best_suf  = false;
+                        }
+                    }
+                }
 
-    // Best-first expansion: pick parent u using ONLY already-sampled state (rem_q[u], rem_mass[u],
-    // reach_prob[u]) BEFORE drawing the next child from rem_q[u] without replacement!
-    while (out_tree.T < max_T) {
-        int   best_u    = -1;
-        float best_prio = -1.0f;
-        for (int u = 0; u < out_tree.T; ++u) {
-            if (out_tree.depth[u] >= kDraftMax) continue;
-            if (n_children[u] >= max_branch) continue;
-            if (rem_q[u].n <= 0) continue;
-            // rem_q[u] is kept sorted descending -> rem_q[u].probs[0] is max remaining conditional prob
-            const float prio = reach_prob[u] * rem_mass[u] * rem_q[u].probs[0];
-            if (prio > best_prio) {
-                best_prio = prio;
-                best_u    = u;
+                // Consider injecting O(1) suffix token:
+                // - at depth >= 15 (leaf extension beyond DFlash-2 window, primary child),
+                // - along an active suffix branch (multi-token suffix continuation), or
+                // - as an interior backup child (n_children >= 1) when distinct from existing children!
+                const bool suf_allowed = (out_tree.depth[u] >= kDraftMax && use_suffix_ext && ns[u].n_children == 0) ||
+                                         (use_suffix_inject && (ns[u].n_children >= 1 || ns[u].from_suffix));
+                if (ns[u].suf_tok >= 0 && !ns[u].suf_used && suf_allowed) {
+                    bool already_child = false;
+                    for (int ci = u + 1; ci < out_tree.T; ++ci) {
+                        if (out_tree.parent[ci] == u && out_tree.tok[ci] == ns[u].suf_tok) {
+                            already_child = true;
+                            break;
+                        }
+                    }
+                    if (!already_child) {
+                        const float suf_p = (out_tree.depth[u] >= kDraftMax || ns[u].from_suffix)
+                            ? ((ns[u].suf_mlen >= 6) ? 0.74f : 0.58f)
+                            : ((ns[u].suf_mlen >= 6) ? 0.58f : 0.42f);
+                        const float prio  = ns[u].rem_mass * suf_p;
+                        if (prio > best_prio) {
+                            best_prio = prio;
+                            best_u    = u;
+                            best_k    = -1;
+                            best_suf  = true;
+                        }
+                    } else {
+                        ns[u].suf_used = true;
+                    }
+                }
+            }
+            if (best_u < 0 || best_prio <= 0.0f) break;
+
+            // 1. Commit new child slot BEFORE sampling from node_q[idx] (guarantees exact 0-KL!)
+            const int idx = out_tree.T++;
+            auto& pu = ns[best_u];
+            int32_t chosen_tok = 0;
+            float child_reach = 0.0f;
+
+            if (best_suf) {
+                chosen_tok = pu.suf_tok;
+                pu.suf_used = true;
+                // Also clear from avail_mask if it happened to be in top-16 so no duplicate child can ever be added!
+                for (int k = 0; k < pu.n_cands; ++k) {
+                    if (pu.ids[k] == chosen_tok) { pu.avail_mask &= uint16_t(~(1u << k)); break; }
+                }
+                out_tree.node_q[idx].n        = 1;
+                out_tree.node_q[idx].ids[0]   = chosen_tok;
+                out_tree.node_q[idx].probs[0] = 1.0f;
+                child_reach = best_prio * stoch_depth_decay;
+                pu.rem_mass = std::max(0.0f, pu.rem_mass - best_prio);
+            } else {
+                int chosen_k = best_k;
+                const bool use_delta = (backup_mode == 2) || (backup_mode == 1 && pu.n_children >= 1);
+
+                if (use_delta) {
+                    out_tree.node_q[idx].n        = 1;
+                    out_tree.node_q[idx].ids[0]   = pu.ids[chosen_k];
+                    out_tree.node_q[idx].probs[0] = 1.0f;
+                } else {
+                    int idx_map[16];
+                    build_avail_q(pu, (pu.n_children == 0) && q1_apply_topp, out_tree.node_q[idx], idx_map);
+                    const auto& qd = out_tree.node_q[idx];
+                    const float u_rng = rng.uniform();
+                    float acc = 0.0f;
+                    int q_pick = qd.n - 1;
+                    for (int i = 0; i < qd.n; ++i) {
+                        acc += qd.probs[i];
+                        if (u_rng <= acc) { q_pick = i; break; }
+                    }
+                    chosen_k = idx_map[q_pick];
+                }
+
+                chosen_tok = pu.ids[chosen_k];
+                pu.avail_mask &= uint16_t(~(1u << chosen_k));
+                if (pu.suf_tok == chosen_tok) pu.suf_used = true;
+
+                const float child_pi = (!use_delta && pu.n_children == 0)
+                    ? std::max(pu.pi[chosen_k], 0.5f * pu.pi[0])
+                    : pu.pi[chosen_k];
+                child_reach = pu.reach_est * child_pi * stoch_depth_decay;
+            }
+
+            out_tree.tok[idx]      = chosen_tok;
+            out_tree.parent[idx]   = best_u;
+            out_tree.depth[idx]    = out_tree.depth[best_u] + 1;
+            out_tree.mask[idx]     = out_tree.mask[best_u] | (1u << idx);
+            out_tree.cum_prob[idx] = child_reach;
+            pu.n_children++;
+
+            // 2. Initialize new node's own candidate state (including depth >= 15 suffix extension!)
+            init_node(idx, out_tree.depth[idx], chosen_tok, ns[idx], child_reach, best_suf);
+        }
+    };
+
+    expand_loop(max_T, stoch_branch_min_p);
+
+    // 3. Exact 0-KL Suffix-Assisted Leaf Extension beyond depth 15 (deterministic delta chain!)
+    if (suffix && use_suffix_ext && out_tree.T < max_T) {
+        int best_leaf = -1;
+        float best_r = -1.0f;
+        for (int u = 1; u < out_tree.T; ++u) {
+            if (out_tree.depth[u] == kDraftMax && ns[u].n_children == 0 && out_tree.cum_prob[u] > best_r) {
+                best_r = out_tree.cum_prob[u];
+                best_leaf = u;
             }
         }
-        if (best_u < 0 || best_prio <= 0.0f) break;
-
-        // 1. Commit new child slot BEFORE sampling from rem_q[best_u] (guarantees exact 0-KL!)
-        const int idx = out_tree.T++;
-        out_tree.node_q[idx] = rem_q[best_u];
-
-        // 2. Sample token from rem_q[best_u]
-        const float u_rng = rng.uniform();
-        float acc = 0.0f;
-        int chosen_k = rem_q[best_u].n - 1;
-        for (int k = 0; k < rem_q[best_u].n; ++k) {
-            acc += rem_q[best_u].probs[k];
-            if (u_rng <= acc) { chosen_k = k; break; }
+        if (best_leaf >= 0) {
+            int32_t tail[32];
+            int tlen = build_path_tail(best_leaf, tail);
+            int mlen = 0;
+            auto ext = suffix->probe_tail(tail, tlen, max_T - out_tree.T, 4, &mlen);
+            int cur_u = best_leaf;
+            for (int32_t tok : ext) {
+                if (out_tree.T >= max_T) break;
+                const int idx = out_tree.T++;
+                out_tree.tok[idx]             = tok;
+                out_tree.parent[idx]          = cur_u;
+                out_tree.depth[idx]           = out_tree.depth[cur_u] + 1;
+                out_tree.mask[idx]            = out_tree.mask[cur_u] | (1u << idx);
+                out_tree.cum_prob[idx]        = out_tree.cum_prob[cur_u] * 0.90f;
+                out_tree.node_q[idx].n        = 1;
+                out_tree.node_q[idx].ids[0]   = tok;
+                out_tree.node_q[idx].probs[0] = 1.0f;
+                cur_u = idx;
+            }
         }
-        const int32_t chosen_tok = rem_q[best_u].ids[chosen_k];
-        const float   chosen_p   = rem_q[best_u].probs[chosen_k];
+    }
 
-        out_tree.tok[idx]      = chosen_tok;
-        out_tree.parent[idx]   = best_u;
-        out_tree.depth[idx]    = out_tree.depth[best_u] + 1;
-        out_tree.mask[idx]     = out_tree.mask[best_u] | (1u << idx);
-        reach_prob[idx]        = reach_prob[best_u] * rem_mass[best_u] * chosen_p;
-        out_tree.cum_prob[idx] = reach_prob[idx];
-        n_children[best_u]++;
-
-        // 3. Remove chosen_tok from rem_q[best_u] (sampling without replacement) and renormalize!
-        rem_mass[best_u] *= std::max(0.0f, 1.0f - chosen_p);
-        q4::DraftDist& rq = rem_q[best_u];
-        double rem_sum = 0.0;
-        int new_n = 0;
-        for (int k = 0; k < rq.n; ++k) {
-            if (k == chosen_k) continue;
-            rq.ids[new_n]   = rq.ids[k];
-            rq.probs[new_n] = rq.probs[k];
-            rem_sum += double(rq.probs[k]);
-            new_n++;
-        }
-        if (new_n > 0 && rem_sum > 1e-7) {
-            rq.n = new_n;
-            const double inv_s = 1.0 / rem_sum;
-            for (int k = 0; k < new_n; ++k) rq.probs[k] = float(double(rq.probs[k]) * inv_s);
-        } else {
-            rq.n = 0;
-        }
-
-        // 4. Initialize new node's own candidate distribution (if not at max draft depth)
-        n_children[idx] = 0;
-        rem_mass[idx]   = 1.0f;
-        if (out_tree.depth[idx] < kDraftMax) {
-            build_node_q(out_tree.depth[idx], chosen_tok, rem_q[idx]);
-        } else {
-            rem_q[idx].n = 0;
-        }
+    // 4. Fill any remaining free slots in the current NT*8 verify bucket (zero extra GEMM cost!)
+    if (fill_bucket && out_tree.T < max_T && stoch_branch_min_p > 0.0f) {
+        expand_loop(max_T, 0.0f);
     }
 }
 

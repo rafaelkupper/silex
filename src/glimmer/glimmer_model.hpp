@@ -43,6 +43,11 @@ struct GlimmerLayerWeightsGPU {
     // Column-sliced MLP Down: [6656, inter/TP]
     MatU4S8_MMA  mlp_down;
     MatNVFP4_MMA mlp_down_nv;
+    // Optional 3-bit MSE MLP (opt-in via SILEX_GLIMMER_MLP_U3=<N>, 0 = OFF!)
+    bool         mlp_u3 = false;
+    MatU3S8_MMA  mlp_gate_u3;
+    MatU3S8_MMA  mlp_up_u3;
+    MatU3S8_MMA  mlp_down_u3;
 };
 
 struct GlimmerRankGPU {

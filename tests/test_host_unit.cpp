@@ -1266,6 +1266,81 @@ void test_stochastic_tree_verify_zero_kl() {
     CHECK(avg_multi > avg_single * 1.25, "multi-branch stochastic tree beats single-branch acceptance");
     std::printf("[PASS] test_stochastic_tree_verify_zero_kl (TVD0=%.5f KL0=%.2e acc_multi=%.3f vs single=%.3f)\n",
                 tvd0, kl0, avg_multi, avg_single);
+
+    // Also prove 0-KL exactness of Hybrid mode (stochastic child 0 + deterministic delta backups)
+    // and Lazy ensure_node certification (only certifies visited nodes)!
+    int64_t h_cnt0[V] = {}, h_cnt1[V][V] = {}, h_cnt1_tot[V] = {};
+    int64_t h_acc = 0, lazy_calls = 0;
+    for (int tr = 0; tr < TRIALS; ++tr) {
+        constexpr int T = 8;
+        int32_t   tok[T]    = {0};
+        int32_t   parent[T] = {-1, 0, 0, 0, 1, 1, 2, 2};
+        DraftDist node_q[T] = {};
+        std::vector<ShardedPosDist> pd(T); // deliberately empty until ensure_node populates visited nodes!
+        auto set_delta = [&](int idx, int32_t id) {
+            node_q[idx].n = 1; node_q[idx].ids[0] = id; node_q[idx].probs[0] = 1.0f;
+            tok[idx] = id;
+        };
+        // Root child 1: stochastic from q0_base; children 2,3: deterministic top remaining by q0_base
+        DraftDist rq0 = make_draft_q(q0_base);
+        node_q[1] = rq0;
+        sample_and_remove(rq0, rng, tok[1]);
+        // Pick deterministic best remaining for children 2 & 3
+        auto pick_best_rem = [&](DraftDist& rq) -> int32_t {
+            int bi = 0;
+            for (int k = 1; k < rq.n; ++k) if (rq.probs[k] > rq.probs[bi]) bi = k;
+            int32_t id = rq.ids[bi];
+            int nn = 0;
+            for (int k = 0; k < rq.n; ++k) if (k != bi) { rq.ids[nn] = rq.ids[k]; rq.probs[nn] = rq.probs[k]; nn++; }
+            rq.n = nn;
+            return id;
+        };
+        set_delta(2, pick_best_rem(rq0));
+        set_delta(3, pick_best_rem(rq0));
+
+        double q1_base[V] = {0.20, 0.15, 0.25, 0.10, 0.10, 0.08, 0.07, 0.05};
+        DraftDist rq1 = make_draft_q(q1_base);
+        node_q[4] = rq1; sample_and_remove(rq1, rng, tok[4]);
+        set_delta(5, pick_best_rem(rq1));
+        DraftDist rq2 = make_draft_q(q1_base);
+        node_q[6] = rq2; sample_and_remove(rq2, rng, tok[6]);
+        set_delta(7, pick_best_rem(rq2));
+
+        auto ensure = [&](int u) {
+            lazy_calls++;
+            pd[size_t(u)] = (u == 0) ? d0 : ((u <= 3) ? d1[tok[u]] : d0);
+        };
+        auto dec = SpeculativeSampler::verify_stochastic_tree(pd, tok, parent, node_q, T, sp, rng, ensure);
+        CHECK(!dec.accepted_tokens.empty(), "hybrid tree verify emitted >= 1 token");
+        int y0 = dec.accepted_tokens[0];
+        h_cnt0[y0]++;
+        h_acc += dec.n_draft_accepted;
+        if (dec.accepted_tokens.size() >= 2) {
+            h_cnt1[y0][dec.accepted_tokens[1]]++;
+            h_cnt1_tot[y0]++;
+        }
+    }
+    double h_tvd0 = 0.0, h_kl0 = 0.0;
+    for (int v = 0; v < V; ++v) {
+        double emp = double(h_cnt0[v]) / double(TRIALS);
+        h_tvd0 += 0.5 * std::fabs(emp - p0_true[v]);
+        if (p0_true[v] > 0.0 && emp > 0.0) h_kl0 += p0_true[v] * std::log(p0_true[v] / emp);
+    }
+    CHECK(h_tvd0 < 0.005, "hybrid stochastic tree level-1 TVD < 0.005");
+    CHECK(h_kl0  < 2e-4,  "hybrid stochastic tree level-1 KL < 2e-4");
+    for (int y0 : {0, 1}) {
+        if (h_cnt1_tot[y0] > 5000) {
+            double tvd1 = 0.0;
+            for (int v = 0; v < V; ++v) {
+                double emp = double(h_cnt1[y0][v]) / double(h_cnt1_tot[y0]);
+                tvd1 += 0.5 * std::fabs(emp - p1_true[y0][v]);
+            }
+            CHECK(tvd1 < 0.015, "hybrid stochastic tree level-2 conditional TVD < 0.015");
+        }
+    }
+    CHECK(lazy_calls < int64_t(TRIALS) * 4, "lazy ensure_node only certified visited nodes");
+    std::printf("[PASS] test_hybrid_stochastic_tree_zero_kl (TVD0=%.5f KL0=%.2e acc=%.3f lazy_avg=%.2f/8)\n",
+                h_tvd0, h_kl0, double(h_acc) / TRIALS, double(lazy_calls) / TRIALS);
 }
 
 } // namespace

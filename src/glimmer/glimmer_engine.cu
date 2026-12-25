@@ -131,6 +131,10 @@ bool GlimmerEngine::init(const GlimmerModel* model, int max_seq, bool use_graphs
         alloc_dev(&s.d_q_buf,    size_t(kPrefillChunkMax) * size_t(Q_dim));
         alloc_dev(&s.d_attn_f16, size_t(kPrefillChunkMax) * size_t(Q_dim));
         alloc_dev(&s.d_mlp_mid,  size_t(kPrefillChunkMax) * size_t(inter_loc));
+        alloc_dev(&s.d_xpk,      size_t(std::max(GlimmerConfig::kEmbd, inter_loc) / 16) * 4ULL * 32ULL);
+        alloc_dev(&s.d_xpk_mlp,  size_t(inter_loc / 16) * 4ULL * 32ULL);
+        alloc_dev(&s.d_qpk,      size_t(GlimmerConfig::kEmbd / 64) * 4ULL * 32ULL);
+        alloc_dev(&s.d_qpk_mlp,  size_t(inter_loc / 64) * 4ULL * 32ULL);
         const size_t max_k_act = size_t(std::max(GlimmerConfig::kEmbd, inter_loc));
         alloc_dev(&s.d_act.q,     size_t(kPrefillChunkMax) * max_k_act);
         alloc_dev(&s.d_act.sc,    size_t(kPrefillChunkMax) * (max_k_act / 64ULL));
@@ -278,7 +282,8 @@ void GlimmerEngine::destroy() {
         auto ch = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
         cf(s.d_page_tbl); cf(s.d_ragged_page_tbl); cf(s.d_step_pkt); cf(s.d_batch_pkt); cf(s.d_ragged_pkt);
         cf(s.d_residual); cf(s.d_h_f16); cf(s.d_delta); cf(s.d_qkv_gate);
-        cf(s.d_q_buf); cf(s.d_attn_f16); cf(s.d_mlp_mid);
+        cf(s.d_q_buf); cf(s.d_attn_f16); cf(s.d_mlp_mid); cf(s.d_xpk); cf(s.d_xpk_mlp);
+        cf(s.d_qpk); cf(s.d_qpk_mlp);
         cf(s.d_act.q); cf(s.d_act.sc); cf(s.d_act.bias8); cf(s.d_act.meta);
         cf(s.d_act_mlp.q); cf(s.d_act_mlp.sc); cf(s.d_act_mlp.bias8); cf(s.d_act_mlp.meta);
         cf(s.d_ar_arr); cf(s.d_ar_peer);
@@ -648,6 +653,8 @@ int GlimmerEngine::try_restore_prefix(int sid, const int32_t* toks, int n, bool 
     if (need_df2) {
         df2_->restore_kv_snapshot(e.d_df2_kv[0], tp_ == 2 ? e.d_df2_kv[1] : nullptr, L,
                                   st_[0].stream, tp_ == 2 ? st_[1].stream : nullptr);
+        df2_->reset_high_ids();
+        df2_->register_high_ids(toks, L);
     }
 
     sl.pos = L;
@@ -775,7 +782,7 @@ void GlimmerEngine::enqueue_ar_and_prn(
     int r, int T, bool is_prefill,
     const float* post_w, const float* next_w,
     float* tap_ptr, int tap_stride, int tap_off,
-    bool out_f16
+    bool out_f16, bool out_xpk, bool out_i8_kpk
 ) {
     GlimmerRankState& s = st_[r];
     cudaStream_t st     = s.stream;
@@ -857,8 +864,19 @@ void GlimmerEngine::enqueue_ar_and_prn(
         }
     }
     if (out_f16) {
-        k_glimmer_post_res_prenorm<<<T, 256, 0, st>>>(
-            s.d_residual, s.d_delta, post_w, next_w, s.d_h_f16, tap_ptr, tap_stride, tap_off);
+        if (out_xpk && (T == 8 || T == 16 || T == 24 || T == 32)) {
+            if (T == 8)       k_glimmer_post_res_prenorm_xpk<1><<<T, 256, 0, st>>>(s.d_residual, s.d_delta, post_w, next_w, s.d_xpk, tap_ptr, tap_stride, tap_off);
+            else if (T == 16) k_glimmer_post_res_prenorm_xpk<2><<<T, 256, 0, st>>>(s.d_residual, s.d_delta, post_w, next_w, s.d_xpk, tap_ptr, tap_stride, tap_off);
+            else if (T == 24) k_glimmer_post_res_prenorm_xpk<3><<<T, 256, 0, st>>>(s.d_residual, s.d_delta, post_w, next_w, s.d_xpk, tap_ptr, tap_stride, tap_off);
+            else              k_glimmer_post_res_prenorm_xpk<4><<<T, 256, 0, st>>>(s.d_residual, s.d_delta, post_w, next_w, s.d_xpk, tap_ptr, tap_stride, tap_off);
+        } else {
+            k_glimmer_post_res_prenorm<<<T, 256, 0, st>>>(
+                s.d_residual, s.d_delta, post_w, next_w, s.d_h_f16, tap_ptr, tap_stride, tap_off);
+        }
+    } else if (out_i8_kpk && (T == 8 || T == 16 || T == 24)) {
+        if (T == 8)       k_glimmer_post_res_prenorm_i8_kpk<1><<<T, 256, 0, st>>>(s.d_residual, s.d_delta, post_w, next_w, s.d_qpk, s.d_act.meta, tap_ptr, tap_stride, tap_off);
+        else if (T == 16) k_glimmer_post_res_prenorm_i8_kpk<2><<<T, 256, 0, st>>>(s.d_residual, s.d_delta, post_w, next_w, s.d_qpk, s.d_act.meta, tap_ptr, tap_stride, tap_off);
+        else              k_glimmer_post_res_prenorm_i8_kpk<3><<<T, 256, 0, st>>>(s.d_residual, s.d_delta, post_w, next_w, s.d_qpk, s.d_act.meta, tap_ptr, tap_stride, tap_off);
     } else {
         k_glimmer_post_res_prenorm_i8_g64<<<T, 256, 0, st>>>(
             s.d_residual, s.d_delta, post_w, next_w, s.d_act, tap_ptr, tap_stride, tap_off);
@@ -966,13 +984,21 @@ void GlimmerEngine::enqueue_layers_t1(int r, bool record_taps) {
         enqueue_ar_and_prn(r, 1, /*is_prefill=*/false, lw.post_attn_ln, lw.pre_ffn_ln, nullptr, 0, 0, nv_gu);
 
         // 4. Fused MLP Gate+Up+SiLU -> MLP Down
-        if (nv_gu) launch_mlp_gate_up_silu_nvfp4_mma(lw.mlp_gate_nv, lw.mlp_up_nv, s.d_h_f16, s.d_mlp_mid, 1, st);
-        else       launch_mlp_gate_up_silu_u4s8_mma(lw.mlp_gate,     lw.mlp_up,    s.d_act,   s.d_mlp_mid, 1, st);
-        if (nv_down) {
-            launch_gemm_nvfp4_mma<0>(lw.mlp_down_nv, s.d_mlp_mid, s.d_delta, 1, st);
+        if (lw.mlp_u3) {
+            k_mlp_gate_up_silu_u3s8_mma_sk4<1><<<lw.mlp_gate_u3.rows / 16, 128, 0, st>>>(
+                lw.mlp_gate_u3, lw.mlp_up_u3, s.d_act, s.d_mlp_mid, 1);
+            quantize_f16_to_i8_g64(s.d_mlp_mid, s.d_act_mlp, 1, lw.mlp_down_u3.cols, st);
+            k_gemm_u3s8_mma_2mt_sk4<1, 0><<<(lw.mlp_down_u3.rows + 31) / 32, 128, 0, st>>>(
+                lw.mlp_down_u3, s.d_act_mlp, s.d_delta, 1);
         } else {
-            quantize_f16_to_i8_g64(s.d_mlp_mid, s.d_act_mlp, 1, lw.mlp_down.cols, st);
-            launch_gemm_u4s8_mma<0>(lw.mlp_down, s.d_act_mlp, s.d_delta, 1, st);
+            if (nv_gu) launch_mlp_gate_up_silu_nvfp4_mma(lw.mlp_gate_nv, lw.mlp_up_nv, s.d_h_f16, s.d_mlp_mid, 1, st);
+            else       launch_mlp_gate_up_silu_u4s8_mma(lw.mlp_gate,     lw.mlp_up,    s.d_act,   s.d_mlp_mid, 1, st);
+            if (nv_down) {
+                launch_gemm_nvfp4_mma<0>(lw.mlp_down_nv, s.d_mlp_mid, s.d_delta, 1, st);
+            } else {
+                quantize_f16_to_i8_g64(s.d_mlp_mid, s.d_act_mlp, 1, lw.mlp_down.cols, st);
+                launch_gemm_u4s8_mma<0>(lw.mlp_down, s.d_act_mlp, s.d_delta, 1, st);
+            }
         }
 
         // 5. [TP=2 fused AllReduce] + Post-FFN-Norm + Residual + Optional Tap + Next Pre-Norm
@@ -1036,6 +1062,13 @@ void GlimmerEngine::enqueue_layers_batch(int r, int T, bool is_prefill, bool rec
     const bool nv_down = model_->use_nvfp4(kNvMlpDown);
     const bool nv_lm   = model_->use_nvfp4(kNvLmHead);
 
+    const bool fused_xpk = (!is_prefill && tp_ == 1 && nvfp4_use_f16_acc() && nvfp4_use_kpack() &&
+                            (T == 8 || T == 16 || T == 24 || T == 32));
+    const bool can_i8_kpk = (!is_prefill && tp_ == 1 && (T == 8 || T == 16 || T == 24));
+    const bool kpk_qkv    = can_i8_kpk && !nv_qkv;
+    const bool kpk_o      = can_i8_kpk && !nv_o;
+    const bool fused_i8_kpk = can_i8_kpk && !nv_gu && !nv_down;
+    const bool kpk_lm     = can_i8_kpk && !nv_lm && !fused_greedy_lm;
     if (!is_prefill) {
         k_glimmer_emb_lookup_normed<<<T, 256, 0, st>>>(
             s.d_tok_ids, gm.d_emb_u8, gm.d_emb_sc, gm.d_emb_s2, s.d_residual);
@@ -1043,6 +1076,11 @@ void GlimmerEngine::enqueue_layers_batch(int r, int T, bool is_prefill, bool rec
     if (nv_qkv) {
         k_glimmer_rmsnorm_f32_to_f16<<<T, 256, 0, st>>>(
             s.d_residual, gm.layers[0].input_ln, s.d_h_f16, GlimmerConfig::kRmsEps);
+        if (fused_xpk) launch_pack_x_f16_nvfp4(s.d_h_f16, s.d_xpk, T, GlimmerConfig::kEmbd, st);
+    } else if (kpk_qkv) {
+        if (T == 8)       k_glimmer_rmsnorm_f32_to_i8_kpk<1><<<T, 256, 0, st>>>(s.d_residual, gm.layers[0].input_ln, s.d_qpk, s.d_act.meta, GlimmerConfig::kRmsEps);
+        else if (T == 16) k_glimmer_rmsnorm_f32_to_i8_kpk<2><<<T, 256, 0, st>>>(s.d_residual, gm.layers[0].input_ln, s.d_qpk, s.d_act.meta, GlimmerConfig::kRmsEps);
+        else              k_glimmer_rmsnorm_f32_to_i8_kpk<3><<<T, 256, 0, st>>>(s.d_residual, gm.layers[0].input_ln, s.d_qpk, s.d_act.meta, GlimmerConfig::kRmsEps);
     } else {
         k_glimmer_rmsnorm_f32_to_i8_g64<<<T, 256, 0, st>>>(
             s.d_residual, gm.layers[0].input_ln, s.d_act, GlimmerConfig::kRmsEps);
@@ -1055,8 +1093,17 @@ void GlimmerEngine::enqueue_layers_batch(int r, int T, bool is_prefill, bool rec
         const int  gi      = GlimmerConfig::global_idx(il);
 
         // 1. Fused QKV + Gate
-        if (nv_qkv) launch_gemm_nvfp4_mma<0>(lw.qkv_gate_nv, s.d_h_f16, s.d_qkv_gate, T, st);
-        else        launch_gemm_u4s8_mma<0>(lw.qkv_gate,     s.d_act,   s.d_qkv_gate, T, st);
+        uint2* xpk = (!is_prefill && T >= 2 && T <= kMaxVerifyT) ? s.d_xpk : nullptr;
+        if (nv_qkv) {
+            launch_gemm_nvfp4_mma<0>(lw.qkv_gate_nv, s.d_h_f16, s.d_qkv_gate, T, st, xpk, fused_xpk);
+        } else if (kpk_qkv) {
+            const int blocks = (lw.qkv_gate.rows + 31) / 32;
+            if (T == 8)       k_gemm_u4s8_mma_2mt_sk4_kpk<1, 0><<<blocks, 128, 0, st>>>(lw.qkv_gate, s.d_qpk, s.d_act.meta, s.d_qkv_gate, T);
+            else if (T == 16) k_gemm_u4s8_mma_2mt_sk4_kpk<2, 0><<<blocks, 128, 0, st>>>(lw.qkv_gate, s.d_qpk, s.d_act.meta, s.d_qkv_gate, T);
+            else              k_gemm_u4s8_mma_2mt_sk4_kpk<3, 0><<<blocks, 128, 0, st>>>(lw.qkv_gate, s.d_qpk, s.d_act.meta, s.d_qkv_gate, T);
+        } else {
+            launch_gemm_u4s8_mma<0>(lw.qkv_gate, s.d_act, s.d_qkv_gate, T, st);
+        }
 
         // 2. QK Prep + Store + Attention + Gated Epilogue
         if (tp_ == 1) {
@@ -1070,13 +1117,31 @@ void GlimmerEngine::enqueue_layers_batch(int r, int T, bool is_prefill, bool rec
                         nullptr, nullptr, nullptr, nullptr, nullptr, pos_base, slot_id, s.d_attn_f16);
                     if (!nv_o) quantize_f16_to_i8_g64(s.d_attn_f16, s.d_act, T, lw.o_proj.cols, st);
                 } else {
-                    k_glimmer_attn_tc_splitk<1, true, 2, GlimmerBatchPacket><<<dim3(H_kv, split_k, (T + 1) / 2), 64, 0, st>>>(
-                        s.d_q_buf, s.d_local_k[li], s.d_local_v[li],
-                        nullptr, nullptr, nullptr, nullptr, nullptr, s.d_batch_pkt,
-                        s.d_split_o, s.d_split_m, s.d_split_l, split_k);
+                    if (T >= 4) {
+                        k_glimmer_attn_tc_splitk<1, true, 4, GlimmerBatchPacket><<<dim3(H_kv, split_k, (T + 3) / 4), 128, 0, st>>>(
+                            s.d_q_buf, s.d_local_k[li], s.d_local_v[li],
+                            nullptr, nullptr, nullptr, nullptr, nullptr, s.d_batch_pkt,
+                            s.d_split_o, s.d_split_m, s.d_split_l, split_k);
+                    } else {
+                        k_glimmer_attn_tc_splitk<1, true, 2, GlimmerBatchPacket><<<dim3(H_kv, split_k, (T + 1) / 2), 64, 0, st>>>(
+                            s.d_q_buf, s.d_local_k[li], s.d_local_v[li],
+                            nullptr, nullptr, nullptr, nullptr, nullptr, s.d_batch_pkt,
+                            s.d_split_o, s.d_split_m, s.d_split_l, split_k);
+                    }
                     if (nv_o) {
-                        k_glimmer_attn_merge_gate_f16<1><<<dim3(H_q, T), 128, 0, st>>>(
-                            s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_attn_f16, split_k);
+                        if (fused_xpk) {
+                            if (T == 8)       k_glimmer_attn_merge_gate_xpk<1, 1><<<dim3(H_q, T), 64, 0, st>>>(s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_xpk, split_k);
+                            else if (T == 16) k_glimmer_attn_merge_gate_xpk<1, 2><<<dim3(H_q, T), 64, 0, st>>>(s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_xpk, split_k);
+                            else if (T == 24) k_glimmer_attn_merge_gate_xpk<1, 3><<<dim3(H_q, T), 64, 0, st>>>(s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_xpk, split_k);
+                            else              k_glimmer_attn_merge_gate_xpk<1, 4><<<dim3(H_q, T), 64, 0, st>>>(s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_xpk, split_k);
+                        } else {
+                            k_glimmer_attn_merge_gate_f16<1><<<dim3(H_q, T), 128, 0, st>>>(
+                                s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_attn_f16, split_k);
+                        }
+                    } else if (kpk_o) {
+                        if (T == 8)       k_glimmer_attn_merge_gate_i8_kpk<1, 1><<<dim3(H_q, T), 64, 0, st>>>(s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_qpk, s.d_act.meta, split_k);
+                        else if (T == 16) k_glimmer_attn_merge_gate_i8_kpk<1, 2><<<dim3(H_q, T), 64, 0, st>>>(s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_qpk, s.d_act.meta, split_k);
+                        else              k_glimmer_attn_merge_gate_i8_kpk<1, 3><<<dim3(H_q, T), 64, 0, st>>>(s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_qpk, s.d_act.meta, split_k);
                     } else {
                         k_glimmer_attn_merge_gate_i8_g64<1><<<dim3(H_q, T), 64, 0, st>>>(
                             s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_act, split_k);
@@ -1091,14 +1156,33 @@ void GlimmerEngine::enqueue_layers_batch(int r, int T, bool is_prefill, bool rec
                     prefill_global<1>(s, gi, T, pos_base, slot_id, tc_prefill_);
                     if (!nv_o) quantize_f16_to_i8_g64(s.d_attn_f16, s.d_act, T, lw.o_proj.cols, st);
                 } else {
-                    k_glimmer_attn_tc_splitk<1, false, 2, GlimmerBatchPacket><<<dim3(H_kv, split_k, (T + 1) / 2), 64, 0, st>>>(
-                        s.d_q_buf, nullptr, nullptr,
-                        s.d_glob_k_qs[gi], s.d_glob_k_d[gi], s.d_glob_v_qs[gi], s.d_glob_v_d[gi],
-                        s.d_page_tbl, s.d_batch_pkt,
-                        s.d_split_o, s.d_split_m, s.d_split_l, split_k);
+                    if (T >= 4) {
+                        k_glimmer_attn_tc_splitk<1, false, 4, GlimmerBatchPacket><<<dim3(H_kv, split_k, (T + 3) / 4), 128, 0, st>>>(
+                            s.d_q_buf, nullptr, nullptr,
+                            s.d_glob_k_qs[gi], s.d_glob_k_d[gi], s.d_glob_v_qs[gi], s.d_glob_v_d[gi],
+                            s.d_page_tbl, s.d_batch_pkt,
+                            s.d_split_o, s.d_split_m, s.d_split_l, split_k);
+                    } else {
+                        k_glimmer_attn_tc_splitk<1, false, 2, GlimmerBatchPacket><<<dim3(H_kv, split_k, (T + 1) / 2), 64, 0, st>>>(
+                            s.d_q_buf, nullptr, nullptr,
+                            s.d_glob_k_qs[gi], s.d_glob_k_d[gi], s.d_glob_v_qs[gi], s.d_glob_v_d[gi],
+                            s.d_page_tbl, s.d_batch_pkt,
+                            s.d_split_o, s.d_split_m, s.d_split_l, split_k);
+                    }
                     if (nv_o) {
-                        k_glimmer_attn_merge_gate_f16<1><<<dim3(H_q, T), 128, 0, st>>>(
-                            s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_attn_f16, split_k);
+                        if (fused_xpk) {
+                            if (T == 8)       k_glimmer_attn_merge_gate_xpk<1, 1><<<dim3(H_q, T), 64, 0, st>>>(s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_xpk, split_k);
+                            else if (T == 16) k_glimmer_attn_merge_gate_xpk<1, 2><<<dim3(H_q, T), 64, 0, st>>>(s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_xpk, split_k);
+                            else if (T == 24) k_glimmer_attn_merge_gate_xpk<1, 3><<<dim3(H_q, T), 64, 0, st>>>(s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_xpk, split_k);
+                            else              k_glimmer_attn_merge_gate_xpk<1, 4><<<dim3(H_q, T), 64, 0, st>>>(s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_xpk, split_k);
+                        } else {
+                            k_glimmer_attn_merge_gate_f16<1><<<dim3(H_q, T), 128, 0, st>>>(
+                                s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_attn_f16, split_k);
+                        }
+                    } else if (kpk_o) {
+                        if (T == 8)       k_glimmer_attn_merge_gate_i8_kpk<1, 1><<<dim3(H_q, T), 64, 0, st>>>(s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_qpk, s.d_act.meta, split_k);
+                        else if (T == 16) k_glimmer_attn_merge_gate_i8_kpk<1, 2><<<dim3(H_q, T), 64, 0, st>>>(s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_qpk, s.d_act.meta, split_k);
+                        else              k_glimmer_attn_merge_gate_i8_kpk<1, 3><<<dim3(H_q, T), 64, 0, st>>>(s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_qpk, s.d_act.meta, split_k);
                     } else {
                         k_glimmer_attn_merge_gate_i8_g64<1><<<dim3(H_q, T), 64, 0, st>>>(
                             s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_act, split_k);
@@ -1154,46 +1238,129 @@ void GlimmerEngine::enqueue_layers_batch(int r, int T, bool is_prefill, bool rec
         }
 
         // 3. O_proj + [TP=2 Fused AR+PostNorm+Res+PreNorm]
-        if (nv_o) launch_gemm_nvfp4_mma<0>(lw.o_proj_nv, s.d_attn_f16, s.d_delta, T, st);
-        else      launch_gemm_u4s8_mma<0>(lw.o_proj,     s.d_act,      s.d_delta, T, st);
-        enqueue_ar_and_prn(r, T, is_prefill, lw.post_attn_ln, lw.pre_ffn_ln, nullptr, 0, 0, nv_gu);
+        if (nv_o) {
+            launch_gemm_nvfp4_mma<0>(lw.o_proj_nv, s.d_attn_f16, s.d_delta, T, st, xpk, fused_xpk);
+        } else if (kpk_o) {
+            const int blocks = (lw.o_proj.rows + 31) / 32;
+            if (T == 8)       k_gemm_u4s8_mma_2mt_sk4_kpk<1, 0><<<blocks, 128, 0, st>>>(lw.o_proj, s.d_qpk, s.d_act.meta, s.d_delta, T);
+            else if (T == 16) k_gemm_u4s8_mma_2mt_sk4_kpk<2, 0><<<blocks, 128, 0, st>>>(lw.o_proj, s.d_qpk, s.d_act.meta, s.d_delta, T);
+            else              k_gemm_u4s8_mma_2mt_sk4_kpk<3, 0><<<blocks, 128, 0, st>>>(lw.o_proj, s.d_qpk, s.d_act.meta, s.d_delta, T);
+        } else {
+            launch_gemm_u4s8_mma<0>(lw.o_proj, s.d_act, s.d_delta, T, st);
+        }
+        enqueue_ar_and_prn(r, T, is_prefill, lw.post_attn_ln, lw.pre_ffn_ln, nullptr, 0, 0, nv_gu, fused_xpk && nv_gu, fused_i8_kpk);
 
         // 4. Fused MLP Gate+Up+SiLU -> MLP Down + [TP=2 Fused AR+PostNorm+Res+Tap+PreNorm]
-        if (nv_gu) {
-            launch_mlp_gate_up_silu_nvfp4_mma(lw.mlp_gate_nv, lw.mlp_up_nv, s.d_h_f16, s.d_mlp_mid, T, st);
-            if (!nv_down) quantize_f16_to_i8_g64(s.d_mlp_mid, s.d_act_mlp, T, lw.mlp_down.cols, st);
-        } else {
-            if (!is_prefill && !nv_down) {
-                launch_mlp_gate_up_silu_to_i8_g64(lw.mlp_gate, lw.mlp_up, s.d_act, s.d_mlp_mid, s.d_act_mlp, T, st);
+        const bool fused_mlp_xpk = (fused_xpk && nv_gu && nv_down);
+        if (lw.mlp_u3) {
+            if (fused_i8_kpk) {
+                const int blocks_dn = (lw.mlp_down_u3.rows + 31) / 32;
+                if (T == 8) {
+                    k_mlp_gu_silu_u3_4w_nosk_kpk<1><<<lw.mlp_gate_u3.rows / 64, 128, 0, st>>>(lw.mlp_gate_u3, lw.mlp_up_u3, s.d_qpk, s.d_act.meta, s.d_qpk_mlp, s.d_act_mlp.meta, T);
+                    k_gemm_u3s8_mma_2mt_sk4_kpk<1, 0><<<blocks_dn, 128, 0, st>>>(lw.mlp_down_u3, s.d_qpk_mlp, s.d_act_mlp.meta, s.d_delta, T);
+                } else if (T == 16) {
+                    k_mlp_gu_silu_u3_4w_nosk_kpk<2><<<lw.mlp_gate_u3.rows / 64, 128, 0, st>>>(lw.mlp_gate_u3, lw.mlp_up_u3, s.d_qpk, s.d_act.meta, s.d_qpk_mlp, s.d_act_mlp.meta, T);
+                    k_gemm_u3s8_mma_2mt_sk4_kpk<2, 0><<<blocks_dn, 128, 0, st>>>(lw.mlp_down_u3, s.d_qpk_mlp, s.d_act_mlp.meta, s.d_delta, T);
+                } else {
+                    k_mlp_gu_silu_u3_4w_nosk_kpk<3><<<lw.mlp_gate_u3.rows / 64, 128, 0, st>>>(lw.mlp_gate_u3, lw.mlp_up_u3, s.d_qpk, s.d_act.meta, s.d_qpk_mlp, s.d_act_mlp.meta, T);
+                    k_gemm_u3s8_mma_2mt_sk4_kpk<3, 0><<<blocks_dn, 128, 0, st>>>(lw.mlp_down_u3, s.d_qpk_mlp, s.d_act_mlp.meta, s.d_delta, T);
+                }
+            } else if (!is_prefill && T <= 24) {
+                const int blocks_dn = (lw.mlp_down_u3.rows + 31) / 32;
+                if (T <= 8) {
+                    k_mlp_gate_up_silu_u3s8_mma_sk4<1><<<lw.mlp_gate_u3.rows / 16, 128, 0, st>>>(lw.mlp_gate_u3, lw.mlp_up_u3, s.d_act, s.d_mlp_mid, T);
+                    quantize_f16_to_i8_g64(s.d_mlp_mid, s.d_act_mlp, T, lw.mlp_down_u3.cols, st);
+                    k_gemm_u3s8_mma_2mt_sk4<1, 0><<<blocks_dn, 128, 0, st>>>(lw.mlp_down_u3, s.d_act_mlp, s.d_delta, T);
+                } else if (T <= 16) {
+                    k_mlp_gate_up_silu_u3s8_mma_sk4<2><<<lw.mlp_gate_u3.rows / 16, 128, 0, st>>>(lw.mlp_gate_u3, lw.mlp_up_u3, s.d_act, s.d_mlp_mid, T);
+                    quantize_f16_to_i8_g64(s.d_mlp_mid, s.d_act_mlp, T, lw.mlp_down_u3.cols, st);
+                    k_gemm_u3s8_mma_2mt_sk4<2, 0><<<blocks_dn, 128, 0, st>>>(lw.mlp_down_u3, s.d_act_mlp, s.d_delta, T);
+                } else {
+                    k_mlp_gate_up_silu_u3s8_mma_sk4<3><<<lw.mlp_gate_u3.rows / 16, 128, 0, st>>>(lw.mlp_gate_u3, lw.mlp_up_u3, s.d_act, s.d_mlp_mid, T);
+                    quantize_f16_to_i8_g64(s.d_mlp_mid, s.d_act_mlp, T, lw.mlp_down_u3.cols, st);
+                    k_gemm_u3s8_mma_2mt_sk4<3, 0><<<blocks_dn, 128, 0, st>>>(lw.mlp_down_u3, s.d_act_mlp, s.d_delta, T);
+                }
             } else {
-                launch_mlp_gate_up_silu_u4s8_mma(lw.mlp_gate, lw.mlp_up, s.d_act, s.d_mlp_mid, T, st);
-                if (!nv_down) quantize_f16_to_i8_g64(s.d_mlp_mid, s.d_act_mlp, T, lw.mlp_down.cols, st);
+                const dim3 grid_gu((lw.mlp_gate_u3.rows + 31) / 32, (T + 63) / 64);
+                k_mlp_gate_up_silu_u3s8_mma_prefill<<<grid_gu, 128, 0, st>>>(lw.mlp_gate_u3, lw.mlp_up_u3, s.d_act, s.d_mlp_mid, T);
+                quantize_f16_to_i8_g64(s.d_mlp_mid, s.d_act_mlp, T, lw.mlp_down_u3.cols, st);
+                const dim3 grid_dn((lw.mlp_down_u3.rows + 63) / 64, (T + 63) / 64);
+                k_gemm_u3s8_mma_prefill<0><<<grid_dn, 128, 0, st>>>(lw.mlp_down_u3, s.d_act_mlp, s.d_delta, T);
+            }
+        } else {
+            if (nv_gu) {
+                if (fused_mlp_xpk) {
+                    launch_mlp_gate_up_silu_nvfp4_mma_to_xpk(lw.mlp_gate_nv, lw.mlp_up_nv, s.d_xpk, s.d_xpk_mlp, T, st);
+                } else {
+                    launch_mlp_gate_up_silu_nvfp4_mma(lw.mlp_gate_nv, lw.mlp_up_nv, s.d_h_f16, s.d_mlp_mid, T, st, xpk, fused_xpk);
+                    if (!nv_down) quantize_f16_to_i8_g64(s.d_mlp_mid, s.d_act_mlp, T, lw.mlp_down.cols, st);
+                }
+            } else if (fused_i8_kpk) {
+                if (T == 8)       k_mlp_gu_silu_i8_4w_nosk_kpk<1><<<lw.mlp_gate.rows / 64, 128, 0, st>>>(lw.mlp_gate, lw.mlp_up, s.d_qpk, s.d_act.meta, s.d_qpk_mlp, s.d_act_mlp.meta, T);
+                else if (T == 16) k_mlp_gu_silu_i8_4w_nosk_kpk<2><<<lw.mlp_gate.rows / 64, 128, 0, st>>>(lw.mlp_gate, lw.mlp_up, s.d_qpk, s.d_act.meta, s.d_qpk_mlp, s.d_act_mlp.meta, T);
+                else              k_mlp_gu_silu_i8_4w_nosk_kpk<3><<<lw.mlp_gate.rows / 64, 128, 0, st>>>(lw.mlp_gate, lw.mlp_up, s.d_qpk, s.d_act.meta, s.d_qpk_mlp, s.d_act_mlp.meta, T);
+            } else {
+                if (!is_prefill && !nv_down) {
+                    launch_mlp_gate_up_silu_to_i8_g64(lw.mlp_gate, lw.mlp_up, s.d_act, s.d_mlp_mid, s.d_act_mlp, T, st);
+                } else {
+                    launch_mlp_gate_up_silu_u4s8_mma(lw.mlp_gate, lw.mlp_up, s.d_act, s.d_mlp_mid, T, st);
+                    if (!nv_down) quantize_f16_to_i8_g64(s.d_mlp_mid, s.d_act_mlp, T, lw.mlp_down.cols, st);
+                }
+            }
+            if (nv_down) {
+                launch_gemm_nvfp4_mma<0>(lw.mlp_down_nv, s.d_mlp_mid, s.d_delta, T, st, fused_mlp_xpk ? s.d_xpk_mlp : xpk, fused_mlp_xpk);
+            } else if (fused_i8_kpk) {
+                const int blocks = (lw.mlp_down.rows + 31) / 32;
+                if (T == 8)       k_gemm_u4s8_mma_2mt_sk4_kpk<1, 0><<<blocks, 128, 0, st>>>(lw.mlp_down, s.d_qpk_mlp, s.d_act_mlp.meta, s.d_delta, T);
+                else if (T == 16) k_gemm_u4s8_mma_2mt_sk4_kpk<2, 0><<<blocks, 128, 0, st>>>(lw.mlp_down, s.d_qpk_mlp, s.d_act_mlp.meta, s.d_delta, T);
+                else              k_gemm_u4s8_mma_2mt_sk4_kpk<3, 0><<<blocks, 128, 0, st>>>(lw.mlp_down, s.d_qpk_mlp, s.d_act_mlp.meta, s.d_delta, T);
+            } else {
+                launch_gemm_u4s8_mma<0>(lw.mlp_down, s.d_act_mlp, s.d_delta, T, st);
             }
         }
-        if (nv_down) launch_gemm_nvfp4_mma<0>(lw.mlp_down_nv, s.d_mlp_mid, s.d_delta, T, st);
-        else         launch_gemm_u4s8_mma<0>(lw.mlp_down,     s.d_act_mlp, s.d_delta, T, st);
 
-        const bool next_f16 = (il + 1 < GlimmerConfig::kLayers) ? nv_qkv : nv_lm;
+        const bool next_f16    = (il + 1 < GlimmerConfig::kLayers) ? nv_qkv : nv_lm;
+        const bool next_i8_kpk = (il + 1 < GlimmerConfig::kLayers) ? kpk_qkv : kpk_lm;
         const float* next_w = (il + 1 < GlimmerConfig::kLayers) ? gm.layers[il + 1].input_ln : gm.final_norm;
         const int tap_idx   = record_taps ? tap_slot_for_layer(il) : -1;
         float* tap_ptr      = (tap_idx >= 0) ? s.d_taps : nullptr;
         const int tap_off   = (tap_idx >= 0) ? (tap_idx * GlimmerConfig::kEmbd) : 0;
         enqueue_ar_and_prn(r, T, is_prefill, lw.post_ffn_ln, next_w,
-                           tap_ptr, GlimmerConfig::kDf2NumTaps * GlimmerConfig::kEmbd, tap_off, next_f16);
+                           tap_ptr, GlimmerConfig::kDf2NumTaps * GlimmerConfig::kEmbd, tap_off, next_f16, fused_xpk && next_f16, next_i8_kpk);
     }
 
-    // For verify (T <= 24): run fused greedy LM head argmax (ZERO d_logits/tanh!) or full logits + argmax
+    // For verify (T <= kMaxVerifyT): run fused greedy LM head argmax (ZERO d_logits/tanh!) or full logits for stochastic
     if (!is_prefill) {
+        uint2* xpk_lm = (T >= 2 && T <= kMaxVerifyT) ? s.d_xpk : nullptr;
         if (fused_greedy_lm) {
-            if (nv_lm) launch_gemm_nvfp4_mma<3>(gm.lm_head_nv, s.d_h_f16, s.d_argmax_packed, T, st);
+            if (nv_lm) launch_gemm_nvfp4_mma<3>(gm.lm_head_nv, s.d_h_f16, s.d_argmax_packed, T, st, xpk_lm, fused_xpk);
             else       launch_gemm_u4s8_mma<3>(gm.lm_head,     s.d_act,   s.d_argmax_packed, T, st);
         } else {
-            if (nv_lm) launch_gemm_nvfp4_mma<1>(gm.lm_head_nv, s.d_h_f16, s.d_logits, T, st);
-            else       launch_gemm_u4s8_mma<1>(gm.lm_head,     s.d_act,   s.d_logits, T, st);
-            k_glimmer_argmax_stage1<<<dim3(64, T), 256, 0, st>>>(
-                s.d_logits, s.d_argmax_blk_v, s.d_argmax_blk_i, gm.lm_rows, gm.lm_row_offset);
-            k_glimmer_argmax_stage2<<<T, 64, 0, st>>>(
-                s.d_argmax_blk_v, s.d_argmax_blk_i, s.d_argmax_v, s.d_argmax_i);
+            if (nv_lm) {
+                launch_gemm_nvfp4_mma<1>(gm.lm_head_nv, s.d_h_f16, s.d_logits, T, st, xpk_lm, fused_xpk);
+            } else if (kpk_lm) {
+                const int blocks = (gm.lm_head.rows + 31) / 32;
+                if (T == 8)       k_gemm_u4s8_mma_2mt_sk4_kpk<1, 1><<<blocks, 128, 0, st>>>(gm.lm_head, s.d_qpk, s.d_act.meta, s.d_logits, T);
+                else if (T == 16) k_gemm_u4s8_mma_2mt_sk4_kpk<2, 1><<<blocks, 128, 0, st>>>(gm.lm_head, s.d_qpk, s.d_act.meta, s.d_logits, T);
+                else              k_gemm_u4s8_mma_2mt_sk4_kpk<3, 1><<<blocks, 128, 0, st>>>(gm.lm_head, s.d_qpk, s.d_act.meta, s.d_logits, T);
+            } else {
+                launch_gemm_u4s8_mma<1>(gm.lm_head, s.d_act, s.d_logits, T, st);
+            }
+            // Graph-captured exact vocab stats (max + sum_exp + top-128) + tiny pinned D2H!
+            k_glimmer_vocab_stats_topk_s1<<<dim3(kVocabStatChunks, T), 256, 0, st>>>(
+                s.d_logits, gm.lm_rows, gm.lm_row_offset, s.d_batch_pkt,
+                s.d_vs_blk_max, s.d_vs_blk_sum, s.d_vs_blk_v, s.d_vs_blk_i);
+            k_glimmer_vocab_stats_topk_s2<<<T, 256, 0, st>>>(
+                s.d_logits, gm.lm_rows, gm.lm_row_offset, s.d_batch_pkt, s.d_vs_draft_id,
+                s.d_vs_blk_max, s.d_vs_blk_sum, s.d_vs_blk_v, s.d_vs_blk_i,
+                s.d_vs_max, s.d_vs_sum, s.d_vs_draft_l, s.d_vs_top_v, s.d_vs_top_i);
+            Q4_CUDA_CHECK(cudaMemcpyAsync(s.h_vs_max, s.d_vs_max, size_t(T) * sizeof(float), cudaMemcpyDeviceToHost, st));
+            Q4_CUDA_CHECK(cudaMemcpyAsync(s.h_vs_sum, s.d_vs_sum, size_t(T) * sizeof(float), cudaMemcpyDeviceToHost, st));
+            Q4_CUDA_CHECK(cudaMemcpyAsync(s.h_vs_draft_l, s.d_vs_draft_l, size_t(T) * sizeof(float), cudaMemcpyDeviceToHost, st));
+            Q4_CUDA_CHECK(cudaMemcpyAsync(s.h_vs_top_v, s.d_vs_top_v,
+                size_t(T) * kVocabFinalTopK * sizeof(float), cudaMemcpyDeviceToHost, st));
+            Q4_CUDA_CHECK(cudaMemcpyAsync(s.h_vs_top_i, s.d_vs_top_i,
+                size_t(T) * kVocabFinalTopK * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
         }
     }
 }
@@ -1318,13 +1485,26 @@ void GlimmerEngine::enqueue_layers_ragged(int r, int B) {
         else      launch_gemm_u4s8_mma<0>(lw.o_proj,     s.d_act,      s.d_delta, B, st);
         enqueue_ar_and_prn(r, B, /*is_prefill=*/false, lw.post_attn_ln, lw.pre_ffn_ln, nullptr, 0, 0, nv_gu);
 
-        if (nv_gu) launch_mlp_gate_up_silu_nvfp4_mma(lw.mlp_gate_nv, lw.mlp_up_nv, s.d_h_f16, s.d_mlp_mid, B, st);
-        else       launch_mlp_gate_up_silu_u4s8_mma(lw.mlp_gate,     lw.mlp_up,    s.d_act,   s.d_mlp_mid, B, st);
-        if (nv_down) {
-            launch_gemm_nvfp4_mma<0>(lw.mlp_down_nv, s.d_mlp_mid, s.d_delta, B, st);
+        if (lw.mlp_u3) {
+            const int blocks_dn = (lw.mlp_down_u3.rows + 31) / 32;
+            if (B <= 8) {
+                k_mlp_gate_up_silu_u3s8_mma_sk4<1><<<lw.mlp_gate_u3.rows / 16, 128, 0, st>>>(lw.mlp_gate_u3, lw.mlp_up_u3, s.d_act, s.d_mlp_mid, B);
+                quantize_f16_to_i8_g64(s.d_mlp_mid, s.d_act_mlp, B, lw.mlp_down_u3.cols, st);
+                k_gemm_u3s8_mma_2mt_sk4<1, 0><<<blocks_dn, 128, 0, st>>>(lw.mlp_down_u3, s.d_act_mlp, s.d_delta, B);
+            } else {
+                k_mlp_gate_up_silu_u3s8_mma_sk4<2><<<lw.mlp_gate_u3.rows / 16, 128, 0, st>>>(lw.mlp_gate_u3, lw.mlp_up_u3, s.d_act, s.d_mlp_mid, B);
+                quantize_f16_to_i8_g64(s.d_mlp_mid, s.d_act_mlp, B, lw.mlp_down_u3.cols, st);
+                k_gemm_u3s8_mma_2mt_sk4<2, 0><<<blocks_dn, 128, 0, st>>>(lw.mlp_down_u3, s.d_act_mlp, s.d_delta, B);
+            }
         } else {
-            quantize_f16_to_i8_g64(s.d_mlp_mid, s.d_act_mlp, B, lw.mlp_down.cols, st);
-            launch_gemm_u4s8_mma<0>(lw.mlp_down, s.d_act_mlp, s.d_delta, B, st);
+            if (nv_gu) launch_mlp_gate_up_silu_nvfp4_mma(lw.mlp_gate_nv, lw.mlp_up_nv, s.d_h_f16, s.d_mlp_mid, B, st);
+            else       launch_mlp_gate_up_silu_u4s8_mma(lw.mlp_gate,     lw.mlp_up,    s.d_act,   s.d_mlp_mid, B, st);
+            if (nv_down) {
+                launch_gemm_nvfp4_mma<0>(lw.mlp_down_nv, s.d_mlp_mid, s.d_delta, B, st);
+            } else {
+                quantize_f16_to_i8_g64(s.d_mlp_mid, s.d_act_mlp, B, lw.mlp_down.cols, st);
+                launch_gemm_u4s8_mma<0>(lw.mlp_down, s.d_act_mlp, s.d_delta, B, st);
+            }
         }
         const bool next_f16 = (il + 1 < GlimmerConfig::kLayers) ? nv_qkv : nv_lm;
         const float* next_w = (il + 1 < GlimmerConfig::kLayers) ? gm.layers[il + 1].input_ln : gm.final_norm;
@@ -1352,37 +1532,11 @@ void GlimmerEngine::capture_graph_ragged(int B) {
     }
 }
 
-void GlimmerEngine::extract_gpu_vocab_dists(
+void GlimmerEngine::build_vocab_dists_from_host(
     int T, float temp, const int32_t* draft_ids_opt,
     std::vector<q4::ShardedPosDist>& out_dists
 ) {
     const float inv_t = 1.0f / std::max(temp, 1e-5f);
-    for (int r = 0; r < tp_; ++r) {
-        GlimmerRankState& s = st_[r];
-        const GlimmerRankGPU& gm = model_->gpu[r];
-        Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
-        const int32_t* d_dids = nullptr;
-        if (draft_ids_opt) {
-            std::memcpy(s.h_vs_draft_id, draft_ids_opt, size_t(T) * sizeof(int32_t));
-            Q4_CUDA_CHECK(cudaMemcpyAsync(s.d_vs_draft_id, s.h_vs_draft_id,
-                size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, s.stream));
-            d_dids = s.d_vs_draft_id;
-        }
-        k_glimmer_vocab_stats_topk_s1<<<dim3(kVocabStatChunks, T), 256, 0, s.stream>>>(
-            s.d_logits, gm.lm_rows, gm.lm_row_offset, inv_t,
-            s.d_vs_blk_max, s.d_vs_blk_sum, s.d_vs_blk_v, s.d_vs_blk_i);
-        k_glimmer_vocab_stats_topk_s2<<<T, 256, 0, s.stream>>>(
-            s.d_logits, gm.lm_rows, gm.lm_row_offset, inv_t, d_dids,
-            s.d_vs_blk_max, s.d_vs_blk_sum, s.d_vs_blk_v, s.d_vs_blk_i,
-            s.d_vs_max, s.d_vs_sum, s.d_vs_draft_l, s.d_vs_top_v, s.d_vs_top_i);
-        Q4_CUDA_CHECK(cudaMemcpyAsync(s.h_vs_max, s.d_vs_max, size_t(T) * sizeof(float), cudaMemcpyDeviceToHost, s.stream));
-        Q4_CUDA_CHECK(cudaMemcpyAsync(s.h_vs_sum, s.d_vs_sum, size_t(T) * sizeof(float), cudaMemcpyDeviceToHost, s.stream));
-        Q4_CUDA_CHECK(cudaMemcpyAsync(s.h_vs_draft_l, s.d_vs_draft_l, size_t(T) * sizeof(float), cudaMemcpyDeviceToHost, s.stream));
-        Q4_CUDA_CHECK(cudaMemcpyAsync(s.h_vs_top_v, s.d_vs_top_v,
-            size_t(T) * kVocabFinalTopK * sizeof(float), cudaMemcpyDeviceToHost, s.stream));
-        Q4_CUDA_CHECK(cudaMemcpyAsync(s.h_vs_top_i, s.d_vs_top_i,
-            size_t(T) * kVocabFinalTopK * sizeof(int32_t), cudaMemcpyDeviceToHost, s.stream));
-    }
     for (int r = 0; r < tp_; ++r) {
         Q4_CUDA_CHECK(cudaSetDevice(st_[r].dev_id));
         Q4_CUDA_CHECK(cudaStreamSynchronize(st_[r].stream));
@@ -1556,6 +1710,8 @@ GlimmerStepResult GlimmerEngine::step_slot(
     if (sid == 0 && df2_) {
         df2_->append_context_taps(st_[0].d_taps, tp_ == 2 ? st_[1].d_taps : nullptr,
                                   sl.pos, 1, st_[0].stream, tp_ == 2 ? st_[1].stream : nullptr);
+        df2_->register_high_ids(&tok, 1);
+        if (res.next_token >= 0) df2_->register_high_ids(&res.next_token, 1);
     }
     sl.pos += 1;
     sl.history.push_back(tok);
@@ -1718,6 +1874,7 @@ GlimmerStepResult GlimmerEngine::prefill_slot(
             sl.history.push_back(toks[off + i]);
             if (sid == 0) suffix_.append(toks[off + i]);
         }
+        if (sid == 0 && df2_) df2_->register_high_ids(toks + off, chunk);
         sl.pos += chunk;
         off += chunk;
 
@@ -1728,7 +1885,10 @@ GlimmerStepResult GlimmerEngine::prefill_slot(
     }
 
     res.next_token = sample_from_current_logits(0, sp, rng);
-    if (sid == 0 && res.next_token >= 0) suffix_.append(res.next_token);
+    if (sid == 0 && res.next_token >= 0) {
+        suffix_.append(res.next_token);
+        if (df2_) df2_->register_high_ids(&res.next_token, 1);
+    }
     return res;
 }
 
@@ -1844,13 +2004,61 @@ void GlimmerEngine::compact_tree_kv(int sid, const int32_t* win_nodes, int m) {
     }
 }
 
+void GlimmerEngine::certify_pos_dist_row(
+    int t_idx,
+    const q4::SamplingParams& sp,
+    const int32_t* draft_ids_for_stats,
+    q4::ShardedPosDist& d
+) {
+    const bool unrestricted = (sp.top_p >= 1.0f && sp.min_p <= 0.0f && sp.top_k == 0);
+    if (!unrestricted && q4::SpeculativeSampler::shortlist_is_certified(d, sp)) return;
+
+    const double inv_t = 1.0 / double(std::max(sp.temperature, 1e-5f));
+    const auto cmp_cand = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+    };
+    gather_logits_row(t_idx, h_logits_tmp_);
+    const int V = GlimmerConfig::kVocab;
+    float gmax = -1e30f;
+    for (int i = 0; i < V; ++i) gmax = std::max(gmax, h_logits_tmp_[size_t(i)]);
+    double gsum = 0.0;
+    for (int i = 0; i < V; ++i) gsum += std::exp(double(h_logits_tmp_[size_t(i)] - gmax) * inv_t);
+    d.global_max     = gmax;
+    d.global_sum_exp = gsum;
+    d.draft_logit    = -1e30f;
+    if (draft_ids_for_stats && draft_ids_for_stats[t_idx] >= 0 && draft_ids_for_stats[t_idx] < V) {
+        d.draft_logit = h_logits_tmp_[size_t(draft_ids_for_stats[t_idx])];
+    }
+    d.cands.clear();
+    if (sp.min_p > 0.0f) {
+        const double top1_p = 1.0 / std::max(gsum, 1e-30);
+        const double cut_p  = double(sp.min_p) * top1_p * 0.5;
+        const float  cut_l  = gmax + float(std::log(std::max(cut_p * gsum, 1e-300)) / inv_t);
+        d.cands.reserve(256);
+        for (int i = 0; i < V; ++i) {
+            if (h_logits_tmp_[size_t(i)] >= cut_l) d.cands.push_back({h_logits_tmp_[size_t(i)], i});
+        }
+        std::sort(d.cands.begin(), d.cands.end(), cmp_cand);
+    } else {
+        d.cands.resize(size_t(V));
+        for (int i = 0; i < V; ++i) d.cands[size_t(i)] = {h_logits_tmp_[size_t(i)], i};
+        if (sp.top_k > 0 && sp.top_k < V) {
+            std::partial_sort(d.cands.begin(), d.cands.begin() + sp.top_k, d.cands.end(), cmp_cand);
+            d.cands.resize(size_t(sp.top_k));
+        } else {
+            std::sort(d.cands.begin(), d.cands.end(), cmp_cand);
+        }
+    }
+}
+
 bool GlimmerEngine::verify_stochastic(
     int sid, const int32_t* toks, int T,
     const int32_t* draft_ids_for_stats,
     const q4::SamplingParams& sp,
     std::vector<q4::ShardedPosDist>& out_pos_dists,
     const int32_t* depth,
-    const uint32_t* mask
+    const uint32_t* mask,
+    bool lazy_certify
 ) {
     if (sid < 0 || sid >= max_slots_ || !slots_[size_t(sid)].active ||
         T < 1 || T > kMaxVerifyT || !toks) {
@@ -1865,13 +2073,16 @@ bool GlimmerEngine::verify_stochastic(
         capture_graph_verify(T, /*fused_greedy_lm=*/false);
     }
     const bool is_tree = (depth != nullptr && mask != nullptr);
+    const float inv_t  = 1.0f / std::max(sp.temperature, 1e-5f);
     for (int r = 0; r < tp_; ++r) {
         GlimmerRankState& s = st_[r];
         Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
-        s.h_batch_pkt->pos_base = sl.pos;
-        s.h_batch_pkt->T        = T;
-        s.h_batch_pkt->slot_id  = sid;
-        s.h_batch_pkt->is_tree  = is_tree ? 1 : 0;
+        s.h_batch_pkt->pos_base      = sl.pos;
+        s.h_batch_pkt->T             = T;
+        s.h_batch_pkt->slot_id       = sid;
+        s.h_batch_pkt->is_tree       = is_tree ? 1 : 0;
+        s.h_batch_pkt->inv_t         = inv_t;
+        s.h_batch_pkt->has_draft_ids = (draft_ids_for_stats != nullptr) ? 1 : 0;
         if (is_tree) {
             std::memcpy(s.h_batch_pkt->tree_depth, depth, size_t(T) * sizeof(int32_t));
             std::memcpy(s.h_batch_pkt->tree_mask,  mask,  size_t(T) * sizeof(uint32_t));
@@ -1879,6 +2090,11 @@ bool GlimmerEngine::verify_stochastic(
         std::memcpy(s.h_tok_ids, toks, size_t(T) * sizeof(int32_t));
         Q4_CUDA_CHECK(cudaMemcpyAsync(s.d_batch_pkt, s.h_batch_pkt, sizeof(GlimmerBatchPacket), cudaMemcpyHostToDevice, s.stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(s.d_tok_ids,   s.h_tok_ids,   size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, s.stream));
+        if (draft_ids_for_stats) {
+            std::memcpy(s.h_vs_draft_id, draft_ids_for_stats, size_t(T) * sizeof(int32_t));
+            Q4_CUDA_CHECK(cudaMemcpyAsync(s.d_vs_draft_id, s.h_vs_draft_id,
+                size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, s.stream));
+        }
     }
     if (use_graphs_ && T >= 2 && T <= kMaxVerifyT) {
         for (int r = 0; r < tp_; ++r) {
@@ -1898,52 +2114,15 @@ bool GlimmerEngine::verify_stochastic(
         t1.join();
     }
 
-    // Fast GPU exact global_max + global_sum_exp + top-128/shard (16 KB D2H vs 12.9 MB!)
-    extract_gpu_vocab_dists(T, sp.temperature, draft_ids_for_stats, out_pos_dists);
+    // Vocab stats + top-128 + D2H were already captured inside graph_verify[T] -> sync & assemble!
+    build_vocab_dists_from_host(T, sp.temperature, draft_ids_for_stats, out_pos_dists);
 
-    // Mathematically certified 0-KL fallback: whenever shortlist_is_certified() cannot prove
-    // that omitted tokens are irrelevant (e.g. top_p=1/min_p=0/top_k=0, chunk-top8 collisions,
-    // or very high entropy), gather the complete 202,048-token row with zero arbitrary floor!
-    const double inv_t = 1.0 / double(std::max(sp.temperature, 1e-5f));
-    const auto cmp_cand = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
-        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
-    };
-    for (int t = 0; t < T; ++t) {
-        auto& d = out_pos_dists[size_t(t)];
-        const bool unrestricted = (sp.top_p >= 1.0f && sp.min_p <= 0.0f && sp.top_k == 0);
-        if (unrestricted || !q4::SpeculativeSampler::shortlist_is_certified(d, sp)) {
-            gather_logits_row(t, h_logits_tmp_);
-            const int V = GlimmerConfig::kVocab;
-            float gmax = -1e30f;
-            for (int i = 0; i < V; ++i) gmax = std::max(gmax, h_logits_tmp_[size_t(i)]);
-            double gsum = 0.0;
-            for (int i = 0; i < V; ++i) gsum += std::exp(double(h_logits_tmp_[size_t(i)] - gmax) * inv_t);
-            d.global_max     = gmax;
-            d.global_sum_exp = gsum;
-            d.draft_logit    = -1e30f;
-            if (draft_ids_for_stats && draft_ids_for_stats[t] >= 0 && draft_ids_for_stats[t] < V) {
-                d.draft_logit = h_logits_tmp_[size_t(draft_ids_for_stats[t])];
-            }
-            d.cands.clear();
-            if (sp.min_p > 0.0f) {
-                const double top1_p = 1.0 / std::max(gsum, 1e-30);
-                const double cut_p  = double(sp.min_p) * top1_p * 0.5;
-                const float  cut_l  = gmax + float(std::log(std::max(cut_p * gsum, 1e-300)) / inv_t);
-                d.cands.reserve(256);
-                for (int i = 0; i < V; ++i) {
-                    if (h_logits_tmp_[size_t(i)] >= cut_l) d.cands.push_back({h_logits_tmp_[size_t(i)], i});
-                }
-                std::sort(d.cands.begin(), d.cands.end(), cmp_cand);
-            } else {
-                d.cands.resize(size_t(V));
-                for (int i = 0; i < V; ++i) d.cands[size_t(i)] = {h_logits_tmp_[size_t(i)], i};
-                if (sp.top_k > 0 && sp.top_k < V) {
-                    std::partial_sort(d.cands.begin(), d.cands.begin() + sp.top_k, d.cands.end(), cmp_cand);
-                    d.cands.resize(size_t(sp.top_k));
-                } else {
-                    std::sort(d.cands.begin(), d.cands.end(), cmp_cand);
-                }
-            }
+    // Mathematically certified 0-KL fallback: when lazy_certify==true, callers certify each
+    // actually visited node on demand via certify_pos_dist_row() before sampling/verifying it,
+    // avoiding wasted full-vocab D2H + sorts on unvisited/rejected tree branches!
+    if (!lazy_certify) {
+        for (int t = 0; t < T; ++t) {
+            certify_pos_dist_row(t, sp, draft_ids_for_stats, out_pos_dists[size_t(t)]);
         }
     }
     return true;
@@ -2060,6 +2239,7 @@ void GlimmerEngine::commit_verify(int sid, int n_commit, const int32_t* committe
     if (sid == 0 && df2_ && n_commit > 0) {
         df2_->append_context_taps(st_[0].d_taps, tp_ == 2 ? st_[1].d_taps : nullptr,
                                   sl.pos, n_commit, st_[0].stream, tp_ == 2 ? st_[1].stream : nullptr);
+        df2_->register_high_ids(committed_toks, n_commit);
     }
     for (int i = 0; i < n_commit; ++i) {
         sl.history.push_back(committed_toks[i]);
@@ -2082,7 +2262,11 @@ std::vector<int32_t> GlimmerEngine::step_speculative(
     auto dr0 = std::chrono::steady_clock::now();
     std::vector<int32_t> draft_toks;
     if (sid == 0 && use_suffix && max_k >= 2) {
-        draft_toks = suffix_.draft(std::min(max_k, GlimmerDFlash2::kDraftMax), df2_ready ? 6 : 3);
+        static const int suf_min_match = []() {
+            const char* e = std::getenv("SILEX_SUFFIX_MIN_MATCH");
+            return (e && *e) ? std::clamp(std::atoi(e), 3, 16) : 6;
+        }();
+        draft_toks = suffix_.draft(std::min(max_k, kMaxVerifyT - 1), df2_ready ? suf_min_match : 3);
         if (!draft_toks.empty() && stats) stats->suffix_steps++;
     }
 
@@ -2193,6 +2377,7 @@ std::vector<int32_t> GlimmerEngine::step_speculative(
         commit_verify(sid, m, win_toks);
         if (sid == 0) {
             for (int32_t tok : accepted) suffix_.append(tok);
+            if (df2_) df2_->register_high_ids(accepted.data(), int(accepted.size()));
         }
         const double cm_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cm0).count();
         if (stats) {
@@ -2211,14 +2396,15 @@ std::vector<int32_t> GlimmerEngine::step_speculative(
         const int stoch_tree_T = [&]() {
             const char* e = std::getenv("SILEX_STOCH_TREE_T");
             if (e && *e) return std::clamp(std::atoi(e), 4, kMaxVerifyT);
-            return (tp_ == 2) ? 20 : 16;
+            if (tp_ == 2) return 20;
+            return (!model_->use_nvfp4(kNvMlpGU) && !model_->use_nvfp4(kNvMlpDown)) ? 24 : 16;
         }();
         GlimmerDFlash2::DraftTree tree;
         df2_->draft_tree_stochastic(
             sl.pos, anchor, stoch_tree_T, *model_,
             st_[0].stream, (tp_ == 2) ? st_[1].stream : nullptr,
             st_[0].d_logits, (tp_ == 2) ? st_[1].d_logits : nullptr,
-            sp, rng, tree);
+            sp, rng, tree, (sid == 0 && use_suffix) ? &suffix_ : nullptr);
         const int T = tree.T;
         const double dr_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dr0).count();
         if (stats) {
@@ -2237,11 +2423,14 @@ std::vector<int32_t> GlimmerEngine::step_speculative(
 
         auto vr0 = std::chrono::steady_clock::now();
         static thread_local std::vector<q4::ShardedPosDist> pos_dists;
-        if (!verify_stochastic(sid, tree.tok, T, nullptr, sp, pos_dists, tree.depth, tree.mask)) {
+        if (!verify_stochastic(sid, tree.tok, T, nullptr, sp, pos_dists, tree.depth, tree.mask, /*lazy_certify=*/true)) {
             return {};
         }
+        auto ensure_tree_node = [&](int node_idx) {
+            certify_pos_dist_row(node_idx, sp, nullptr, pos_dists[size_t(node_idx)]);
+        };
         auto dec = q4::SpeculativeSampler::verify_stochastic_tree(
-            pos_dists, tree.tok, tree.parent, tree.node_q, T, sp, rng);
+            pos_dists, tree.tok, tree.parent, tree.node_q, T, sp, rng, ensure_tree_node);
         const double vr_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vr0).count();
         if (stats) stats->verify_ms += vr_ms;
 
@@ -2258,6 +2447,7 @@ std::vector<int32_t> GlimmerEngine::step_speculative(
         commit_verify(sid, m, win_toks);
         if (sid == 0) {
             for (int32_t tok : dec.accepted_tokens) suffix_.append(tok);
+            if (df2_) df2_->register_high_ids(dec.accepted_tokens.data(), int(dec.accepted_tokens.size()));
         }
         const double cm_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cm0).count();
         if (stats) {
@@ -2350,9 +2540,12 @@ std::vector<int32_t> GlimmerEngine::step_speculative(
         for (int i = 0; i < K; ++i) dids[i] = draft_toks[size_t(i)];
         dids[K] = -1;
         static thread_local std::vector<q4::ShardedPosDist> pos_dists;
-        if (!verify_stochastic(sid, vbuf, T, dids, sp, pos_dists)) return {};
+        if (!verify_stochastic(sid, vbuf, T, dids, sp, pos_dists, nullptr, nullptr, /*lazy_certify=*/true)) return {};
+        auto ensure_lin_node = [&](int node_idx) {
+            certify_pos_dist_row(node_idx, sp, dids, pos_dists[size_t(node_idx)]);
+        };
         dec = q4::SpeculativeSampler::verify_stochastic(
-            pos_dists, draft_toks.data(), nullptr, T, sp, rng, has_q ? q15 : nullptr);
+            pos_dists, draft_toks.data(), nullptr, T, sp, rng, has_q ? q15 : nullptr, -1, ensure_lin_node);
     }
     const double vr_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vr0).count();
     if (stats) stats->verify_ms += vr_ms;
@@ -2363,6 +2556,7 @@ std::vector<int32_t> GlimmerEngine::step_speculative(
     commit_verify(sid, n_commit, vbuf);
     if (sid == 0) {
         for (int32_t tok : dec.accepted_tokens) suffix_.append(tok);
+        if (df2_) df2_->register_high_ids(dec.accepted_tokens.data(), int(dec.accepted_tokens.size()));
     }
     const double cm_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cm0).count();
     if (stats) {

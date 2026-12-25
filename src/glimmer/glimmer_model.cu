@@ -48,6 +48,22 @@ struct GlimmerArenaBuilder {
                 [dst_ptr](uint8_t* dev) { *dst_ptr = dev; });
     }
 
+    struct GpuU4Job {
+        const uint8_t* w_src  = nullptr;
+        const uint8_t* sc_src = nullptr;
+        float          s2     = 1.0f;
+        int            full_K = 0;
+        size_t         row_start = 0;
+        size_t         n_rows    = 0;
+        int            col_start = 0;
+        int            n_cols    = 0;
+        size_t         dst_w_off   = 0; // byte offset in out_arena (u4: w_u4, u3: w_lo2)
+        size_t         dst_hi1_off = 0; // u3 only: w_hi1 offset
+        size_t         dst_s_off   = 0; // byte offset in out_arena
+        bool           is_u3       = false;
+    };
+    std::vector<GpuU4Job> gpu_u4_jobs;
+
     void add_u4s8_mma(
         size_t rows, size_t cols, float s_out,
         MatU4S8_MMA* target,
@@ -69,6 +85,71 @@ struct GlimmerArenaBuilder {
                     target->w_u4   = reinterpret_cast<const uint4*>(dev);
                     target->scales = reinterpret_cast<const half*>(dev + s_off);
                 });
+    }
+
+    size_t add_u4s8_mma_gpu_reserve(size_t rows, size_t cols, float s_out, MatU4S8_MMA* target) {
+        const size_t wb = u4s8_mma_w_bytes(rows, cols);
+        const size_t sb = u4s8_mma_s_bytes(rows, cols);
+        const size_t s_off = align256(wb);
+        const size_t total = s_off + sb;
+        target->rows  = int(rows);
+        target->cols  = int(cols);
+        target->s_out = s_out;
+        return reserve(total,
+                [](uint8_t*) {},
+                [target, s_off](uint8_t* dev) {
+                    target->w_u4   = reinterpret_cast<const uint4*>(dev);
+                    target->scales = reinterpret_cast<const half*>(dev + s_off);
+                });
+    }
+
+    void queue_u4s8_gpu_slice(
+        const uint8_t* w_src, const uint8_t* sc_src, float s2,
+        int full_K, size_t row_start, size_t n_rows, int col_start, int n_cols,
+        size_t arena_base_off, size_t total_rows_in_mat, size_t tile_row_offset
+    ) {
+        const size_t wb_total = u4s8_mma_w_bytes(total_rows_in_mat, size_t(n_cols));
+        const size_t s_off    = align256(wb_total);
+        const size_t w_sub    = u4s8_mma_w_bytes(tile_row_offset, size_t(n_cols));
+        const size_t s_sub    = u4s8_mma_s_bytes(tile_row_offset, size_t(n_cols));
+        gpu_u4_jobs.push_back({
+            w_src, sc_src, s2, full_K, row_start, n_rows, col_start, n_cols,
+            arena_base_off + w_sub, 0, arena_base_off + s_off + s_sub, false
+        });
+    }
+
+    size_t add_u3s8_mma_gpu_reserve(size_t rows, size_t cols, float s_out, MatU3S8_MMA* target) {
+        const size_t b_lo2 = u3s8_mma_lo2_bytes(rows, cols);
+        const size_t b_hi1 = u3s8_mma_hi1_bytes(rows, cols);
+        const size_t b_sc  = u3s8_mma_s_bytes(rows, cols);
+        const size_t hi1_off = align256(b_lo2);
+        const size_t s_off   = align256(hi1_off + b_hi1);
+        const size_t total   = s_off + b_sc;
+        target->rows  = int(rows);
+        target->cols  = int(cols);
+        target->s_out = s_out;
+        return reserve(total,
+                [](uint8_t*) {},
+                [target, hi1_off, s_off](uint8_t* dev) {
+                    target->w_lo2  = reinterpret_cast<const uint4*>(dev);
+                    target->w_hi1  = reinterpret_cast<const uint2*>(dev + hi1_off);
+                    target->scales = reinterpret_cast<const half*>(dev + s_off);
+                });
+    }
+
+    void queue_u3s8_gpu_slice(
+        const uint8_t* w_src, const uint8_t* sc_src, float s2,
+        int full_K, size_t row_start, size_t n_rows, int col_start, int n_cols,
+        size_t arena_base_off, size_t total_rows_in_mat
+    ) {
+        const size_t b_lo2   = u3s8_mma_lo2_bytes(total_rows_in_mat, size_t(n_cols));
+        const size_t b_hi1   = u3s8_mma_hi1_bytes(total_rows_in_mat, size_t(n_cols));
+        const size_t hi1_off = align256(b_lo2);
+        const size_t s_off   = align256(hi1_off + b_hi1);
+        gpu_u4_jobs.push_back({
+            w_src, sc_src, s2, full_K, row_start, n_rows, col_start, n_cols,
+            arena_base_off, arena_base_off + hi1_off, arena_base_off + s_off, true
+        });
     }
 
     void add_nvfp4_mma(
@@ -156,6 +237,69 @@ struct GlimmerArenaBuilder {
         }
 
         Q4_CUDA_CHECK(cudaFreeHost(h_stage));
+
+        // Fast GPU NVFP4 -> MatU4S8_MMA conversion (7-point MSE or absmax in ~1-2s instead of 108s on CPU!)
+        if (!gpu_u4_jobs.empty()) {
+            const bool use_mse = u4s8_use_mse_clip();
+            constexpr size_t kChunkRows = 4096; // multiple of 16 -> max ~48 MiB GPU scratch
+            size_t max_w_b = 0, max_s_b = 0;
+            for (const auto& jb : gpu_u4_jobs) {
+                const size_t cr = std::min(jb.n_rows, kChunkRows);
+                max_w_b = std::max(max_w_b, cr * size_t(jb.n_cols / 2));
+                max_s_b = std::max(max_s_b, cr * size_t(jb.n_cols / 16));
+            }
+            uint8_t *d_wu8 = nullptr, *d_sc = nullptr;
+            uint8_t *h_wu8 = nullptr, *h_sc = nullptr;
+            Q4_CUDA_CHECK(cudaMalloc(&d_wu8, max_w_b));
+            Q4_CUDA_CHECK(cudaMalloc(&d_sc,  max_s_b));
+            Q4_CUDA_CHECK(cudaHostAlloc(&h_wu8, max_w_b, cudaHostAllocDefault));
+            Q4_CUDA_CHECK(cudaHostAlloc(&h_sc,  max_s_b, cudaHostAllocDefault));
+
+            for (const auto& jb : gpu_u4_jobs) {
+                const size_t full_w_stride = size_t(jb.full_K / 2);
+                const size_t full_s_stride = size_t(jb.full_K / 16);
+                const size_t sub_w_stride  = size_t(jb.n_cols / 2);
+                const size_t sub_s_stride  = size_t(jb.n_cols / 16);
+                const bool contig = (jb.col_start == 0 && jb.n_cols == jb.full_K);
+
+                for (size_t r0 = 0; r0 < jb.n_rows; r0 += kChunkRows) {
+                    const size_t cr = std::min(kChunkRows, jb.n_rows - r0);
+                    const size_t wb = cr * sub_w_stride;
+                    const size_t sb = cr * sub_s_stride;
+                    if (contig) {
+                        std::memcpy(h_wu8, jb.w_src  + (jb.row_start + r0) * full_w_stride, wb);
+                        std::memcpy(h_sc,  jb.sc_src + (jb.row_start + r0) * full_s_stride, sb);
+                    } else {
+                        for (size_t rr = 0; rr < cr; ++rr) {
+                            const size_t gr = jb.row_start + r0 + rr;
+                            std::memcpy(h_wu8 + rr * sub_w_stride, jb.w_src  + gr * full_w_stride + size_t(jb.col_start / 2),  sub_w_stride);
+                            std::memcpy(h_sc  + rr * sub_s_stride, jb.sc_src + gr * full_s_stride + size_t(jb.col_start / 16), sub_s_stride);
+                        }
+                    }
+                    Q4_CUDA_CHECK(cudaMemcpy(d_wu8, h_wu8, wb, cudaMemcpyHostToDevice));
+                    Q4_CUDA_CHECK(cudaMemcpy(d_sc,  h_sc,  sb, cudaMemcpyHostToDevice));
+                    if (jb.is_u3) {
+                        uint4* dst_lo2 = reinterpret_cast<uint4*>(out_arena + jb.dst_w_off   + u3s8_mma_lo2_bytes(r0, size_t(jb.n_cols)));
+                        uint2* dst_hi1 = reinterpret_cast<uint2*>(out_arena + jb.dst_hi1_off + u3s8_mma_hi1_bytes(r0, size_t(jb.n_cols)));
+                        half*  dst_s   = reinterpret_cast<half*> (out_arena + jb.dst_s_off   + u3s8_mma_s_bytes(r0, size_t(jb.n_cols)));
+                        const uint32_t grid = uint32_t((cr / 16ULL) * size_t(jb.n_cols / 128));
+                        k_convert_raw_nvfp4_to_u3_mse_mma<<<grid, 32>>>(
+                            d_wu8, d_sc, jb.s2, int(cr), jb.n_cols, dst_lo2, dst_hi1, dst_s);
+                    } else {
+                        uint4* dst_w = reinterpret_cast<uint4*>(out_arena + jb.dst_w_off + u4s8_mma_w_bytes(r0, size_t(jb.n_cols)));
+                        half*  dst_s = reinterpret_cast<half*> (out_arena + jb.dst_s_off + u4s8_mma_s_bytes(r0, size_t(jb.n_cols)));
+                        const uint32_t grid = uint32_t((cr / 16ULL) * size_t(jb.n_cols / 64));
+                        k_convert_raw_nvfp4_to_u4s8_mse_mma<<<grid, 32>>>(
+                            d_wu8, d_sc, jb.s2, int(cr), jb.n_cols, use_mse, dst_w, dst_s);
+                    }
+                }
+            }
+            Q4_CUDA_CHECK(cudaDeviceSynchronize());
+            Q4_CUDA_CHECK(cudaFreeHost(h_wu8));
+            Q4_CUDA_CHECK(cudaFreeHost(h_sc));
+            Q4_CUDA_CHECK(cudaFree(d_wu8));
+            Q4_CUDA_CHECK(cudaFree(d_sc));
+        }
         return true;
     }
 };
@@ -311,6 +455,10 @@ bool GlimmerModel::load(const std::string& model_dir, int tp_size, int dev0, int
             const size_t kv_off    = size_t(r * kv_loc);
             const size_t n_kg64_h  = size_t(H / 64);
 
+            const bool gpu_u4_pack = []() {
+                const char* e = std::getenv("SILEX_U4S8_GPU_PACK");
+                return (e && *e) ? (std::atoi(e) != 0) : true;
+            }();
             if (use_nvfp4(kNvQkvGate)) {
                 ab.add_nvfp4_mma(qkvg_rows, H, tq.s2, &lw.qkv_gate_nv,
                     [tq, tk, tv, tg, q_off, kv_off, q_loc, kv_loc, n_kg64_h](uint4* w_dst, uint32_t* s_dst) {
@@ -327,6 +475,12 @@ bool GlimmerModel::load(const std::string& model_dir, int tp_size, int dev0, int
                         pack_sub(tv, kv_off, size_t(kv_loc));
                         pack_sub(tg, q_off,  size_t(q_loc));
                     });
+            } else if (gpu_u4_pack) {
+                const size_t base = ab.add_u4s8_mma_gpu_reserve(qkvg_rows, H, 1.0f, &lw.qkv_gate);
+                ab.queue_u4s8_gpu_slice(tq.w, tq.sc, tq.s2, H, q_off,  size_t(q_loc),  0, H, base, qkvg_rows, 0);
+                ab.queue_u4s8_gpu_slice(tk.w, tk.sc, tk.s2, H, kv_off, size_t(kv_loc), 0, H, base, qkvg_rows, size_t(q_loc));
+                ab.queue_u4s8_gpu_slice(tv.w, tv.sc, tv.s2, H, kv_off, size_t(kv_loc), 0, H, base, qkvg_rows, size_t(q_loc + kv_loc));
+                ab.queue_u4s8_gpu_slice(tg.w, tg.sc, tg.s2, H, q_off,  size_t(q_loc),  0, H, base, qkvg_rows, size_t(q_loc + 2 * kv_loc));
             } else {
                 ab.add_u4s8_mma(qkvg_rows, H, 1.0f, &lw.qkv_gate,
                     [tq, tk, tv, tg, q_off, kv_off, q_loc, kv_loc, n_kg64_h](uint4* w_dst, half* s_dst) {
@@ -352,6 +506,9 @@ bool GlimmerModel::load(const std::string& model_dir, int tp_size, int dev0, int
                     [to, o_col_off, q_loc](uint4* w_dst, uint32_t* s_dst) {
                         pack_nvfp4_slice_to_mma_host(to.w, to.sc, QDIM, 0, H, o_col_off, q_loc, w_dst, s_dst, 8);
                     });
+            } else if (gpu_u4_pack) {
+                const size_t base = ab.add_u4s8_mma_gpu_reserve(H, q_loc, 1.0f, &lw.o_proj);
+                ab.queue_u4s8_gpu_slice(to.w, to.sc, to.s2, QDIM, 0, H, o_col_off, q_loc, base, H, 0);
             } else {
                 ab.add_u4s8_mma(H, q_loc, 1.0f, &lw.o_proj,
                     [to, o_col_off, q_loc](uint4* w_dst, half* s_dst) {
@@ -366,35 +523,61 @@ bool GlimmerModel::load(const std::string& model_dir, int tp_size, int dev0, int
             if (!find_nvfp4_triplet(st, p + "mlp.down_proj", H,     INTER, md, err)) return false;
 
             const size_t m_off = size_t(r * inter_loc);
-            if (use_nvfp4(kNvMlpGU)) {
-                ab.add_nvfp4_mma(inter_loc, H, mg.s2, &lw.mlp_gate_nv,
-                    [mg, m_off, inter_loc](uint4* w_dst, uint32_t* s_dst) {
-                        pack_nvfp4_slice_to_mma_host(mg.w, mg.sc, H, m_off, inter_loc, 0, H, w_dst, s_dst, 8);
-                    });
-                ab.add_nvfp4_mma(inter_loc, H, mu.s2, &lw.mlp_up_nv,
-                    [mu, m_off, inter_loc](uint4* w_dst, uint32_t* s_dst) {
-                        pack_nvfp4_slice_to_mma_host(mu.w, mu.sc, H, m_off, inter_loc, 0, H, w_dst, s_dst, 8);
-                    });
+            static const int n_mlp_u3 = []() {
+                const char* e = std::getenv("SILEX_GLIMMER_MLP_U3");
+                return (e && *e) ? std::clamp(std::atoi(e), 0, GlimmerConfig::kLayers) : 0;
+            }();
+            const int u3_pad = (GlimmerConfig::kLayers - n_mlp_u3) / 2;
+            const bool layer_u3 = (n_mlp_u3 > 0 && !use_nvfp4(kNvMlpGU) && !use_nvfp4(kNvMlpDown) &&
+                                   (inter_loc % 128 == 0) && (H % 128 == 0) &&
+                                   il >= u3_pad && il < u3_pad + n_mlp_u3);
+            lw.mlp_u3 = layer_u3;
+            if (layer_u3) {
+                const size_t bg = ab.add_u3s8_mma_gpu_reserve(inter_loc, H, 1.0f, &lw.mlp_gate_u3);
+                ab.queue_u3s8_gpu_slice(mg.w, mg.sc, mg.s2, H, m_off, inter_loc, 0, H, bg, inter_loc);
+                const size_t bu = ab.add_u3s8_mma_gpu_reserve(inter_loc, H, 1.0f, &lw.mlp_up_u3);
+                ab.queue_u3s8_gpu_slice(mu.w, mu.sc, mu.s2, H, m_off, inter_loc, 0, H, bu, inter_loc);
+                const size_t bd = ab.add_u3s8_mma_gpu_reserve(H, inter_loc, 1.0f, &lw.mlp_down_u3);
+                ab.queue_u3s8_gpu_slice(md.w, md.sc, md.s2, INTER, 0, H, int(m_off), inter_loc, bd, H);
             } else {
-                ab.add_u4s8_mma(inter_loc, H, 1.0f, &lw.mlp_gate,
-                    [mg, m_off, inter_loc](uint4* w_dst, half* s_dst) {
-                        pack_nvfp4_slice_to_u4s8_host(mg.w, mg.sc, mg.s2, H, m_off, inter_loc, 0, H, w_dst, s_dst);
-                    });
-                ab.add_u4s8_mma(inter_loc, H, 1.0f, &lw.mlp_up,
-                    [mu, m_off, inter_loc](uint4* w_dst, half* s_dst) {
-                        pack_nvfp4_slice_to_u4s8_host(mu.w, mu.sc, mu.s2, H, m_off, inter_loc, 0, H, w_dst, s_dst);
-                    });
-            }
-            if (use_nvfp4(kNvMlpDown)) {
-                ab.add_nvfp4_mma(H, inter_loc, md.s2, &lw.mlp_down_nv,
-                    [md, m_off, inter_loc](uint4* w_dst, uint32_t* s_dst) {
-                        pack_nvfp4_slice_to_mma_host(md.w, md.sc, INTER, 0, H, int(m_off), inter_loc, w_dst, s_dst, 8);
-                    });
-            } else {
-                ab.add_u4s8_mma(H, inter_loc, 1.0f, &lw.mlp_down,
-                    [md, m_off, inter_loc](uint4* w_dst, half* s_dst) {
-                        pack_nvfp4_slice_to_u4s8_host(md.w, md.sc, md.s2, INTER, 0, H, int(m_off), inter_loc, w_dst, s_dst);
-                    });
+                if (use_nvfp4(kNvMlpGU)) {
+                    ab.add_nvfp4_mma(inter_loc, H, mg.s2, &lw.mlp_gate_nv,
+                        [mg, m_off, inter_loc](uint4* w_dst, uint32_t* s_dst) {
+                            pack_nvfp4_slice_to_mma_host(mg.w, mg.sc, H, m_off, inter_loc, 0, H, w_dst, s_dst, 8);
+                        });
+                    ab.add_nvfp4_mma(inter_loc, H, mu.s2, &lw.mlp_up_nv,
+                        [mu, m_off, inter_loc](uint4* w_dst, uint32_t* s_dst) {
+                            pack_nvfp4_slice_to_mma_host(mu.w, mu.sc, H, m_off, inter_loc, 0, H, w_dst, s_dst, 8);
+                        });
+                } else if (gpu_u4_pack) {
+                    const size_t bg = ab.add_u4s8_mma_gpu_reserve(inter_loc, H, 1.0f, &lw.mlp_gate);
+                    ab.queue_u4s8_gpu_slice(mg.w, mg.sc, mg.s2, H, m_off, inter_loc, 0, H, bg, inter_loc, 0);
+                    const size_t bu = ab.add_u4s8_mma_gpu_reserve(inter_loc, H, 1.0f, &lw.mlp_up);
+                    ab.queue_u4s8_gpu_slice(mu.w, mu.sc, mu.s2, H, m_off, inter_loc, 0, H, bu, inter_loc, 0);
+                } else {
+                    ab.add_u4s8_mma(inter_loc, H, 1.0f, &lw.mlp_gate,
+                        [mg, m_off, inter_loc](uint4* w_dst, half* s_dst) {
+                            pack_nvfp4_slice_to_u4s8_host(mg.w, mg.sc, mg.s2, H, m_off, inter_loc, 0, H, w_dst, s_dst);
+                        });
+                    ab.add_u4s8_mma(inter_loc, H, 1.0f, &lw.mlp_up,
+                        [mu, m_off, inter_loc](uint4* w_dst, half* s_dst) {
+                            pack_nvfp4_slice_to_u4s8_host(mu.w, mu.sc, mu.s2, H, m_off, inter_loc, 0, H, w_dst, s_dst);
+                        });
+                }
+                if (use_nvfp4(kNvMlpDown)) {
+                    ab.add_nvfp4_mma(H, inter_loc, md.s2, &lw.mlp_down_nv,
+                        [md, m_off, inter_loc](uint4* w_dst, uint32_t* s_dst) {
+                            pack_nvfp4_slice_to_mma_host(md.w, md.sc, INTER, 0, H, int(m_off), inter_loc, w_dst, s_dst, 8);
+                        });
+                } else if (gpu_u4_pack) {
+                    const size_t bd = ab.add_u4s8_mma_gpu_reserve(H, inter_loc, 1.0f, &lw.mlp_down);
+                    ab.queue_u4s8_gpu_slice(md.w, md.sc, md.s2, INTER, 0, H, int(m_off), inter_loc, bd, H, 0);
+                } else {
+                    ab.add_u4s8_mma(H, inter_loc, 1.0f, &lw.mlp_down,
+                        [md, m_off, inter_loc](uint4* w_dst, half* s_dst) {
+                            pack_nvfp4_slice_to_u4s8_host(md.w, md.sc, md.s2, INTER, 0, H, int(m_off), inter_loc, w_dst, s_dst);
+                        });
+                }
             }
         }
 
@@ -402,12 +585,19 @@ bool GlimmerModel::load(const std::string& model_dir, int tp_size, int dev0, int
         std::vector<float> fn_copy = final_norm_w;
         ab.add_f32_vec(std::move(fn_copy), &g.final_norm);
 
+        const bool gpu_u4_pack_lm = []() {
+            const char* e = std::getenv("SILEX_U4S8_GPU_PACK");
+            return (e && *e) ? (std::atoi(e) != 0) : true;
+        }();
         const size_t lm_r0 = size_t(g.lm_row_offset);
         if (use_nvfp4(kNvLmHead)) {
             ab.add_nvfp4_mma(lm_rows, H, lm_t.s2 * GlimmerConfig::kOutputMult, &g.lm_head_nv,
                 [lm_t, lm_r0, lm_rows](uint4* w_dst, uint32_t* s_dst) {
                     pack_nvfp4_slice_to_mma_host(lm_t.w, lm_t.sc, H, lm_r0, lm_rows, 0, H, w_dst, s_dst, 8);
                 });
+        } else if (gpu_u4_pack_lm) {
+            const size_t blm = ab.add_u4s8_mma_gpu_reserve(lm_rows, H, GlimmerConfig::kOutputMult, &g.lm_head);
+            ab.queue_u4s8_gpu_slice(lm_t.w, lm_t.sc, lm_t.s2, H, lm_r0, lm_rows, 0, H, blm, lm_rows, 0);
         } else {
             ab.add_u4s8_mma(lm_rows, H, GlimmerConfig::kOutputMult, &g.lm_head,
                 [lm_t, lm_r0, lm_rows](uint4* w_dst, half* s_dst) {
@@ -424,11 +614,13 @@ bool GlimmerModel::load(const std::string& model_dir, int tp_size, int dev0, int
             destroy();
             return false;
         }
+        int n_u3_loaded = 0;
+        for (int il = 0; il < GlimmerConfig::kLayers; ++il) n_u3_loaded += g.layers[il].mlp_u3 ? 1 : 0;
         const char* mode_str = (nvfp4_mask == kNvAll) ? "NVFP4 FP16-MMA"
                              : (nvfp4_mask == 0u)     ? "U4xS8 INT8-TC"
                                                       : "Hybrid NVFP4+U4xS8";
-        std::fprintf(stderr, "[glimmer] GPU%d: uploaded %.2f GiB %s arena (mask=0x%x, 52L + LM head)\n",
-                     g.dev_id, g.vram_bytes / 1073741824.0, mode_str, nvfp4_mask);
+        std::fprintf(stderr, "[glimmer] GPU%d: uploaded %.2f GiB %s arena (mask=0x%x, mlp_u3=%d/52, 52L + LM head)\n",
+                     g.dev_id, g.vram_bytes / 1073741824.0, mode_str, nvfp4_mask, n_u3_loaded);
     }
 
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

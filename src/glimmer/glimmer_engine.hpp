@@ -17,7 +17,7 @@
 
 namespace glimmer {
 
-static constexpr int kMaxVerifyT      = 24;   // Up to 24-node speculative tree (or 16 linear)
+static constexpr int kMaxVerifyT      = 32;   // Up to 32-node speculative tree (or linear suffix)
 static constexpr int kPrefillChunkMax = 512;  // 512 * 6656 = 3.4M <= PhbAllReduce2::kMaxElems!
 
 struct GlimmerSlot {
@@ -86,6 +86,10 @@ struct GlimmerRankState {
     float* d_q_buf     = nullptr; // [512, H_q, 128]
     half*  d_attn_f16  = nullptr; // [512, H_q * 128]
     half*  d_mlp_mid   = nullptr; // [512, inter_loc]
+    uint2* d_xpk       = nullptr; // K-tile-packed FP16 X scratch for NVFP4 verify (T <= 32, ~1.28 MB)
+    uint2* d_xpk_mlp   = nullptr; // Non-aliasing K-tile-packed FP16 MLP intermediate scratch (~1.28 MB)
+    uint4* d_qpk       = nullptr; // K-tile-packed ActI8_G64 X scratch for U4xS8 verify (T <= 24, ~0.16 MB)
+    uint4* d_qpk_mlp   = nullptr; // Non-aliasing K-tile-packed ActI8_G64 MLP intermediate scratch (~0.48 MB)
     ActI8_G64 d_act    = {};      // Dynamic per-64 INT8 activation staging [512, max(H, inter_loc)]
     ActI8_G64 d_act_mlp = {};     // Non-aliasing MLP intermediate ActI8_G64 [512, inter_loc]
 
@@ -219,7 +223,14 @@ public:
         const q4::SamplingParams& sp,
         std::vector<q4::ShardedPosDist>& out_pos_dists,
         const int32_t* depth = nullptr,
-        const uint32_t* mask = nullptr
+        const uint32_t* mask = nullptr,
+        bool lazy_certify = false
+    );
+    void certify_pos_dist_row(
+        int t_idx,
+        const q4::SamplingParams& sp,
+        const int32_t* draft_ids_for_stats,
+        q4::ShardedPosDist& d
     );
     void commit_verify(int sid, int n_commit, const int32_t* committed_toks);
 
@@ -254,7 +265,7 @@ private:
         int r, int T, bool is_prefill,
         const float* post_w, const float* next_w,
         float* tap_ptr, int tap_stride, int tap_off,
-        bool out_f16
+        bool out_f16, bool out_xpk = false, bool out_i8_kpk = false
     );
     void sync_page_table(int sid);
     void sync_ragged_page_table(int sid);
@@ -264,7 +275,7 @@ private:
     void capture_graph_t1();
     void capture_graph_verify(int T, bool fused_greedy_lm);
     void capture_graph_ragged(int B);
-    void extract_gpu_vocab_dists(
+    void build_vocab_dists_from_host(
         int T, float temp, const int32_t* draft_ids_opt,
         std::vector<q4::ShardedPosDist>& out_dists
     );
