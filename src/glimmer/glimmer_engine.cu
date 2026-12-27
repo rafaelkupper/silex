@@ -2065,12 +2065,27 @@ std::vector<int32_t> GlimmerEngine::step_speculative(
     int sid, int32_t anchor, int max_k,
     const q4::SamplingParams& sp, q4::FastRng& rng,
     bool use_dflash2, bool use_suffix,
-    q4::SpecStats* stats
+    q4::SpecStats* stats, bool stop_at_turn_end
 ) {
     auto& sl = slots_[size_t(sid)];
     max_k = std::clamp(max_k, 1, kMaxVerifyT - 1);
     const bool greedy = (sp.temperature <= 0.0f);
     const bool df2_ready = (sid == 0 && sl.df2_valid && use_dflash2 && df2_ && df2_->is_loaded());
+
+    // The verified inputs are the anchor plus all outputs except the last. Leave
+    // the stop token for the daemon, but never feed it or later guesses into the
+    // cached history or DFlash-2 ring. Truncating on release would be too late.
+    auto commit = [&](const int32_t* inputs, std::vector<int32_t>& emitted) {
+        const int n_draft = int(emitted.size()) - 1;
+        if (stop_at_turn_end) trim_after_turn_end(emitted);
+        const int count = int(emitted.size());
+        commit_verify(sid, count, inputs);
+        if (sid == 0) {
+            for (int32_t tok : emitted) suffix_.append(tok);
+            if (df2_) df2_->register_high_ids(emitted.data(), count);
+        }
+        if (stats) stats->draft_accepted += std::min(n_draft, count);
+    };
 
     // A. Draft (SuffixDrafter -> NVFP4 DFlash-2 CandidateSelector Tree or Linear Block)
     auto dr0 = std::chrono::steady_clock::now();
@@ -2188,16 +2203,9 @@ std::vector<int32_t> GlimmerEngine::step_speculative(
         // C. Compact winning branch KV/taps in-place (skipped if main trunk won!) & commit
         auto cm0 = std::chrono::steady_clock::now();
         if (need_compact) compact_tree_kv(sid, win_nodes, m);
-        commit_verify(sid, m, win_toks);
-        if (sid == 0) {
-            for (int32_t tok : accepted) suffix_.append(tok);
-            if (df2_) df2_->register_high_ids(accepted.data(), int(accepted.size()));
-        }
-        const double cm_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cm0).count();
-        if (stats) {
-            stats->commit_ms += cm_ms;
-            stats->draft_accepted += (m - 1);
-        }
+        commit(win_toks, accepted);
+        if (stats) stats->commit_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - cm0).count();
         return accepted;
     }
 
@@ -2258,16 +2266,9 @@ std::vector<int32_t> GlimmerEngine::step_speculative(
             win_toks[i] = tree.tok[node];
         }
         if (need_compact) compact_tree_kv(sid, dec.win_nodes.data(), m);
-        commit_verify(sid, m, win_toks);
-        if (sid == 0) {
-            for (int32_t tok : dec.accepted_tokens) suffix_.append(tok);
-            if (df2_) df2_->register_high_ids(dec.accepted_tokens.data(), int(dec.accepted_tokens.size()));
-        }
-        const double cm_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cm0).count();
-        if (stats) {
-            stats->commit_ms += cm_ms;
-            stats->draft_accepted += dec.n_draft_accepted;
-        }
+        commit(win_toks, dec.accepted_tokens);
+        if (stats) stats->commit_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - cm0).count();
         return dec.accepted_tokens;
     }
 
@@ -2366,17 +2367,9 @@ std::vector<int32_t> GlimmerEngine::step_speculative(
 
     // C. Commit accepted tokens & append DFlash-2 context taps
     auto cm0 = std::chrono::steady_clock::now();
-    const int n_commit = dec.n_draft_accepted + 1;
-    commit_verify(sid, n_commit, vbuf);
-    if (sid == 0) {
-        for (int32_t tok : dec.accepted_tokens) suffix_.append(tok);
-        if (df2_) df2_->register_high_ids(dec.accepted_tokens.data(), int(dec.accepted_tokens.size()));
-    }
-    const double cm_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cm0).count();
-    if (stats) {
-        stats->commit_ms += cm_ms;
-        stats->draft_accepted += dec.n_draft_accepted;
-    }
+    commit(vbuf, dec.accepted_tokens);
+    if (stats) stats->commit_ms += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - cm0).count();
     return dec.accepted_tokens;
 }
 

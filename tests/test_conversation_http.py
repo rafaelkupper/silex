@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 from server import EngineClient, ThreadedHTTPServer, load_qwen4_tokenizer, make_handler
 
 
-def check_conversation(url):
+def check_conversation(url, glimmer):
     system = (
         "Please answer each question with exactly the requested code. Use the record in the user "
         "message as the only authoritative data. Return digits alone, without a label, quote marks, "
@@ -45,12 +45,18 @@ def check_conversation(url):
         else:
             assert timings["cached_tokens"] == cached and timings["prompt_tokens"] == total
         print(f"[PASS] stream={stream} answer={expected} reused={cached}/{total}", flush=True)
+        return usage
 
-    request("326894", stream=False)
+    first = request("326894", stream=False)
     messages.extend([
-        {"role": "assistant", "content": "Birch: 326894"},
+        {"role": "assistant", "content": "326894"},
         {"role": "user", "content": "What is the Violet code? Answer with digits only."},
     ])
+    if glimmer:
+        # A speculative tree can match tokens past EOT. Only the visible reply belongs in the cache.
+        full = first["total_tokens"]
+        request("945113", stream=True, reuse=(full, full))
+    messages[2]["content"] = "Birch: 326894"
     request("945113", stream=True, reuse=(2000, 4096))
     request("945113", stream=False, reuse=(2000, 4096))
     messages[1]["content"] = document.replace("326894", "706162").replace("945113", "251391")
@@ -78,14 +84,15 @@ def main():
     tok, vocab = load_qwen4_tokenizer(args.tokenizer)
     with contextlib.closing(EngineClient(args.daemon[1:])) as engine:
         assert engine.ready_info["prefix_cache"], "enable SILEX_PREFIX_CACHE"
-        if engine.ready_info.get("arch") == "muse_glimmer":
+        glimmer = engine.ready_info.get("arch") == "muse_glimmer"
+        if glimmer:
             assert engine.ready_info["turn_cache"], "enable SILEX_GLIMMER_TURN_CACHE"
         handler = make_handler(engine, tok, vocab, "test", None, "auto")
         with ThreadedHTTPServer(("127.0.0.1", 0), handler) as server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                check_conversation(f"http://127.0.0.1:{server.server_port}/v1/chat/completions")
+                check_conversation(f"http://127.0.0.1:{server.server_port}/v1/chat/completions", glimmer)
             finally:
                 server.shutdown()
                 thread.join()

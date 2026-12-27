@@ -18,6 +18,13 @@ struct GlimmerSlot {
     std::vector<int32_t> history;
 };
 
+inline void trim_after_turn_end(std::vector<int32_t>& emitted) {
+    auto end = std::find_if(emitted.begin(), emitted.end(), [](int32_t tok) {
+        return tok == GlimmerConfig::kEotId || tok == GlimmerConfig::kEosId;
+    });
+    if (end != emitted.end()) emitted.erase(end + 1, emitted.end());
+}
+
 struct PrefillCheckpoints {
     int sys_checkpoint  = -1;
     int turn_checkpoint = -1;

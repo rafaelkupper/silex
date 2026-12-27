@@ -406,6 +406,23 @@ std::vector<int32_t> make_chat_prompt(int total_len, int sys_eot_end, int final_
     return toks;
 }
 
+void test_speculative_turn_boundary() {
+    for (auto stop : {GlimmerConfig::kEotId, GlimmerConfig::kEosId}) {
+        for (int i = 0; i < 32; ++i) {
+            std::vector<int32_t> emitted(32, 42);
+            emitted[i] = stop;
+            emitted.back() = stop;
+            trim_after_turn_end(emitted);
+            CHECK_EQ(emitted.size(), size_t(i + 1));
+            CHECK_EQ(emitted.back(), stop);
+            CHECK(std::all_of(emitted.begin(), emitted.end() - 1, [](int32_t t) { return t == 42; }));
+        }
+    }
+    std::vector<int32_t> continuing{100, 101, 200007, 103}; // EOM can separate reasoning from the reply.
+    trim_after_turn_end(continuing);
+    CHECK_EQ(continuing.size(), 4u);
+}
+
 void test_cache_subordination() {
     GlimmerCachePool p;
     p.init({.max_slots = 4, .max_pages = 32, .max_entries = 8, .turn_cache = true, .prefix_cache = false});
@@ -1025,6 +1042,7 @@ void test_randomized_slot_pressure_stress() {
 }
 
 int main() {
+    test_speculative_turn_boundary();
     test_cache_subordination();
     test_checkpoint_planner_cases();
     test_long_prompt_retry_changed_reply_and_full_hit();

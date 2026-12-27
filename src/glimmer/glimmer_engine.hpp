@@ -232,7 +232,7 @@ public:
         int sid, int32_t anchor, int max_k,
         const q4::SamplingParams& sp, q4::FastRng& rng,
         bool use_dflash2, bool use_suffix,
-        q4::SpecStats* stats = nullptr
+        q4::SpecStats* stats = nullptr, bool stop_at_turn_end = false
     );
 
     // 6. Ragged continuous batching decode step (B = 1..16 concurrent slots, CUDA-graphed!)
@@ -250,7 +250,8 @@ public:
         bool use_dflash2, bool use_suffix,
         q4::SpecStats* stats = nullptr
     ) {
-        return step_speculative(0, anchor, max_k, sp, rng, use_dflash2, use_suffix, stats);
+        return step_speculative(0, anchor, max_k, sp, rng, use_dflash2, use_suffix, stats,
+                                turn_cache_enabled());
     }
 
 private:
