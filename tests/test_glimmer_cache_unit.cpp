@@ -932,6 +932,32 @@ void test_dflash2_ragged_invalidation_and_upgrade() {
     }
 }
 
+void test_decode_can_reclaim_the_last_checkpoint_page() {
+    for (int input_pages : {46, 47}) {
+        MockGlimmerCacheHarness h;
+        h.init({.max_slots = 4, .max_pages = 48, .max_entries = 8, .turn_cache = true});
+        const int n = input_pages * GlimmerConfig::kKvPageSize;
+        auto prompt = make_chat_prompt(n, 186, n - 5, 76);
+        const int checkpoint = 186 + 11 * h.kChunkMax;
+        int sid = h.alloc_slot();
+        CHECK(h.prefill(sid, prompt));
+        CHECK(h.find_entry_by_len(checkpoint));
+        CHECK(h.step_single(sid, 4100));
+        CHECK((h.find_entry_by_len(checkpoint) != nullptr) == (input_pages == 46));
+        h.free_slot(sid);
+        CHECK_EQ(h.pool.free_kv_pages(), 48);
+
+        prompt.insert(prompt.end(), {4101, 4102, GlimmerConfig::kEotId, 4103});
+        sid = h.alloc_slot();
+        CHECK(h.prefill(sid, prompt));
+        CHECK_EQ(h.pool.last_prefix_hit_tokens(), input_pages == 46 ? checkpoint : 0);
+        h.verify_slot_kv(sid);
+        h.discard_slot(sid);
+        h.pool.clear_prefix_cache();
+        CHECK_EQ(h.pool.immediate_free_pages(), 48);
+    }
+}
+
 void test_randomized_slot_pressure_stress() {
     MockGlimmerCacheHarness h;
     h.init({.max_slots = 4, .max_pages = 20, .max_entries = 4, .turn_cache = true});
@@ -1005,6 +1031,7 @@ int main() {
     test_discard_slot_and_no_image_policy();
     test_self_eviction_and_preflight_safety();
     test_dflash2_ragged_invalidation_and_upgrade();
+    test_decode_can_reclaim_the_last_checkpoint_page();
     test_randomized_slot_pressure_stress();
 
     if (g_failures == 0) {
