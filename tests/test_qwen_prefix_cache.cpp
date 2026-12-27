@@ -71,35 +71,40 @@ void test_env_config_parsing() {
 }
 
 void test_checkpoint_cut_and_layout() {
-    for (int n : {0, 1, 2, 64, 127, 128, 129, 130, 200, 255, 256, 257}) {
-        CHECK(choose_qwen_checkpoint_cut(n) == 0, "short prompt should skip checkpoint");
+    for (int n : {0, 1, 2, 64, 127, 128, 129, 130, 200, 255, 256, 257, 258, 259, 320}) {
+        CHECK(choose_qwen_checkpoint_cut(n, 2048) == 0, "short prompt should skip checkpoint");
     }
     struct CutCase { int n; int expected; };
     const CutCase cases[] = {
-        {258,  256},
-        {259,  256},
+        {321,  256},
         {383,  256},
         {384,  256},
         {385,  256},
-        {386,  384},
+        {386,  256},
+        {448,  256},
+        {449,  384},
         {600,  512},
         {2048, 1920},
         {2049, 1920},
         {2050, 2048},
         {2560, 2432},
+        {2585, 2432},
+        {2624, 2432},
+        {2625, 2560},
         {4096, 3968},
         {4098, 4096},
     };
     for (const auto& tc : cases) {
-        const int cut = choose_qwen_checkpoint_cut(tc.n);
+        const int cut = choose_qwen_checkpoint_cut(tc.n, 2048);
         CHECK(cut == tc.expected, "unexpected cut length");
         CHECK((cut % kQwenPrefixPageSize) == 0, "cut must be whole 128-token page");
         CHECK(cut <= tc.n - kQwenThinkingSuffixTokens, "cut must be at or before n - 2");
         CHECK(tc.n - cut >= kQwenThinkingSuffixTokens, "must leave >= 2 token suffix");
     }
 
-    CHECK(next_qwen_prefill_chunk(2432, 2561, 2048, 2432) == 128, "last token uses the same kernel as a hit");
-    CHECK(next_qwen_prefill_chunk(2560, 2561, 2048, 2432) == 1, "one token remains after the page");
+    CHECK(next_qwen_prefill_chunk(2432, 2585, 2048, 2432) == 153, "keep the 25-token suffix in a fused batch");
+    CHECK(next_qwen_prefill_chunk(1920, 2049, 2048, 1920) == 128, "preserve the original chunk boundary");
+    CHECK(next_qwen_prefill_chunk(2048, 2049, 2048, 1920) == 1, "native one-token tail");
     CHECK(next_qwen_prefill_chunk(2432, 2561, 2048, 0) == 129, "cache-off chunking is unchanged");
 
     CHECK(QwenCheckpointLayout<1>::kTotalBytes == 66179072ULL, "TP=1 slab byte size");
@@ -115,7 +120,7 @@ void test_checkpoint_cut_and_layout() {
 }
 
 void verify_df2_tap_ring_case(int n1, int n2, int max_chunk, bool sampled) {
-    const int cut1 = choose_qwen_checkpoint_cut(n1);
+    const int cut1 = choose_qwen_checkpoint_cut(n1, max_chunk);
     CHECK(cut1 > 0 && cut1 < n2, "case requires valid cut1 < n2");
 
     std::array<int, kDf2Window> live_ring{};
@@ -165,7 +170,7 @@ void verify_df2_tap_ring_case(int n1, int n2, int max_chunk, bool sampled) {
     }
 
     live_ring = ckpt_ring;
-    const int target_cut2 = choose_qwen_checkpoint_cut(n2);
+    const int target_cut2 = choose_qwen_checkpoint_cut(n2, max_chunk);
     const int save_cut2 = (target_cut2 > cut1) ? target_cut2 : 0;
     run_prefill_taps(cut1, n2, save_cut2, true);
 
@@ -179,6 +184,33 @@ void verify_df2_tap_ring_case(int n1, int n2, int max_chunk, bool sampled) {
     }
 }
 
+void test_checkpoint_keeps_native_prefill_kernels() {
+    for (int chunk : {1024, 2048}) {
+        for (int n = 256; n <= 8192; ++n) {
+            const int cut = choose_qwen_checkpoint_cut(n, chunk);
+            for (int end : {n, n - 1}) {
+                for (int start = 0; start < end; start += kQwenPrefixPageSize) {
+                    if (start && !qwen_preserves_prefill_batch(start, n, chunk)) continue;
+                    bool saved = start >= cut;
+                    for (int off = start; off < end;) {
+                        const int size = next_qwen_prefill_chunk(off, end, chunk, cut);
+                        CHECK(size > 0 && size <= end - off, "prefill must advance within the prompt");
+                        const int native_start = off - off % chunk;
+                        const int native_size = std::min(chunk, end - native_start);
+                        CHECK(off + size <= native_start + native_size, "must not cross a native batch boundary");
+                        CHECK(size == native_size || size >= kQwenFusedQsaMinBatch,
+                              "splitting for a checkpoint changed the prefill kernel");
+                        off += size;
+                        saved |= off == cut;
+                    }
+                    CHECK(saved, "missed the checkpoint while prefilling");
+                }
+            }
+        }
+    }
+    std::printf("[PASS] test_checkpoint_keeps_native_prefill_kernels\n");
+}
+
 void test_df2_tap_cutoff_and_tiny_suffixes() {
     for (int max_chunk : {2048, 1024}) {
         for (bool sampled : {false, true}) {
@@ -186,8 +218,8 @@ void test_df2_tap_cutoff_and_tiny_suffixes() {
             verify_df2_tap_ring_case(4096, 3970, max_chunk, sampled);
             verify_df2_tap_ring_case(2050, 2049, max_chunk, sampled);
             verify_df2_tap_ring_case(2050, 2050, max_chunk, sampled);
-            verify_df2_tap_ring_case(258, 257, max_chunk, sampled);
-            verify_df2_tap_ring_case(258, 5000, max_chunk, sampled);
+            verify_df2_tap_ring_case(321, 323, max_chunk, sampled);
+            verify_df2_tap_ring_case(321, 5000, max_chunk, sampled);
             verify_df2_tap_ring_case(5000, 4993, max_chunk, sampled);
             verify_df2_tap_ring_case(5000, 10000, max_chunk, sampled);
         }
@@ -386,7 +418,7 @@ struct MockEngine {
         if (sid == 0 && cache.enabled()) {
             const bool eligible = !has_images && slots[0].loop_passes == 1;
             plan = cache.prepare_prefill(
-                slots[0], tokens.data(), n, eligible, dflash2_loaded, kDf2Window, free_pages);
+                slots[0], tokens.data(), n, eligible, dflash2_loaded, kDf2Window, 2048, free_pages);
             if (plan.restore_tokens > 0) {
                 const int hit_pages = plan.restore_tokens / kQwenPrefixPageSize;
                 for (int p = 0; p < hit_pages; ++p) {
@@ -528,43 +560,56 @@ void test_multiturn_chat_and_suffix_rebuild() {
     CHECK(eng.free_kv_pages() == eng.max_pages, "reclaimable pages counted in free_kv_pages");
 
     std::vector<int32_t> t1_body(turn1.begin(), turn1.end() - 2);
-    auto turn2 = make_chat_turn(t1_body, 300, 2);
-    CHECK(turn2.size() == 900, "turn2 len == 900");
+    auto turn2 = make_chat_turn(t1_body, 1452, 2);
+    CHECK(turn2.size() == 2052, "turn2 len == 2052");
 
     s0 = eng.alloc_slot();
     CHECK(eng.prefill_slot(s0, turn2, false, true), "turn2 sampled prefill");
     CHECK(eng.last_prefix_hit_tokens() == 512, "turn2 must hit 512-token checkpoint");
-    CHECK(eng.suffix.history().size() == 900, "suffix drafter rebuilt over full restored + suffix history");
+    CHECK(eng.suffix.history().size() == 2052, "suffix drafter rebuilt over full restored + suffix history");
     CHECK(std::memcmp(eng.suffix.history().data(), turn2.data(), turn2.size() * sizeof(int32_t)) == 0,
           "suffix history exact match");
     for (int i = 0; i < 20; ++i) CHECK(eng.decode_one(s0, 6000 + i), "turn2 decode");
     eng.free_slot(s0);
     eng.assert_invariants("after turn2 free");
-    CHECK(eng.cache.is_ready() && eng.cache.pos() == 896, "checkpoint advanced to 896");
+    CHECK(eng.cache.is_ready() && eng.cache.pos() == 2048, "checkpoint advanced to 2048");
 
-    std::vector<int32_t> turn3_short(turn2.begin(), turn2.begin() + 898);
+    std::vector<int32_t> turn3_short(turn2.begin(), turn2.begin() + 2050);
     s0 = eng.alloc_slot();
     CHECK(eng.prefill_slot(s0, turn3_short, false, false), "turn3_short prefill");
-    CHECK(eng.last_prefix_hit_tokens() == 896, "turn3_short hits 896");
+    CHECK(eng.last_prefix_hit_tokens() == 2048, "turn3_short hits 2048");
     eng.free_slot(s0);
     eng.assert_invariants("after turn3_short free");
-    CHECK(eng.cache.is_ready() && eng.cache.pos() == 896, "re-published at 896 without extra save");
+    CHECK(eng.cache.is_ready() && eng.cache.pos() == 2048, "re-published at 2048 without extra save");
 
-    std::vector<int32_t> turn4_tiny(turn2.begin(), turn2.begin() + 897);
+    std::vector<int32_t> turn4_tiny(turn2.begin(), turn2.begin() + 2049);
     s0 = eng.alloc_slot();
     CHECK(eng.prefill_slot(s0, turn4_tiny, false, true), "turn4_tiny sampled prefill");
-    CHECK(eng.last_prefix_hit_tokens() == 896, "turn4_tiny hits 896 with 1-token suffix");
+    CHECK(eng.last_prefix_hit_tokens() == 2048, "turn4_tiny hits 2048 with 1-token suffix");
     eng.free_slot(s0);
     eng.assert_invariants("after turn4_tiny free");
-    CHECK(eng.cache.is_ready() && eng.cache.pos() == 896, "checkpoint preserved after tiny suffix");
+    CHECK(eng.cache.is_ready() && eng.cache.pos() == 2048, "checkpoint preserved after tiny suffix");
 
-    std::vector<int32_t> exact_len(turn2.begin(), turn2.begin() + 896);
+    std::vector<int32_t> exact_len(turn2.begin(), turn2.begin() + 2048);
     s0 = eng.alloc_slot();
     CHECK(eng.prefill_slot(s0, exact_len, false, false), "exact_len prefill");
     CHECK(eng.last_prefix_hit_tokens() == 0, "exact length with zero suffix must miss");
     eng.free_slot(s0);
     eng.assert_invariants("after exact_len free");
-    CHECK(eng.cache.is_ready() && eng.cache.pos() == 768, "new cut at 768 for 896-token prompt");
+    CHECK(eng.cache.is_ready() && eng.cache.pos() == 1920, "new cut at 1920 for 2048-token prompt");
+
+    eng.cache.clear(eng.free_pages);
+    s0 = eng.alloc_slot();
+    CHECK(eng.prefill_slot(s0, turn1, false, false), "seed a non-native checkpoint");
+    eng.free_slot(s0);
+    CHECK(eng.cache.pos() == 512, "checkpoint at 512");
+    turn1.resize(537);
+    s0 = eng.alloc_slot();
+    CHECK(eng.prefill_slot(s0, turn1, false, false), "truncated prefill");
+    CHECK(eng.last_prefix_hit_tokens() == 0, "must not restore into a 25-token batch");
+    eng.free_slot(s0);
+    CHECK(eng.cache.pos() == 384, "previous page leaves a fused batch");
+    eng.assert_invariants("after shortened prompt");
 
     std::printf("[PASS] test_multiturn_chat_and_suffix_rebuild\n");
 }
@@ -601,7 +646,7 @@ void test_bypass_discard_pressure_and_disabled() {
     {
         MockEngine eng;
         eng.init(1024, 4, parse_qwen_prefix_cache_config("1", nullptr), true);
-        auto p1 = make_chat_turn({}, 398, 20);
+        auto p1 = make_chat_turn({}, 454, 20);
         int s0 = eng.alloc_slot(1);
         CHECK(eng.prefill_slot(s0, p1, false, false), "seed checkpoint");
         eng.free_slot(s0);
@@ -699,7 +744,8 @@ void test_randomized_multislot_fuzz() {
         return (cnt > 0) ? active_ids[rng() % size_t(cnt)] : -1;
     };
 
-    for (int step = 0; step < 3000; ++step) {
+    constexpr int steps = 12000;
+    for (int step = 0; step < steps; ++step) {
         const int action = int(rng() % 100);
         if (action < 42) {
             const int lp = (rng() % 10 == 0) ? 2 : 1;
@@ -758,7 +804,7 @@ void test_randomized_multislot_fuzz() {
     CHECK(eng.free_kv_pages() == eng.max_pages, "all pages accounted for after fuzz drain");
     CHECK(hit_count > 50, "fuzz must exercise repeated cache hits");
     CHECK(evict_count > 10, "fuzz must exercise evictions");
-    std::printf("[PASS] test_randomized_multislot_fuzz (3000 steps, hits=%d, evicts=%d)\n", hit_count, evict_count);
+    std::printf("[PASS] test_randomized_multislot_fuzz (%d steps, hits=%d, evicts=%d)\n", steps, hit_count, evict_count);
 }
 
 }
@@ -766,6 +812,7 @@ void test_randomized_multislot_fuzz() {
 int main() {
     test_env_config_parsing();
     test_checkpoint_cut_and_layout();
+    test_checkpoint_keeps_native_prefill_kernels();
     test_df2_tap_cutoff_and_tiny_suffixes();
     test_multiturn_chat_and_suffix_rebuild();
     test_bypass_discard_pressure_and_disabled();

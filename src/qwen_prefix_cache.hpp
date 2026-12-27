@@ -11,6 +11,7 @@ namespace q4 {
 static constexpr int kQwenPrefixPageSize       = 128;
 static constexpr int kQwenThinkingSuffixTokens = 2;
 static constexpr int kQwenPrefixMinCheckpoint = 256;
+static constexpr int kQwenFusedQsaMinBatch     = 64;
 
 struct QwenPrefixCacheConfig {
     bool enabled   = false;
@@ -32,9 +33,15 @@ inline QwenPrefixCacheConfig parse_qwen_prefix_cache_config_from_env() {
         std::getenv("SILEX_PREFIX_CACHE_SLOTS"));
 }
 
-inline constexpr int choose_qwen_checkpoint_cut(int prompt_len) {
+inline constexpr bool qwen_preserves_prefill_batch(int cut, int prompt_len, int max_chunk) {
+    return cut % max_chunk == 0 || prompt_len - cut - 1 >= kQwenFusedQsaMinBatch;
+}
+
+inline constexpr int choose_qwen_checkpoint_cut(int prompt_len, int max_chunk) {
     if (prompt_len < kQwenPrefixMinCheckpoint + kQwenThinkingSuffixTokens) return 0;
-    return ((prompt_len - kQwenThinkingSuffixTokens) / kQwenPrefixPageSize) * kQwenPrefixPageSize;
+    int cut = ((prompt_len - kQwenThinkingSuffixTokens) / kQwenPrefixPageSize) * kQwenPrefixPageSize;
+    if (!qwen_preserves_prefill_batch(cut, prompt_len, max_chunk)) cut -= kQwenPrefixPageSize;
+    return cut >= kQwenPrefixMinCheckpoint ? cut : 0;
 }
 
 inline constexpr int compute_qwen_tap_cutoff(int prompt_len, int save_cut, int df2_window) {
@@ -43,10 +50,9 @@ inline constexpr int compute_qwen_tap_cutoff(int prompt_len, int save_cut, int d
 }
 
 inline constexpr int next_qwen_prefill_chunk(int off, int end_pos, int max_chunk, int save_cut) {
-    const int last_full_page = end_pos - end_pos % kQwenPrefixPageSize;
-    const int boundary = off < save_cut ? save_cut : last_full_page;
-    const int end = save_cut && off < boundary ? std::min(end_pos, boundary) : end_pos;
-    return std::min(max_chunk, end - off);
+    if (!save_cut) return std::min(max_chunk, end_pos - off);
+    const int end = off < save_cut ? std::min(end_pos, save_cut) : end_pos;
+    return std::min(max_chunk - off % max_chunk, end - off);
 }
 
 template <int TP>
@@ -142,7 +148,8 @@ public:
 
     template <class Slot>
     QwenPrefillPlan prepare_prefill(Slot& slot, const int32_t* tokens, int n, bool eligible,
-                                    bool dflash2_loaded, int df2_window, std::vector<int32_t>& free_pages) {
+                                    bool dflash2_loaded, int df2_window, int max_chunk,
+                                    std::vector<int32_t>& free_pages) {
         last_hit_tokens_ = 0;
         QwenPrefillPlan plan{};
         if (!enabled_ || !eligible || slot.pos != 0 || !slot.pages.empty()) {
@@ -150,7 +157,7 @@ public:
             return plan;
         }
 
-        if (matches_strict_prefix(tokens, n, dflash2_loaded)) {
+        if (qwen_preserves_prefill_batch(pos(), n, max_chunk) && matches_strict_prefix(tokens, n, dflash2_loaded)) {
             slot.pages.swap(parked_pages_);
             slot.history = tokens_;
             slot.pos = pos();
@@ -159,7 +166,7 @@ public:
             if (is_ready()) ++evictions_;
             clear(free_pages);
         }
-        plan.save_cut = choose_qwen_checkpoint_cut(n);
+        plan.save_cut = choose_qwen_checkpoint_cut(n, max_chunk);
         plan.tap_cutoff = compute_qwen_tap_cutoff(n, plan.save_cut, df2_window);
         return plan;
     }

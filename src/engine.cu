@@ -1282,7 +1282,7 @@ void Qwen4Engine::record_batch_rank(
                 }
             }
 
-            if (T >= 64) {
+            if (T >= kQwenFusedQsaMinBatch) {
                 // Fused Single-Pass (SPLIT_K=1) SM86 Tensor-Core Paged INT8 QSA Prefill!
                 k_qsa_flash_paged_int8_tc_fused_batch<2, BatchInputPacket><<<dim3(T, 1), 128, 0, s.comp_s>>>(
                     s.b_qsa_q, s.qsa_k_qs[qi], s.qsa_k_d[qi], s.qsa_v_qs[qi], s.qsa_v_d[qi],
@@ -2269,8 +2269,9 @@ StepResult Qwen4Engine::prefill_slot(
     }
 
     const bool eligible = sid == 0 && n_img == 0 && slots_[sid].loop_passes == 1;
+    const int kPrefillChunk = silex_f32_allreduce() ? (kMaxPrefillT / 2) : kMaxPrefillT;
     const auto plan = prefix_cache_.prepare_prefill(
-        slots_[sid], tokens, n, eligible, dflash2_.is_loaded(), DFlash2Drafter::kWindow, free_pages_);
+        slots_[sid], tokens, n, eligible, dflash2_.is_loaded(), DFlash2Drafter::kWindow, kPrefillChunk, free_pages_);
     if (plan.restore_tokens) checkpoint_.restore(slots_[sid].pages, dflash2_);
     if (!ensure_slot_pages(sid, needed_tokens)) {
         res.out_of_kv = true;
@@ -2284,7 +2285,6 @@ StepResult Qwen4Engine::prefill_slot(
         else dflash2_.reset();
     }
 
-    const int kPrefillChunk = silex_f32_allreduce() ? (kMaxPrefillT / 2) : kMaxPrefillT;
     int img_cursor = 0;
     const bool greedy = (sp.temperature <= 0.0f);
     if (greedy) {

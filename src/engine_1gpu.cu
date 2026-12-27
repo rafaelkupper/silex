@@ -1333,7 +1333,7 @@ void Qwen4Engine1GPU::record_batch(
                     }
                 }
             }
-            if (T >= 64) {
+            if (T >= kQwenFusedQsaMinBatch) {
                 k_qsa_flash_paged_int8_tc_fused_batch<1, Batch1GPUPacket><<<dim3(T, 2), 128, 0, stream_>>>(
                     b_qsa_q_, qsa_k_qs_[qi], qsa_k_d_[qi], qsa_v_qs_[qi], qsa_v_d_[qi],
                     d_page_table_, (max_seq_ > 2048) ? b_idx_sel_blocks_ : nullptr,
@@ -2136,7 +2136,7 @@ int32_t Qwen4Engine1GPU::prefill_slot(
 
     const bool eligible = sid == 0 && n_img == 0;
     const auto plan = prefix_cache_.prepare_prefill(
-        slots_[sid], tokens, n, eligible, dflash2_.is_loaded(), DFlash2Drafter::kWindow, free_pages_);
+        slots_[sid], tokens, n, eligible, dflash2_.is_loaded(), DFlash2Drafter::kWindow, kMaxChunkT, free_pages_);
     if (plan.restore_tokens) checkpoint_.restore(slots_[sid].pages, dflash2_);
     if (!ensure_slot_pages(sid, needed_tokens)) {
         if (out_of_kv) *out_of_kv = true;

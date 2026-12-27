@@ -59,7 +59,7 @@ bool run_suite(Engine& engine, bool loop) {
     constexpr int checkpoint = 2560;
     constexpr int32_t think_open = 248068, newline = 198;
     Tokens first;
-    for (int i = 0; i < 2598; ++i) first.push_back(500 + (i * 37 + 13) % 12000);
+    for (int i = 0; i < 2624; ++i) first.push_back(500 + (i * 37 + 13) % 12000);
     Tokens next = first;
     first.insert(first.end(), {think_open, newline});
     for (int i = 0; i < 80; ++i) next.push_back(2000 + (i * 53 + 7) % 12000);
@@ -75,29 +75,30 @@ bool run_suite(Engine& engine, bool loop) {
     auto check_free = [&] {
         require(engine.free_kv_pages() == capacity, "pages lost at slot release");
     };
-    auto seed = [&](const SamplingParams& sp) {
+    auto seed = [&](const Tokens& prefix, const SamplingParams& sp) {
         int sid = engine.alloc_slot();
-        generate(engine, sid, first, 8, sp);
+        generate(engine, sid, prefix, 8, sp);
         require(engine.last_prefix_hit_tokens() == 0, "unexpected cache hit on first request");
         engine.free_slot(sid);
         check_free();
     };
     bool ok = true;
-    auto compare = [&](const char* name, const Tokens& prompt, int length, const SamplingParams& sp) {
+    auto compare = [&](const char* name, const Tokens& prefix, const Tokens& prompt, int length,
+                       const SamplingParams& sp, int expected) {
         engine.clear_prefix_cache();
         int sid = engine.alloc_slot();
         Tokens ref = generate(engine, sid, prompt, length, sp);
         require(engine.last_prefix_hit_tokens() == 0, "cold reference was cached");
-        if (int(prompt.size()) == checkpoint + 1) {
+        if (int(prompt.size()) == 2049 || int(prompt.size()) == 2561) {
             engine.free_slot(sid);
             sid = engine.alloc_slot();
             Tokens retry = generate(engine, sid, prompt, length, sp);
-            require(engine.last_prefix_hit_tokens() == checkpoint - kKvPageSize && retry == ref,
+            require(engine.last_prefix_hit_tokens() == int(prompt.size()) - 1 - kKvPageSize && retry == ref,
                     "a retry at a one-token page boundary changed the output");
         }
         engine.discard_slot(sid);
         check_free();
-        seed(sp);
+        seed(prefix, sp);
         sid = engine.alloc_slot();
         Tokens hit = generate(engine, sid, prompt, length, sp);
         int reused = engine.last_prefix_hit_tokens();
@@ -105,16 +106,21 @@ bool run_suite(Engine& engine, bool loop) {
         check_free();
         int matches = 0;
         for (int i = 0; i < length; ++i) matches += hit[i] == ref[i];
-        bool pass = reused == checkpoint && hit == ref;
+        bool pass = reused == expected && hit == ref;
         std::printf("%s: hit=%d match=%d/%d -> %s\n", name, reused, matches, length, pass ? "PASS" : "FAIL");
         ok &= pass;
     };
-    compare("Greedy multi-turn", next, 16, greedy);
+    compare("Greedy multi-turn", first, next, 16, greedy, checkpoint);
+    Tokens aligned(first.begin(), first.begin() + 2050);
     for (int n : {1, 2}) {
-        Tokens tiny(first.begin(), first.begin() + checkpoint + n);
-        compare(n == 1 ? "One-token suffix" : "Two-token suffix", tiny, 12, greedy);
+        Tokens tiny(first.begin(), first.begin() + 2048 + n);
+        compare(n == 1 ? "One-token suffix" : "Two-token suffix", aligned, tiny, 12, greedy, 2048);
+        Tokens shortened(first.begin(), first.begin() + checkpoint + n);
+        compare("Truncated inside a prefill batch", first, shortened, 12, greedy, 0);
     }
-    compare("Seeded multi-turn", next, 8, sampled);
+    Tokens python_length(first.begin(), first.begin() + 2585);
+    compare("Short prefill tail", python_length, python_length, 12, greedy, 2432);
+    compare("Seeded multi-turn", first, next, 8, sampled, checkpoint);
 
     auto logits = [&](int expected_hit) {
         int sid = engine.alloc_slot();
@@ -132,7 +138,7 @@ bool run_suite(Engine& engine, bool loop) {
     };
     engine.clear_prefix_cache();
     auto cold = logits(0);
-    seed(greedy);
+    seed(first, greedy);
     require(logits(checkpoint) == cold, "restored next-token logits differ from cold prefill");
     std::printf("Matched all %zu next-token logits after restore\n", cold.size());
 
@@ -147,7 +153,7 @@ bool run_suite(Engine& engine, bool loop) {
     engine.discard_slot(sid);
     check_free();
 
-    seed(greedy);
+    seed(first, greedy);
     int held = engine.alloc_slot();
     sid = engine.alloc_slot();
     require(held == 0 && sid == 1, "expected two active slots");
