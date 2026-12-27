@@ -5,6 +5,7 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -114,6 +115,26 @@ bool run_suite(Engine& engine, bool loop) {
         compare(n == 1 ? "One-token suffix" : "Two-token suffix", tiny, 12, greedy);
     }
     compare("Seeded multi-turn", next, 8, sampled);
+
+    auto logits = [&](int expected_hit) {
+        int sid = engine.alloc_slot();
+        int32_t anchor = generate(engine, sid, next, 1, greedy).front();
+        require(engine.last_prefix_hit_tokens() == expected_hit, "unexpected hit before logit check");
+        std::vector<float> values(Qwen4Config::kVocab);
+        engine.step_token(anchor, true, values.data());
+        engine.discard_slot(sid);
+        check_free();
+        require(std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); }),
+                "non-finite next-token logits");
+        auto [lo, hi] = std::minmax_element(values.begin(), values.end());
+        require(*hi > *lo, "empty logit range");
+        return values;
+    };
+    engine.clear_prefix_cache();
+    auto cold = logits(0);
+    seed(greedy);
+    require(logits(checkpoint) == cold, "restored next-token logits differ from cold prefill");
+    std::printf("Matched all %zu next-token logits after restore\n", cold.size());
 
     engine.clear_prefix_cache();
     int sid = engine.alloc_slot();

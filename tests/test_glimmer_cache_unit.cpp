@@ -755,9 +755,9 @@ void test_self_eviction_and_preflight_safety() {
         CHECK(h.prefill(s1, p_act));
         CHECK_EQ(h.pool.immediate_free_pages(), 0);
 
-        CHECK_EQ(h.pool.evictions(), 0);
+        CHECK_EQ(h.pool.evictions(), 0ULL);
         CHECK(h.step_single(s1, 9999));
-        CHECK_EQ(h.pool.evictions(), 1);
+        CHECK_EQ(h.pool.evictions(), 1ULL);
         CHECK(h.find_entry_by_len(256) != nullptr);
         CHECK(h.find_entry_by_len(512) == nullptr);
         h.discard_slot(s1);

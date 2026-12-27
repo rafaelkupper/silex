@@ -429,6 +429,8 @@ int main(int argc, char** argv) {
             const int chg_hit = engine.last_prefix_hit_tokens();
             std::vector<int32_t> got_chg = {chg_r.next_token};
             for (int i = 1; i < 16; ++i) got_chg.push_back(engine.step_slot(sid, got_chg.back(), sp, rng).next_token);
+            std::vector<float> hit_logits;
+            const bool hit_read = engine.forward_logits_single(sid, got_chg.back(), hit_logits);
             engine.discard_slot(sid);
 
             std::vector<int32_t> exact_cont = lp_full;
@@ -444,7 +446,14 @@ int main(int argc, char** argv) {
             GlimmerStepResult cold_chg_r = engine.prefill_slot(sid, changed_turn.data(), int(changed_turn.size()), sp, rng);
             std::vector<int32_t> ref_chg = {cold_chg_r.next_token};
             for (int i = 1; i < 16; ++i) ref_chg.push_back(engine.step_slot(sid, ref_chg.back(), sp, rng).next_token);
+            std::vector<float> cold_logits;
+            const bool cold_read = engine.forward_logits_single(sid, ref_chg.back(), cold_logits);
             engine.discard_slot(sid);
+            const bool logits_ok = hit_read && cold_read && cold_logits.size() == GlimmerConfig::kVocab &&
+                std::all_of(cold_logits.begin(), cold_logits.end(), [](float x) { return std::isfinite(x); }) &&
+                cold_logits == hit_logits;
+            std::printf("[TURN_CACHE | TP=%d] Exact match across %zu logits after edit -> %s\n",
+                        tp, cold_logits.size(), logits_ok ? "PASS" : "FAIL");
             int match_chg = 0;
             for (int i = 0; i < 16; ++i) if (got_chg[size_t(i)] == ref_chg[size_t(i)]) ++match_chg;
 
@@ -520,7 +529,7 @@ int main(int argc, char** argv) {
             const bool no_img_ok = (img_hit == 0 && after_img_hit == 0);
 
             const bool turn_ok = (retry_hit == exp_turn_cp && match_retry == 16 &&
-                                  chg_hit == exp_turn_cp && match_chg == 16 &&
+                                  chg_hit == exp_turn_cp && match_chg == 16 && logits_ok &&
                                   full_hit == int(lp_full.size()) &&
                                   free_before_discard == free_after_discard && discard_hit == 0 &&
                                   ragged_df2_ok && no_img_ok);
