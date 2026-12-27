@@ -988,13 +988,15 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                         fresh = len(prompt_ids) - meta.get("cached_tokens", 0)
                         timings = {
                             "prompt_n": len(prompt_ids),
-                            "prefill_ms": pf_ms,
-                            "prefilled_tokens": fresh,
                             "prompt_per_second": round(1000.0 * fresh / pf_ms, 2) if pf_ms > 0 else 0.0,
                             "predicted_n": len(gen_ids),
                             "predicted_per_second": round(1000.0 * len(gen_ids) / dec_ms, 2) if dec_ms > 0 else 0.0,
                             "seed": meta.get("seed", seed),
                         }
+                        if "prefill_ms" in meta:
+                            timings["prefill_ms"] = pf_ms
+                        if "cached_tokens" in meta:
+                            timings["prefilled_tokens"] = fresh
                         emit_chunk({}, finish_reason=finish, extra={
                             "usage": usage(len(gen_ids), meta),
                             "timings": timings,

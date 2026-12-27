@@ -379,6 +379,8 @@ for raw in sys.stdin:
                 self.assertEqual(r.status, 200)
                 self.assertEqual(res_stop["choices"][0]["message"]["content"], "hello")
                 self.assertEqual(res_stop["choices"][0]["finish_reason"], "stop")
+                self.assertNotIn("prompt_tokens_details", res_stop["usage"])
+                self.assertNotIn("prefilled_tokens", res_stop["timings"])
                 self.assertGreaterEqual(wait_for_cancel_count(1), 1)
 
                 conn.request(
@@ -402,6 +404,11 @@ for raw in sys.stdin:
                         if ch["delta"].get("content"):
                             pieces.append(ch["delta"]["content"])
                 self.assertEqual("".join(pieces), "hello")
+                stopped = next(json.loads(line[6:]) for line in sse_stop.splitlines()
+                               if line.startswith("data: ") and '"usage"' in line)
+                self.assertNotIn("prompt_tokens_details", stopped["usage"])
+                self.assertNotIn("prefilled_tokens", stopped["timings"])
+                self.assertNotIn("prefill_ms", stopped["timings"])
                 self.assertGreaterEqual(wait_for_cancel_count(2), 2)
 
                 # 7. Real streaming disconnect actually delivers CANCEL to daemon!
