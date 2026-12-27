@@ -896,6 +896,16 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
             in_think = (effort != "off")
             stop_filter = StopSequenceFilter(stop_seqs)
 
+            def usage(completion_tokens: int, meta: dict) -> dict:
+                counts = {
+                    "prompt_tokens": len(prompt_ids),
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": len(prompt_ids) + completion_tokens,
+                }
+                if "cached_tokens" in meta:
+                    counts["prompt_tokens_details"] = {"cached_tokens": meta["cached_tokens"]}
+                return counts
+
             def get_next_event():
                 """Poll queue while detecting client TCP disconnects during prefill or non-streaming."""
                 while True:
@@ -975,19 +985,18 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                         )
                         pf_ms = float(meta.get("prefill_ms", 0.0) or 0.0)
                         dec_ms = float(meta.get("decode_ms", 0.0) or 0.0)
+                        fresh = len(prompt_ids) - meta.get("cached_tokens", 0)
                         timings = {
                             "prompt_n": len(prompt_ids),
-                            "prompt_per_second": round(1000.0 * len(prompt_ids) / pf_ms, 2) if pf_ms > 0 else 0.0,
+                            "prefill_ms": pf_ms,
+                            "prefilled_tokens": fresh,
+                            "prompt_per_second": round(1000.0 * fresh / pf_ms, 2) if pf_ms > 0 else 0.0,
                             "predicted_n": len(gen_ids),
                             "predicted_per_second": round(1000.0 * len(gen_ids) / dec_ms, 2) if dec_ms > 0 else 0.0,
                             "seed": meta.get("seed", seed),
                         }
                         emit_chunk({}, finish_reason=finish, extra={
-                            "usage": {
-                                "prompt_tokens": len(prompt_ids),
-                                "completion_tokens": len(gen_ids),
-                                "total_tokens": len(prompt_ids) + len(gen_ids),
-                            },
+                            "usage": usage(len(gen_ids), meta),
                             "timings": timings,
                         })
                         self.wfile.write(b"data: [DONE]\n\n")
@@ -1202,11 +1211,7 @@ def make_handler(engine: EngineClient, tok, vmap, model_id: str, vision: CpuVisi
                     resp = {
                         "id": cid, "object": "chat.completion", "created": created, "model": model_id,
                         "choices": [{"index": 0, "message": msg_obj, "finish_reason": finish}],
-                        "usage": {
-                            "prompt_tokens": len(prompt_ids),
-                            "completion_tokens": comp_toks,
-                            "total_tokens": len(prompt_ids) + comp_toks,
-                        },
+                        "usage": usage(comp_toks, meta),
                         "timings": meta,
                     }
                     try:

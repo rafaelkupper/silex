@@ -37,7 +37,8 @@ struct ReadyLatch {
 // already been parsed and pushed into run_daemon_loop's pending queue under q_mtx.
 class LatchedLineStreamBuf : public std::streambuf {
 public:
-    LatchedLineStreamBuf(const std::string& script, ReadyLatch* latch) : latch_(latch) {
+    LatchedLineStreamBuf(const std::string& script, ReadyLatch* latch, ReadyLatch* started = nullptr)
+        : latch_(latch), started_(started) {
         size_t pos = 0;
         while (pos < script.size()) {
             size_t nl = script.find('\n', pos);
@@ -58,6 +59,7 @@ protected:
             return traits_type::eof();
         }
         cur_ = lines_[idx_++];
+        if (started_ && cur_.starts_with("CANCEL ")) started_->wait();
         // Opening the latch right before delivering "QUIT" guarantees all prior SUBMIT lines
         // have already been parsed and pushed to pending by the reader thread (zero sleeps!).
         if (latch_ && (cur_ == "QUIT\n" || cur_ == "QUIT")) {
@@ -72,6 +74,7 @@ private:
     size_t idx_ = 0;
     std::string cur_;
     ReadyLatch* latch_ = nullptr;
+    ReadyLatch* started_ = nullptr;
 };
 
 using namespace q4;
@@ -123,11 +126,14 @@ public:
     int ragged_calls = 0;
     int resync_suffix_calls = 0;
     int free_slot_calls = 0;
+    int discarded = 0;
+    int last_hit = 0;
     int last_top_k = -1;
     bool last_spec_use_df2 = true;
     int fail_slot1_at_pos = -1;
     int slow_step_ms = 0;
     ReadyLatch* prefill_latch = nullptr;
+    ReadyLatch* prefill_started = nullptr;
 
     explicit FakeEngine(int max_seq = 1024, int max_slots = 4, int pages = 8)
         : max_seq_val(max_seq), max_slots_val(max_slots), total_pages(pages), free_pages(pages),
@@ -136,6 +142,8 @@ public:
     int max_seq() const { return max_seq_val; }
     int max_slots() const { return max_slots_val; }
     int free_kv_pages() const { return free_pages; }
+    uint64_t prefix_cache_evictions() const { return 3; }
+    int last_prefix_hit_tokens() const { return last_hit; }
     bool has_dflash2() const { return dflash2_on; }
     bool has_loop() const { return loop_on; }
     int slot_pos(int sid) const { return (sid >= 0 && sid < max_slots_val) ? slots[sid].pos : 0; }
@@ -165,6 +173,11 @@ public:
         free_slot_calls++;
     }
 
+    void discard_slot(int sid) {
+        discarded++;
+        free_slot(sid);
+    }
+
     bool ensure_slot_pages(int sid, int needed_tokens) {
         if (sid < 0 || sid >= max_slots_val || !slots[sid].active) return false;
         if (slots[sid].fail_at_pos >= 0 && slots[sid].pos >= slots[sid].fail_at_pos) {
@@ -184,8 +197,10 @@ public:
         const float* /*img*/, int /*n_img*/,
         const SamplingParams& sp, FastRng& /*rng*/, bool& out_of_kv
     ) {
+        if (prefill_started) prefill_started->open();
         if (prefill_latch && prefill_calls == 0) prefill_latch->wait();
         prefill_calls++;
+        last_hit = sid == 0 ? std::min(n - 1, 2) : 0;
         last_top_k = sp.top_k;
         out_of_kv = false;
         if (!ensure_slot_pages(sid, n + 80)) {
@@ -266,7 +281,7 @@ std::string write_prompt_file(const std::string& tag, const std::vector<int32_t>
 std::string run_script_through_loop(FakeEngine& eng, const std::string& commands, bool wait_all_submits = false) {
     ReadyLatch latch;
     if (wait_all_submits) eng.prefill_latch = &latch;
-    LatchedLineStreamBuf sbuf(commands, wait_all_submits ? &latch : nullptr);
+    LatchedLineStreamBuf sbuf(commands, wait_all_submits ? &latch : nullptr, eng.prefill_started);
     std::istream in(&sbuf);
     FILE* out = std::tmpfile();
     run_daemon_loop<FakeEngine, FakeTraits>(eng, in, out);
@@ -291,6 +306,7 @@ void test_submit_spec_and_top_k() {
     std::string out = run_script_through_loop(eng, cmds);
     CHECK(out.find("TOK r1 100\n") != std::string::npos, "first token emitted");
     CHECK(out.find("DONE r1 ") != std::string::npos, "DONE emitted");
+    CHECK(out.find("\"cache_evictions_total\":3") != std::string::npos, "DONE includes cumulative evictions");
     CHECK(out.find("\"seed\":42") != std::string::npos, "DONE emits drawn/configured seed for replay");
     CHECK(out.find("\"mode\":\"spec\"") != std::string::npos, "single stream used spec mode");
     CHECK(eng.last_top_k == 40, "top_k=40 parsed from SUBMIT");
@@ -497,6 +513,15 @@ void test_ragged_concurrent_and_suffix_recovery() {
     std::string out = run_script_through_loop(eng, cmds, /*wait_all_submits=*/true);
     CHECK(out.find("DONE rb ") != std::string::npos, "rb finished");
     CHECK(out.find("DONE ra ") != std::string::npos, "ra finished");
+    auto done = [&](const char* id) {
+        const auto start = out.find(std::string("DONE ") + id + " ");
+        return out.substr(start, out.find('\n', start) - start);
+    };
+    CHECK(done("ra").find("\"cached_tokens\":2,\"prefilled_tokens\":1") != std::string::npos,
+          "a later prefill cannot overwrite the first request's cached token count");
+    CHECK(done("rb").find("\"cached_tokens\":0,\"prefilled_tokens\":3") != std::string::npos,
+          "a cold request reports all prompt tokens as new");
+    CHECK(eng.discarded == 0, "successful requests release normally");
     CHECK(eng.ragged_calls >= 1, "concurrent requests ran in ragged batch");
     CHECK(eng.resync_suffix_calls >= 1, "slot 0 resynced suffix drafter after ragged");
     CHECK(eng.spec_calls >= 1 && !eng.last_spec_use_df2, "slot 0 recovered to suffix-only spec (not stale DFlash2)");
@@ -518,9 +543,23 @@ void test_mid_decode_single_slot_oom_isolation() {
     std::string out = run_script_through_loop(eng, cmds, /*wait_all_submits=*/true);
     CHECK(out.find("ERR rb KV cache pool exhausted during decode") != std::string::npos, "exhausted slot 1 fails cleanly with ERR");
     CHECK(out.find("DONE ra ") != std::string::npos, "healthy peer slot 0 finishes with DONE");
+    CHECK(eng.discarded == 1, "only the failed request discards its checkpoint");
     CHECK(out.find("ERR ra ") == std::string::npos, "healthy peer slot 0 never receives ERR");
     CHECK(eng.active_slot_count() == 0 && eng.free_kv_pages() == 16, "all pages reclaimed after single-slot OOM");
     std::printf("[PASS] test_mid_decode_single_slot_oom_isolation\n");
+}
+
+void test_cancel_during_prefill() {
+    FakeEngine eng;
+    ReadyLatch started;
+    eng.prefill_started = &started;
+    auto path = write_prompt_file("cancel_prefill", {1, 2, 3});
+    auto out = run_script_through_loop(eng,
+        "SUBMIT rx 1 0.0 1.0 0.0 42 1 248046 " + path + " -\nCANCEL rx\nQUIT\n", true);
+    CHECK(out.empty(), "a cancellation during prefill suppresses the first token and DONE");
+    CHECK(eng.prefill_calls == 1 && eng.discarded == 1, "a cancelled prefill cannot publish a checkpoint");
+    CHECK(eng.active_slot_count() == 0 && eng.free_kv_pages() == 8, "cancelled prefill released its pages");
+    std::printf("[PASS] test_cancel_during_prefill\n");
 }
 
 void test_cancel_active_and_queued() {
@@ -579,6 +618,7 @@ void test_cancel_active_and_queued() {
     CHECK(res.find("DONE ra ") == std::string::npos, "cancelled active ra did not run to completion");
     CHECK(res.find("TOK rb ") == std::string::npos, "cancelled queued rb never started");
     CHECK(eng.prefill_calls == 1, "only ra was prefilled (rb cancelled in queue)");
+    CHECK(eng.discarded == 1, "cancelling a request discards its checkpoint");
     CHECK(eng.free_slot_calls >= 1 && eng.active_slot_count() == 0 && eng.free_kv_pages() == 8,
           "cancelled active slot and KV pages freed cleanly");
     std::printf("[PASS] test_cancel_active_and_queued\n");
@@ -597,6 +637,7 @@ int main() {
     test_ragged_concurrent_and_suffix_recovery();
     test_mid_decode_single_slot_oom_isolation();
     test_cancel_active_and_queued();
+    test_cancel_during_prefill();
     if (g_failures > 0) {
         std::fprintf(stderr, "\nFAILED: %d check(s) failed\n", g_failures);
         return 1;

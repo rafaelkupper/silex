@@ -41,17 +41,17 @@ bool GlimmerEngine::init(const GlimmerModel* model, int max_seq, bool use_graphs
     max_seq_    = std::max(256, max_seq);
     max_slots_  = std::max(1, max_slots);
     use_graphs_ = use_graphs;
-    const char* tc = std::getenv("SILEX_GLIMMER_TC_PREFILL");
-    if (!tc || !*tc) {
-        tc_prefill_ = tp_ == 1 && model->nvfp4_mask == kNvAll;
-    } else if (std::strcmp(tc, "0") == 0) {
-        tc_prefill_ = false;
-    } else if (std::strcmp(tc, "1") == 0) {
-        tc_prefill_ = true;
-    } else {
-        std::fprintf(stderr, "[glimmer] SILEX_GLIMMER_TC_PREFILL must be 0, 1, empty or unset\n");
+    bool turn_cache_enabled;
+    if (!read_prefill_flag("SILEX_GLIMMER_TURN_CACHE", false, turn_cache_enabled) ||
+        !read_prefill_flag("SILEX_GLIMMER_TC_PREFILL", tp_ == 1 && model->nvfp4_mask == kNvAll, tc_prefill_) ||
+        !read_prefill_flag("SILEX_GLIMMER_TC_LOCAL_PREFILL", false, tc_local_prefill_) ||
+        !read_prefill_flag("SILEX_GLIMMER_DF2_PREFILL_SKIP", false, df2_prefill_skip_)) {
         return false;
     }
+    const bool prefix_cache_enabled = []() {
+        const char* e = std::getenv("SILEX_PREFIX_CACHE");
+        return (e && *e) ? (std::atoi(e) != 0) : true;
+    }();
     max_pages_  = (max_seq_ + GlimmerConfig::kKvPageSize - 1) / GlimmerConfig::kKvPageSize;
     // Centralized TP=2 AllReduce mode: 0=q4, 1=q8(default), 2=f16, 3=q5, 4=q6, 5=q6_16
     ar_mode_ = []() {
@@ -165,7 +165,7 @@ bool GlimmerEngine::init(const GlimmerModel* model, int max_seq, bool use_graphs
 
         constexpr int verify_rows = kMaxVerifyT * kAttnMaxSplitK;
         constexpr int prefill_rows = kPrefillChunkMax * kPrefillSplits;
-        const size_t split_count = size_t(H_q) * std::max(verify_rows, tc_prefill_ ? prefill_rows : 0);
+        const size_t split_count = size_t(H_q) * std::max(verify_rows, prefill_rows);
         alloc_dev(&s.d_split_o, split_count * GlimmerConfig::kHeadDim);
         alloc_dev(&s.d_split_m, split_count);
         alloc_dev(&s.d_split_l, split_count);
@@ -214,44 +214,33 @@ bool GlimmerEngine::init(const GlimmerModel* model, int max_seq, bool use_graphs
     }
 
     slots_.assign(size_t(max_slots_), GlimmerSlot{});
-    free_pages_.resize(size_t(max_pages_));
-    for (int i = 0; i < max_pages_; ++i) free_pages_[size_t(i)] = max_pages_ - 1 - i;
-    page_refcnt_.assign(size_t(max_pages_), 0);
-    page_active_cnt_.assign(size_t(max_pages_), 0);
     h_logits_tmp_.resize(GlimmerConfig::kVocab);
 
-    prefix_cache_enabled_ = []() {
-        const char* e = std::getenv("SILEX_PREFIX_CACHE");
-        return (e && *e) ? (std::atoi(e) != 0) : true;
-    }();
-    max_prefix_entries_ = [&]() {
-        if (!prefix_cache_enabled_) return 0;
+    const int max_prefix_entries = [&]() {
+        if (!prefix_cache_enabled) return 0;
         const char* e = std::getenv("SILEX_PREFIX_CACHE_SLOTS");
         if (e && *e) return std::clamp(std::atoi(e), 0, 16);
         return (tp_ == 2) ? 8 : 4;
     }();
-    prefix_pool_.clear();
-    prefix_pool_.resize(size_t(max_prefix_entries_));
-    prefix_lru_clock_ = 0;
-    last_prefix_hit_tokens_ = 0;
-    prefix_cache_hits_ = 0;
-    prefix_cache_tokens_ = 0;
+    cache_.init({.max_slots = max_slots_, .max_pages = max_pages_, .max_entries = max_prefix_entries,
+                 .turn_cache = turn_cache_enabled, .prefix_cache = prefix_cache_enabled});
+    prefix_gpu_bufs_.assign(size_t(max_prefix_entries), GlimmerPrefixGpuBufs{});
 
     return true;
 }
 
 void GlimmerEngine::destroy() {
     clear_prefix_cache();
-    for (auto& e : prefix_pool_) {
+    for (auto& gbuf : prefix_gpu_bufs_) {
         for (int r = 0; r < tp_; ++r) {
-            if (e.d_local_kv[r] || e.d_df2_kv[r]) {
+            if (gbuf.d_local_kv[r] || gbuf.d_df2_kv[r]) {
                 cudaSetDevice(st_[r].dev_id);
-                if (e.d_local_kv[r]) { cudaFree(e.d_local_kv[r]); e.d_local_kv[r] = nullptr; }
-                if (e.d_df2_kv[r])   { cudaFree(e.d_df2_kv[r]);   e.d_df2_kv[r]   = nullptr; }
+                if (gbuf.d_local_kv[r]) { cudaFree(gbuf.d_local_kv[r]); gbuf.d_local_kv[r] = nullptr; }
+                if (gbuf.d_df2_kv[r])   { cudaFree(gbuf.d_df2_kv[r]);   gbuf.d_df2_kv[r]   = nullptr; }
             }
         }
     }
-    prefix_pool_.clear();
+    prefix_gpu_bufs_.clear();
     for (int r = 0; r < tp_; ++r) {
         GlimmerRankState& s = st_[r];
         if (!s.stream) continue;
@@ -324,6 +313,7 @@ bool GlimmerEngine::init_dflash2(const std::string& assistant_dir, std::string& 
         df2_->destroy();
         delete df2_;
         df2_ = nullptr;
+        cache_.on_dflash2_changed(slots_, false);
     }
     auto* d = new GlimmerDFlash2();
     if (!d->load(assistant_dir, *model_, err,
@@ -335,68 +325,16 @@ bool GlimmerEngine::init_dflash2(const std::string& assistant_dir, std::string& 
         return false;
     }
     df2_ = d;
+    cache_.on_dflash2_changed(slots_, true);
     return true;
 }
 
 int GlimmerEngine::free_kv_pages() const {
-    int n = int(free_pages_.size());
-    for (int pg = 0; pg < max_pages_; ++pg) {
-        if (page_refcnt_[size_t(pg)] > 0 && page_active_cnt_[size_t(pg)] == 0) {
-            ++n;
-        }
-    }
-    return n;
+    return cache_.free_kv_pages();
 }
 
 void GlimmerEngine::clear_prefix_cache() {
-    for (auto& e : prefix_pool_) {
-        if (!e.valid) continue;
-        for (int32_t pg : e.global_pages) release_page(pg);
-        e.global_pages.clear();
-        e.tokens.clear();
-        e.win_len = 0;
-        e.has_df2 = false;
-        e.last_used = 0;
-        e.valid = false;
-    }
-}
-
-void GlimmerEngine::release_page(int32_t pg) {
-    if (pg < 0 || pg >= max_pages_) return;
-    int32_t& rc = page_refcnt_[size_t(pg)];
-    if (rc > 0) --rc;
-    if (rc == 0) free_pages_.push_back(pg);
-}
-
-bool GlimmerEngine::evict_one_prefix_entry() {
-    int victim = -1;
-    uint64_t best_ts = UINT64_MAX;
-    for (int i = 0; i < int(prefix_pool_.size()); ++i) {
-        if (prefix_pool_[size_t(i)].valid && prefix_pool_[size_t(i)].last_used < best_ts) {
-            best_ts = prefix_pool_[size_t(i)].last_used;
-            victim = i;
-        }
-    }
-    if (victim < 0) return false;
-    auto& e = prefix_pool_[size_t(victim)];
-    for (int32_t pg : e.global_pages) release_page(pg);
-    e.global_pages.clear();
-    e.tokens.clear();
-    e.win_len = 0;
-    e.has_df2 = false;
-    e.last_used = 0;
-    e.valid = false;
-    return true;
-}
-
-int32_t GlimmerEngine::alloc_one_page() {
-    while (free_pages_.empty()) {
-        if (!evict_one_prefix_entry()) return -1;
-    }
-    int32_t pg = free_pages_.back();
-    free_pages_.pop_back();
-    page_refcnt_[size_t(pg)] = 1;
-    return pg;
+    cache_.clear_prefix_cache();
 }
 
 void GlimmerEngine::copy_global_partial_page(int32_t src_pg, int32_t dst_pg, int n_toks) {
@@ -430,101 +368,57 @@ void GlimmerEngine::copy_global_partial_page(int32_t src_pg, int32_t dst_pg, int
     }
 }
 
-void GlimmerEngine::save_prefix_snapshot(int sid, bool mid_prefill) {
-    if (!prefix_cache_enabled_ || max_prefix_entries_ <= 0 || prefix_pool_.empty()) return;
-    if (sid < 0 || sid >= max_slots_) return;
-    const auto& sl = slots_[size_t(sid)];
-    const int L = sl.pos;
-    if (sl.has_images || L < 64 || int(sl.history.size()) != L) return;
-    const int need_pages = (L + GlimmerConfig::kKvPageSize - 1) / GlimmerConfig::kKvPageSize;
-    if (int(sl.pages.size()) < need_pages) return;
-    const bool want_df2 = (sid == 0 && df2_ && df2_->is_loaded());
-    if (sid != 0 && df2_ && df2_->is_loaded()) {
-        // Keep DFlash-2 KV exactness: only save non-slot0 snapshots if no exact-match entry exists
-    }
-
-    // Deduplicate: if exact same token sequence is already cached, just refresh LRU
-    for (auto& e : prefix_pool_) {
-        if (e.valid && int(e.tokens.size()) == L &&
-            std::memcmp(e.tokens.data(), sl.history.data(), size_t(L) * sizeof(int32_t)) == 0) {
-            if (!want_df2 || e.has_df2) {
-                e.last_used = ++prefix_lru_clock_;
-                return;
-            }
+bool GlimmerEngine::ensure_snapshot_buffers(half** buffers, size_t bytes) {
+    if (buffers[0]) return true;
+    for (int r = 0; r < tp_; ++r) {
+        Q4_CUDA_CHECK(cudaSetDevice(st_[r].dev_id));
+        size_t available, total;
+        Q4_CUDA_CHECK(cudaMemGetInfo(&available, &total));
+        if (available >= bytes + (512ULL << 20)) {
+            auto status = cudaMalloc(&buffers[r], bytes);
+            if (status == cudaSuccess) continue;
+            if (status != cudaErrorMemoryAllocation) Q4_CUDA_CHECK(status);
+            (void)cudaGetLastError();
         }
-    }
-
-    // Pick free slot or LRU victim
-    int target_idx = -1;
-    uint64_t best_ts = UINT64_MAX;
-    for (int i = 0; i < int(prefix_pool_.size()); ++i) {
-        if (!prefix_pool_[size_t(i)].valid) { target_idx = i; break; }
-        if (prefix_pool_[size_t(i)].last_used < best_ts) {
-            best_ts = prefix_pool_[size_t(i)].last_used;
-            target_idx = i;
+        for (int allocated = 0; allocated < r; ++allocated) {
+            Q4_CUDA_CHECK(cudaSetDevice(st_[allocated].dev_id));
+            Q4_CUDA_CHECK(cudaFree(buffers[allocated]));
+            buffers[allocated] = nullptr;
         }
+        return false;
     }
-    if (target_idx < 0) return;
+    return true;
+}
 
-    auto& e = prefix_pool_[size_t(target_idx)];
-    if (e.valid) {
-        for (int32_t pg : e.global_pages) release_page(pg);
-        e.global_pages.clear();
-        e.tokens.clear();
-        e.valid = false;
+void GlimmerEngine::save_prefix_snapshot(int sid, SnapshotPoint point) {
+    const bool df2_loaded = (df2_ != nullptr && df2_->is_loaded());
+    const SavePlan plan = cache_.plan_save_snapshot(sid, slots_, point, df2_loaded);
+    if (plan.action == SaveAction::Skip) return;
+    if (plan.action == SaveAction::RefreshOnly) {
+        cache_.touch_entry(plan.entry_idx);
+        return;
     }
 
+    auto& gbuf = prefix_gpu_bufs_[size_t(plan.entry_idx)];
     const int H_kv = GlimmerConfig::kNKVHead / tp_;
     const size_t local_row_elems   = size_t(H_kv) * 128ULL;
     const size_t local_layer_elems = size_t(GlimmerConfig::kSlidingWindow) * local_row_elems;
     const size_t local_total_bytes = size_t(GlimmerConfig::kLocalLayers) * 2ULL * local_layer_elems * sizeof(half);
-    const size_t df2_total_bytes   = (df2_ && df2_->is_loaded()) ? df2_->kv_snapshot_bytes_per_rank() : 0;
 
-    // Lazy-allocate GPU snapshot buffers once per pool slot (preserving >= 512 MiB VRAM headroom)
-    for (int r = 0; r < tp_; ++r) {
-        Q4_CUDA_CHECK(cudaSetDevice(st_[r].dev_id));
-        if (!e.d_local_kv[r]) {
-            size_t free_b = 0, tot_b = 0;
-            Q4_CUDA_CHECK(cudaMemGetInfo(&free_b, &tot_b));
-            if (free_b < local_total_bytes + df2_total_bytes + (512ULL << 20)) return;
-            if (cudaMalloc(&e.d_local_kv[r], local_total_bytes) != cudaSuccess) {
-                e.d_local_kv[r] = nullptr;
-                return;
-            }
-        }
-        if (want_df2 && df2_total_bytes > 0 && !e.d_df2_kv[r]) {
-            size_t free_b = 0, tot_b = 0;
-            Q4_CUDA_CHECK(cudaMemGetInfo(&free_b, &tot_b));
-            if (free_b >= df2_total_bytes + (512ULL << 20)) {
-                if (cudaMalloc(&e.d_df2_kv[r], df2_total_bytes) != cudaSuccess) {
-                    e.d_df2_kv[r] = nullptr;
-                }
-            }
-        }
-    }
+    if (!ensure_snapshot_buffers(gbuf.d_local_kv, local_total_bytes)) return;
+    const bool saved_df2 = plan.want_df2 &&
+        ensure_snapshot_buffers(gbuf.d_df2_kv, df2_->kv_snapshot_bytes_per_rank());
 
-    // If saving mid-prefill at a non-page-aligned boundary, CoW-copy the partial tail page
-    // so subsequent chunks writing to sl.pages[need_pages-1] never mutate the cached page.
-    const int rem = L % GlimmerConfig::kKvPageSize;
+    int32_t src_tail_pg = -1;
     int32_t cow_tail_pg = -1;
-    if (mid_prefill && rem > 0) {
-        cow_tail_pg = alloc_one_page();
-        if (cow_tail_pg < 0) return; // pool full -> skip mid-prefill cache save cleanly
-        copy_global_partial_page(sl.pages[size_t(need_pages - 1)], cow_tail_pg, rem);
+    if (!cache_.commit_save_snapshot(sid, slots_, plan, saved_df2, src_tail_pg, cow_tail_pg)) {
+        return;
+    }
+    if (cow_tail_pg >= 0) {
+        copy_global_partial_page(src_tail_pg, cow_tail_pg, plan.rem_tokens);
     }
 
-    e.global_pages.resize(size_t(need_pages));
-    for (int p = 0; p < need_pages; ++p) {
-        if (p == need_pages - 1 && cow_tail_pg >= 0) {
-            e.global_pages[size_t(p)] = cow_tail_pg; // already refcnt == 1 from alloc_one_page()
-        } else {
-            int32_t pg = sl.pages[size_t(p)];
-            e.global_pages[size_t(p)] = pg;
-            page_refcnt_[size_t(pg)]++;
-        }
-    }
-
-    // Copy trailing <= 2048 active rows of all 39 local SWA ring buffers (in logical window order [0..win-1])
+    const int L = plan.seq_len;
     const int win = std::min(L, GlimmerConfig::kSlidingWindow);
     const int start_ring = (L - win) & kLocalRingMask;
     const int n1 = std::min(win, kLocalRing - start_ring);
@@ -534,8 +428,8 @@ void GlimmerEngine::save_prefix_snapshot(int sid, bool mid_prefill) {
         Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
         const size_t slot_base = size_t(sid) * size_t(kLocalRing) * local_row_elems;
         for (int li = 0; li < GlimmerConfig::kLocalLayers; ++li) {
-            half* dst_k = e.d_local_kv[r] + (size_t(li) * 2ULL) * local_layer_elems;
-            half* dst_v = e.d_local_kv[r] + (size_t(li) * 2ULL + 1ULL) * local_layer_elems;
+            half* dst_k = gbuf.d_local_kv[r] + (size_t(li) * 2ULL) * local_layer_elems;
+            half* dst_v = gbuf.d_local_kv[r] + (size_t(li) * 2ULL + 1ULL) * local_layer_elems;
             Q4_CUDA_CHECK(cudaMemcpyAsync(
                 dst_k, s.d_local_k[li] + slot_base + size_t(start_ring) * local_row_elems,
                 size_t(n1) * local_row_elems * sizeof(half), cudaMemcpyDeviceToDevice, s.stream));
@@ -553,74 +447,27 @@ void GlimmerEngine::save_prefix_snapshot(int sid, bool mid_prefill) {
         }
     }
 
-    e.has_df2 = false;
-    if (want_df2 && e.d_df2_kv[0] && (tp_ == 1 || e.d_df2_kv[1])) {
-        df2_->save_kv_snapshot(e.d_df2_kv[0], tp_ == 2 ? e.d_df2_kv[1] : nullptr, L,
+    if (saved_df2) {
+        df2_->save_kv_snapshot(gbuf.d_df2_kv[0], tp_ == 2 ? gbuf.d_df2_kv[1] : nullptr, L,
                                st_[0].stream, tp_ == 2 ? st_[1].stream : nullptr);
-        e.has_df2 = true;
     }
-
-    e.tokens.assign(sl.history.begin(), sl.history.end());
-    e.win_len   = win;
-    e.last_used = ++prefix_lru_clock_;
-    e.valid     = true;
 }
 
 int GlimmerEngine::try_restore_prefix(int sid, const int32_t* toks, int n, bool has_images) {
-    last_prefix_hit_tokens_ = 0;
-    if (!prefix_cache_enabled_ || has_images || n <= 64) return 0;
-    auto& sl = slots_[size_t(sid)];
-    if (sl.pos != 0 || !sl.pages.empty()) return 0;
+    const bool need_df2 = (sid == 0 && df2_ != nullptr && df2_->is_loaded());
+    const RestorePlan plan = cache_.prepare_restore_prefix(sid, slots_, toks, n, has_images, need_df2);
+    if (!plan.hit) return 0;
 
-    const bool need_df2 = (sid == 0 && df2_ && df2_->is_loaded());
-    int best_idx = -1;
-    int best_len = 0;
-    for (int i = 0; i < int(prefix_pool_.size()); ++i) {
-        const auto& e = prefix_pool_[size_t(i)];
-        if (!e.valid) continue;
-        if (need_df2 && !e.has_df2) continue;
-        const int L = int(e.tokens.size());
-        if (L <= best_len || L >= n) continue; // strict prefix: leave >= 1 token to score logits
-        if (std::memcmp(e.tokens.data(), toks, size_t(L) * sizeof(int32_t)) == 0) {
-            best_len = L;
-            best_idx = i;
-        }
-    }
-    if (best_idx < 0) return 0;
-
-    auto& e = prefix_pool_[size_t(best_idx)];
-    const int L      = best_len;
-    const int n_full = L / GlimmerConfig::kKvPageSize;
-    const int rem    = L % GlimmerConfig::kKvPageSize;
-
-    // Allocate CoW page for partial tail (if any) BEFORE mutating slot state
-    int32_t cow_pg = -1;
-    if (rem > 0) {
-        // Protect e from eviction while allocating 1 CoW page
-        e.last_used = ++prefix_lru_clock_;
-        cow_pg = alloc_one_page();
-        if (cow_pg < 0) return 0;
-        copy_global_partial_page(e.global_pages[size_t(n_full)], cow_pg, rem);
+    if (plan.rem_tokens > 0) {
+        copy_global_partial_page(plan.src_partial_pg, plan.dst_cow_pg, plan.rem_tokens);
     }
 
-    // Share all full global pages (zero-copy!) + attach CoW tail page
-    sl.pages.reserve(size_t(n_full + (rem > 0 ? 1 : 0)));
-    for (int p = 0; p < n_full; ++p) {
-        int32_t pg = e.global_pages[size_t(p)];
-        sl.pages.push_back(pg);
-        page_refcnt_[size_t(pg)]++;
-        page_active_cnt_[size_t(pg)]++;
-    }
-    if (rem > 0) {
-        sl.pages.push_back(cow_pg);
-        page_active_cnt_[size_t(cow_pg)]++;
-    }
-
-    // Restore trailing <= 2048 local SWA KV rows directly into exact (p & kLocalRingMask) positions
+    const auto& gbuf = prefix_gpu_bufs_[size_t(plan.entry_idx)];
+    const int L = plan.hit_tokens;
     const int H_kv = GlimmerConfig::kNKVHead / tp_;
     const size_t local_row_elems   = size_t(H_kv) * 128ULL;
     const size_t local_layer_elems = size_t(GlimmerConfig::kSlidingWindow) * local_row_elems;
-    const int win = e.win_len;
+    const int win = plan.win_len;
     const int start_ring = (L - win) & kLocalRingMask;
     const int n1 = std::min(win, kLocalRing - start_ring);
     const int n2 = win - n1;
@@ -629,8 +476,8 @@ int GlimmerEngine::try_restore_prefix(int sid, const int32_t* toks, int n, bool 
         Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
         const size_t slot_base = size_t(sid) * size_t(kLocalRing) * local_row_elems;
         for (int li = 0; li < GlimmerConfig::kLocalLayers; ++li) {
-            const half* src_k = e.d_local_kv[r] + (size_t(li) * 2ULL) * local_layer_elems;
-            const half* src_v = e.d_local_kv[r] + (size_t(li) * 2ULL + 1ULL) * local_layer_elems;
+            const half* src_k = gbuf.d_local_kv[r] + (size_t(li) * 2ULL) * local_layer_elems;
+            const half* src_v = gbuf.d_local_kv[r] + (size_t(li) * 2ULL + 1ULL) * local_layer_elems;
             Q4_CUDA_CHECK(cudaMemcpyAsync(
                 s.d_local_k[li] + slot_base + size_t(start_ring) * local_row_elems, src_k,
                 size_t(n1) * local_row_elems * sizeof(half), cudaMemcpyDeviceToDevice, s.stream));
@@ -650,57 +497,27 @@ int GlimmerEngine::try_restore_prefix(int sid, const int32_t* toks, int n, bool 
         if (sid < int(s.ragged_uploaded_pages.size())) s.ragged_uploaded_pages[size_t(sid)] = 0;
     }
 
-    if (need_df2) {
-        df2_->restore_kv_snapshot(e.d_df2_kv[0], tp_ == 2 ? e.d_df2_kv[1] : nullptr, L,
+    if (plan.restore_df2) {
+        df2_->restore_kv_snapshot(gbuf.d_df2_kv[0], tp_ == 2 ? gbuf.d_df2_kv[1] : nullptr, L,
                                   st_[0].stream, tp_ == 2 ? st_[1].stream : nullptr);
         df2_->reset_high_ids();
         df2_->register_high_ids(toks, L);
     }
 
-    sl.pos = L;
-    sl.history.assign(toks, toks + L);
     if (sid == 0) {
         suffix_.reset();
         for (int i = 0; i < L; ++i) suffix_.append(toks[i]);
     }
-    e.last_used = ++prefix_lru_clock_;
-    last_prefix_hit_tokens_ = L;
-    prefix_cache_hits_++;
-    prefix_cache_tokens_ += uint64_t(L);
     return L;
 }
 
 int GlimmerEngine::alloc_slot() {
-    for (int i = 0; i < max_slots_; ++i) {
-        if (!slots_[size_t(i)].active) {
-            slots_[size_t(i)].active     = true;
-            slots_[size_t(i)].has_images = false;
-            slots_[size_t(i)].pos        = 0;
-            slots_[size_t(i)].pages.clear();
-            slots_[size_t(i)].history.clear();
-            return i;
-        }
-    }
-    return -1;
+    return cache_.alloc_slot(slots_, df2_ != nullptr && df2_->is_loaded());
 }
 
-void GlimmerEngine::free_slot(int sid) {
+void GlimmerEngine::discard_slot(int sid) {
     if (sid < 0 || sid >= max_slots_) return;
-    auto& sl = slots_[size_t(sid)];
-    if (sl.active && sl.pos >= 64 && !sl.has_images) {
-        save_prefix_snapshot(sid, /*mid_prefill=*/false);
-    }
-    for (int32_t pg : sl.pages) {
-        if (pg >= 0 && pg < max_pages_ && page_active_cnt_[size_t(pg)] > 0) {
-            page_active_cnt_[size_t(pg)]--;
-        }
-        release_page(pg);
-    }
-    sl.pages.clear();
-    sl.history.clear();
-    sl.pos = 0;
-    sl.has_images = false;
-    sl.active = false;
+    cache_.discard_slot(sid, slots_);
     for (int r = 0; r < tp_; ++r) {
         if (st_[r].uploaded_slot == sid) {
             st_[r].uploaded_slot  = -1;
@@ -712,32 +529,24 @@ void GlimmerEngine::free_slot(int sid) {
     }
 }
 
+void GlimmerEngine::free_slot(int sid) {
+    if (sid < 0 || sid >= max_slots_) return;
+    const auto& sl = slots_[size_t(sid)];
+    if (sl.active && sl.pos >= GlimmerCachePool::kMinCacheTokens && !sl.has_images) {
+        save_prefix_snapshot(sid, SnapshotPoint::OnRelease);
+    }
+    discard_slot(sid);
+}
+
 void GlimmerEngine::reset_slot(int sid) {
     if (sid < 0 || sid >= max_slots_) return;
     free_slot(sid);
     slots_[size_t(sid)].active = true;
+    slots_[size_t(sid)].df2_valid = (sid == 0 && df2_ != nullptr && df2_->is_loaded());
 }
 
 bool GlimmerEngine::ensure_slot_pages(int sid, int needed_tokens) {
-    auto& sl = slots_[size_t(sid)];
-    const int need_pages = (needed_tokens + GlimmerConfig::kKvPageSize - 1) / GlimmerConfig::kKvPageSize;
-    if (need_pages <= int(sl.pages.size())) return true;
-    const int to_add = need_pages - int(sl.pages.size());
-    std::vector<int32_t> newly_alloc;
-    newly_alloc.reserve(size_t(to_add));
-    for (int i = 0; i < to_add; ++i) {
-        int32_t pg = alloc_one_page();
-        if (pg < 0) {
-            for (int32_t rp : newly_alloc) release_page(rp);
-            return false;
-        }
-        newly_alloc.push_back(pg);
-    }
-    for (int32_t pg : newly_alloc) {
-        page_active_cnt_[size_t(pg)]++;
-        sl.pages.push_back(pg);
-    }
-    return true;
+    return cache_.ensure_slot_pages(sid, slots_, needed_tokens);
 }
 
 void GlimmerEngine::sync_page_table(int sid) {
@@ -1023,24 +832,28 @@ void GlimmerEngine::enqueue_layers_t1(int r, bool record_taps) {
         s.d_argmax_blk_v, s.d_argmax_blk_i, s.d_argmax_v, s.d_argmax_i);
 }
 
-template <int TP>
-static void prefill_global(GlimmerRankState& s, int gi, int T, int pos_base, int slot_id, bool tc) {
+template <int TP, bool IS_LOCAL>
+static void prefill_attn(GlimmerRankState& s, int layer_idx, int T, int pos_base, int slot_id, bool tc) {
     constexpr int H_kv = GlimmerConfig::kNKVHead / TP;
     constexpr int H_q = GlimmerConfig::kNHead / TP;
+    const auto lk = IS_LOCAL ? s.d_local_k[layer_idx] : nullptr;
+    const auto lv = IS_LOCAL ? s.d_local_v[layer_idx] : nullptr;
+    const auto gkq = IS_LOCAL ? nullptr : s.d_glob_k_qs[layer_idx];
+    const auto gkd = IS_LOCAL ? nullptr : s.d_glob_k_d[layer_idx];
+    const auto gvq = IS_LOCAL ? nullptr : s.d_glob_v_qs[layer_idx];
+    const auto gvd = IS_LOCAL ? nullptr : s.d_glob_v_d[layer_idx];
+    const auto ptbl = IS_LOCAL ? nullptr : s.d_page_tbl;
     if (!tc) {
-        k_glimmer_attn_prefill_gated_f16<TP, false><<<dim3(2 * H_kv, T), 256, 0, s.stream>>>(
-            s.d_q_buf, s.d_qkv_gate, nullptr, nullptr,
-            s.d_glob_k_qs[gi], s.d_glob_k_d[gi], s.d_glob_v_qs[gi], s.d_glob_v_d[gi],
-            s.d_page_tbl, pos_base, slot_id, s.d_attn_f16);
+        k_glimmer_attn_prefill_gated_f16<TP, IS_LOCAL><<<dim3(2 * H_kv, T), 256, 0, s.stream>>>(
+            s.d_q_buf, s.d_qkv_gate, lk, lv, gkq, gkd, gvq, gvd, ptbl, pos_base, slot_id, s.d_attn_f16);
         return;
     }
 
     constexpr int warps = 4;
     const dim3 grid(H_kv, kPrefillSplits, (T + warps - 1) / warps);
-    k_glimmer_attn_tc_splitk<TP, false, warps, GlimmerBatchPacket><<<grid, warps * 32, 0, s.stream>>>(
-        s.d_q_buf, nullptr, nullptr,
-        s.d_glob_k_qs[gi], s.d_glob_k_d[gi], s.d_glob_v_qs[gi], s.d_glob_v_d[gi],
-        s.d_page_tbl, s.d_batch_pkt, s.d_split_o, s.d_split_m, s.d_split_l, kPrefillSplits);
+    k_glimmer_attn_tc_splitk<TP, IS_LOCAL, warps, GlimmerBatchPacket><<<grid, warps * 32, 0, s.stream>>>(
+        s.d_q_buf, lk, lv, gkq, gkd, gvq, gvd, ptbl,
+        s.d_batch_pkt, s.d_split_o, s.d_split_m, s.d_split_l, kPrefillSplits);
     k_glimmer_attn_merge_gate_f16<TP><<<dim3(H_q, T), 128, 0, s.stream>>>(
         s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_attn_f16, kPrefillSplits);
 }
@@ -1112,9 +925,7 @@ void GlimmerEngine::enqueue_layers_batch(int r, int T, bool is_prefill, bool rec
                     s.d_qkv_gate, s.d_q_buf, s.d_local_k[li], s.d_local_v[li],
                     nullptr, nullptr, nullptr, nullptr, nullptr, s.d_batch_pkt);
                 if (is_prefill) {
-                    k_glimmer_attn_prefill_gated_f16<1, true><<<dim3(2 * H_kv, T), 256, 0, st>>>(
-                        s.d_q_buf, s.d_qkv_gate, s.d_local_k[li], s.d_local_v[li],
-                        nullptr, nullptr, nullptr, nullptr, nullptr, pos_base, slot_id, s.d_attn_f16);
+                    prefill_attn<1, true>(s, li, T, pos_base, slot_id, tc_local_prefill_);
                     if (!nv_o) quantize_f16_to_i8_g64(s.d_attn_f16, s.d_act, T, lw.o_proj.cols, st);
                 } else {
                     if (T >= 4) {
@@ -1153,7 +964,7 @@ void GlimmerEngine::enqueue_layers_batch(int r, int T, bool is_prefill, bool rec
                     s.d_glob_k_qs[gi], s.d_glob_k_d[gi], s.d_glob_v_qs[gi], s.d_glob_v_d[gi],
                     s.d_page_tbl, s.d_batch_pkt);
                 if (is_prefill) {
-                    prefill_global<1>(s, gi, T, pos_base, slot_id, tc_prefill_);
+                    prefill_attn<1, false>(s, gi, T, pos_base, slot_id, tc_prefill_);
                     if (!nv_o) quantize_f16_to_i8_g64(s.d_attn_f16, s.d_act, T, lw.o_proj.cols, st);
                 } else {
                     if (T >= 4) {
@@ -1195,9 +1006,7 @@ void GlimmerEngine::enqueue_layers_batch(int r, int T, bool is_prefill, bool rec
                     s.d_qkv_gate, s.d_q_buf, s.d_local_k[li], s.d_local_v[li],
                     nullptr, nullptr, nullptr, nullptr, nullptr, s.d_batch_pkt);
                 if (is_prefill) {
-                    k_glimmer_attn_prefill_gated_f16<2, true><<<dim3(2 * H_kv, T), 256, 0, st>>>(
-                        s.d_q_buf, s.d_qkv_gate, s.d_local_k[li], s.d_local_v[li],
-                        nullptr, nullptr, nullptr, nullptr, nullptr, pos_base, slot_id, s.d_attn_f16);
+                    prefill_attn<2, true>(s, li, T, pos_base, slot_id, tc_local_prefill_);
                     if (!nv_o) quantize_f16_to_i8_g64(s.d_attn_f16, s.d_act, T, lw.o_proj.cols, st);
                 } else {
                     k_glimmer_attn_tc_splitk<2, true, 2, GlimmerBatchPacket><<<dim3(H_kv, split_k, (T + 1) / 2), 64, 0, st>>>(
@@ -1218,7 +1027,7 @@ void GlimmerEngine::enqueue_layers_batch(int r, int T, bool is_prefill, bool rec
                     s.d_glob_k_qs[gi], s.d_glob_k_d[gi], s.d_glob_v_qs[gi], s.d_glob_v_d[gi],
                     s.d_page_tbl, s.d_batch_pkt);
                 if (is_prefill) {
-                    prefill_global<2>(s, gi, T, pos_base, slot_id, tc_prefill_);
+                    prefill_attn<2, false>(s, gi, T, pos_base, slot_id, tc_prefill_);
                     if (!nv_o) quantize_f16_to_i8_g64(s.d_attn_f16, s.d_act, T, lw.o_proj.cols, st);
                 } else {
                     k_glimmer_attn_tc_splitk<2, false, 2, GlimmerBatchPacket><<<dim3(H_kv, split_k, (T + 1) / 2), 64, 0, st>>>(
@@ -1707,7 +1516,7 @@ GlimmerStepResult GlimmerEngine::step_slot(
     }
 
     res.next_token = sample_from_current_logits(0, sp, rng);
-    if (sid == 0 && df2_) {
+    if (sid == 0 && sl.df2_valid && df2_) {
         df2_->append_context_taps(st_[0].d_taps, tp_ == 2 ? st_[1].d_taps : nullptr,
                                   sl.pos, 1, st_[0].stream, tp_ == 2 ? st_[1].stream : nullptr);
         df2_->register_high_ids(&tok, 1);
@@ -1748,6 +1557,7 @@ GlimmerStepResult GlimmerEngine::prefill_slot(
         } else if (sid == 0) {
             if (df2_) df2_->reset(st_[0].stream, tp_ == 2 ? st_[1].stream : nullptr);
             suffix_.reset();
+            sl.df2_valid = (df2_ != nullptr && df2_->is_loaded());
         }
     }
 
@@ -1757,17 +1567,15 @@ GlimmerStepResult GlimmerEngine::prefill_slot(
     }
     sync_page_table(sid);
 
-    // Detect system-prompt boundary (first <|eot|> in prompt) so shared system+tools prompts
-    // are cached cleanly on Turn 1 even before a multi-turn follow-up arrives.
-    int sys_checkpoint = -1;
-    if (prefix_cache_enabled_ && !has_images && sl.pos == 0) {
-        for (int i = 63; i < n - 1; ++i) {
-            if (toks[i] == GlimmerConfig::kEotId) {
-                sys_checkpoint = i + 1;
-                break;
-            }
-        }
-    }
+    const PrefillCheckpoints cp = plan_prefill_checkpoints(
+        toks, n, sl.pos, off,
+        cache_.prefix_cache_enabled(), cache_.turn_cache_enabled(),
+        sl.has_images, kPrefillChunkMax);
+    int sys_checkpoint  = cp.sys_checkpoint;
+    int turn_checkpoint = cp.turn_checkpoint;
+
+    const int final_pos = sl.pos + (n - off);
+    const bool has_df2_slot = sl.df2_valid;
 
     int img_cursor = 0;
     std::vector<int> chunk_img_idx;
@@ -1778,6 +1586,8 @@ GlimmerStepResult GlimmerEngine::prefill_slot(
         }
         const int pos_base = sl.pos;
         const bool is_last_chunk = (off + chunk == n);
+        const bool record_df2_taps = !df2_prefill_skip_ ||
+            (has_df2_slot && prefill_needs_taps(pos_base, chunk, final_pos, sys_checkpoint, turn_checkpoint));
 
         if (has_images) {
             chunk_img_idx.assign(size_t(chunk), -1);
@@ -1828,7 +1638,7 @@ GlimmerStepResult GlimmerEngine::prefill_slot(
             GlimmerRankState& s = st_[r];
             const GlimmerRankGPU& gm = model_->gpu[r];
             Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
-            enqueue_layers_batch(r, chunk, /*is_prefill=*/true, /*record_taps=*/true, pos_base, sid);
+            enqueue_layers_batch(r, chunk, /*is_prefill=*/true, record_df2_taps, pos_base, sid);
             if (is_last_chunk) {
                 // Compute LM head ONLY on the last token of the final chunk!
                 if (model_->use_nvfp4(kNvLmHead)) {
@@ -1856,8 +1666,7 @@ GlimmerStepResult GlimmerEngine::prefill_slot(
             t1.join();
         }
 
-        // Feed context taps to DFlash-2 on GPU 0 (and GPU 1 on TP=2) for slot 0!
-        if (sid == 0 && df2_) {
+        if (has_df2_slot && record_df2_taps) {
             df2_->append_context_taps(st_[0].d_taps, tp_ == 2 ? st_[1].d_taps : nullptr,
                                       pos_base, chunk, st_[0].stream, tp_ == 2 ? st_[1].stream : nullptr);
         }
@@ -1879,8 +1688,12 @@ GlimmerStepResult GlimmerEngine::prefill_slot(
         off += chunk;
 
         if (sys_checkpoint > 0 && sl.pos == sys_checkpoint) {
-            save_prefix_snapshot(sid, /*mid_prefill=*/true);
+            save_prefix_snapshot(sid, SnapshotPoint::DuringPrefill);
             sys_checkpoint = -1;
+        }
+        if (turn_checkpoint > 0 && sl.pos == turn_checkpoint) {
+            save_prefix_snapshot(sid, SnapshotPoint::DuringPrefill);
+            turn_checkpoint = -1;
         }
     }
 
@@ -2229,6 +2042,7 @@ bool GlimmerEngine::decode_slots_ragged(
             }
             sl.pos += 1;
             sl.history.push_back(toks[off + i]);
+            sl.df2_valid = false;
         }
     }
     return true;
@@ -2236,7 +2050,7 @@ bool GlimmerEngine::decode_slots_ragged(
 
 void GlimmerEngine::commit_verify(int sid, int n_commit, const int32_t* committed_toks) {
     auto& sl = slots_[size_t(sid)];
-    if (sid == 0 && df2_ && n_commit > 0) {
+    if (sid == 0 && sl.df2_valid && df2_ && n_commit > 0) {
         df2_->append_context_taps(st_[0].d_taps, tp_ == 2 ? st_[1].d_taps : nullptr,
                                   sl.pos, n_commit, st_[0].stream, tp_ == 2 ? st_[1].stream : nullptr);
         df2_->register_high_ids(committed_toks, n_commit);
@@ -2256,7 +2070,7 @@ std::vector<int32_t> GlimmerEngine::step_speculative(
     auto& sl = slots_[size_t(sid)];
     max_k = std::clamp(max_k, 1, kMaxVerifyT - 1);
     const bool greedy = (sp.temperature <= 0.0f);
-    const bool df2_ready = (sid == 0 && use_dflash2 && df2_ && df2_->is_loaded());
+    const bool df2_ready = (sid == 0 && sl.df2_valid && use_dflash2 && df2_ && df2_->is_loaded());
 
     // A. Draft (SuffixDrafter -> NVFP4 DFlash-2 CandidateSelector Tree or Linear Block)
     auto dr0 = std::chrono::steady_clock::now();

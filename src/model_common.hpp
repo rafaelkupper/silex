@@ -474,6 +474,14 @@ inline bool silex_moe_hw16() {
     return val;
 }
 
+inline bool silex_moe_atomic(int tokens) {
+    static const bool deterministic = [] {
+        const char* value = std::getenv("SILEX_DETERMINISTIC_MOE");
+        return value && std::atoi(value) != 0;
+    }();
+    return !deterministic && tokens >= 2 && tokens <= 8;
+}
+
 inline bool silex_f32_router() {
     static const bool val = []() {
         const char* e = std::getenv("SILEX_F32_ROUTER");

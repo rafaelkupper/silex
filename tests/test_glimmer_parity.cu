@@ -45,6 +45,10 @@ static bool run_mode(const std::string& model_dir, int tp, int dev0, int dev1,
         std::fprintf(stderr, "Engine init FAILED\n");
         std::exit(1);
     }
+    std::printf("  Prefill flags: tc_prefill=%d tc_local_prefill=%d df2_prefill_skip=%d\n",
+                engine.tc_prefill() ? 1 : 0,
+                engine.tc_local_prefill() ? 1 : 0,
+                engine.df2_prefill_skip() ? 1 : 0);
 
     int sid = engine.alloc_slot();
     q4::SamplingParams sp{};
@@ -134,7 +138,7 @@ static bool run_mode(const std::string& model_dir, int tp, int dev0, int dev1,
             break;
         }
         std::printf("  Prefill pp%d: %.1f ms -> %.1f tok/s\n", plen, p_ms, plen * 1000.0 / p_ms);
-        if (engine.tc_prefill() && plen == kPrefillChunkMax) {
+        if (engine.tc_prefill() || engine.tc_local_prefill()) {
             pbuf.push_back(prompt[size_t(plen) % prompt.size()]);
             const auto step = engine.step_slot(sid, pbuf.back(), sp, rng);
             engine.reset_slot(sid);

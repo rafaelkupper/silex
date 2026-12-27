@@ -144,7 +144,11 @@ int main(int argc, char** argv) {
     rcfg.dr_ms_override = pcfg.dr_ms_override;
     rcfg.vr_ms_fixed    = pcfg.vr_ms_fixed;
     rcfg.block_verify   = q4::SpeculativeSampler::default_block_verify();
-    const std::string prov = q4::format_daemon_provenance_json(rcfg);
+    const std::string prov = q4::format_daemon_provenance_json(rcfg)
+        + ",\"prefix_cache\":" + (engine.prefix_cache_enabled() ? "true" : "false")
+        + ",\"tc_local_prefill\":" + (engine.tc_local_prefill() ? "true" : "false")
+        + ",\"df2_prefill_skip\":" + (engine.df2_prefill_skip() ? "true" : "false")
+        + ",\"turn_cache\":" + (engine.turn_cache_enabled() ? "true" : "false");
 
     const char* active_quant = (model.nvfp4_mask == kNvAll) ? "NVFP4"
                              : (model.nvfp4_mask == 0u)     ? "U4S8"

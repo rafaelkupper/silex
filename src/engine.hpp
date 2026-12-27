@@ -9,6 +9,7 @@
 #include "kv_cache.cuh"
 #include "loop_adapter.hpp"
 #include "model.hpp"
+#include "qwen_checkpoint.cuh"
 #include "sampler.hpp"
 #include "spec_driver.hpp"
 #include "spec_policy.hpp"
@@ -296,6 +297,7 @@ public:
     // ---- Multi-Slot Continuous Batching API (B = 1..max_slots concurrent requests!) ----
     int  alloc_slot(int loop_passes = 1);
     void free_slot(int sid);
+    void discard_slot(int sid);
     bool ensure_slot_pages(int sid, int needed_tokens);
     StepResult prefill_slot(int sid, const int32_t* tokens, int n,
                             const float* img_embs, int n_img,
@@ -313,7 +315,11 @@ public:
     int  slot_pos(int sid) const { return slots_[sid].pos; }
     int  max_seq() const { return max_seq_; }
     int  max_slots() const { return max_slots_; }
-    int  free_kv_pages() const { return static_cast<int>(free_pages_.size()); }
+    int  free_kv_pages() const { return static_cast<int>(free_pages_.size()) + prefix_cache_.reclaimable_pages(); }
+    int  last_prefix_hit_tokens() const { return prefix_cache_.last_hit_tokens(); }
+    uint64_t prefix_cache_evictions() const { return prefix_cache_.evictions(); }
+    bool prefix_cache_enabled() const { return prefix_cache_.enabled(); }
+    void clear_prefix_cache();
     bool has_dflash2() const { return dflash2_.is_loaded(); }
     int  df2_vocab() const { return dflash2_.is_loaded() ? dflash2_.draft_vocab_g0() : 0; }
     const SpecDraftPolicy& spec_policy() const { return spec_policy_; }
@@ -370,11 +376,13 @@ private:
     RankStateGPU st_[2];
 
     // DFlash2 drafter (GPU 0) + tapped features buffer + Wide-64 SuffixDrafter + Looped T=2 adapter
-    DFlash2Drafter dflash2_;
-    float*         d_taps_gpu0_ = nullptr;
-    SuffixDrafter  suffix_;
+    DFlash2Drafter  dflash2_;
+    float*          d_taps_gpu0_ = nullptr;
+    SuffixDrafter   suffix_;
     SpecDraftPolicy spec_policy_;
-    LoopAdapter    loop_;
+    LoopAdapter     loop_;
+    QwenPrefixCache prefix_cache_;
+    QwenDeviceCheckpoint<2> checkpoint_;
 
     // Pinned host staging
     bool               h2d_pending_    = false;

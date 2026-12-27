@@ -118,7 +118,7 @@ The one-card profile is sized for `32K` context. Replace `--gpus 2 --max-seq 655
 
 Single-GPU Glimmer with full NVFP4 weights uses FP16 Tensor Cores for global attention during prompt processing. Four query rows share each key/value tile. This uses about 2 MiB of extra scratch space on one GPU. The weight format, KV cache, sliding-window attention and decoding kernels stay the same.
 
-Set `SILEX_GLIMMER_TC_PREFILL=0` to use the original prefill kernel or `1` to opt in on other Glimmer profiles. With the variable unset or empty, two-GPU, hybrid and U4xS8 runs keep the original kernel. The daemon reports the selected path in the `tc_prefill` boolean of its `READY` record.
+Set `SILEX_GLIMMER_TC_PREFILL=0` to use the original global attention kernel or `1` to opt in on other Glimmer profiles. With the variable unset or empty, two-GPU, hybrid and U4xS8 runs keep the original global kernel. Local attention and draft prefill have [separate switches](#muse-glimmer-15-30b-variables).
 
 `SILEX_GLIMMER_NVFP4` selects how the target weights run. The default keeps every projection in the published NVFP4 format. On one card the re-quantized `U4xS8` path is faster, because INT8 Tensor-Core throughput is twice the FP16 rate, at a measurable cost in fidelity and startup time:
 
@@ -217,6 +217,15 @@ Expected in `MODELS_DIR`:
 </details>
 
 See [configs/llama-swap.example.yaml](configs/llama-swap.example.yaml) for a ready-to-adapt `llama-swap` configuration and [configs/custom-profile.example.env](configs/custom-profile.example.env) for optional machine/workload tuning overrides.
+
+### Conversation reuse
+
+Set these environment variables on the daemon or its parent process before launch. Keep sending the full conversation. Silex compares the rendered token IDs and only reuses an exact prefix shorter than the new prompt. A hit saves prompt processing time. It does not expand the context limit. Entries live in one process and can be shared across requests with matching tokens. Disable reuse with `SILEX_PREFIX_CACHE=0` when requests must never share state.
+
+- **Qwen4** uses `SILEX_PREFIX_CACHE=1` to keep one conversation on slot 0. It saves whole 128-token pages before the trailing two thinking tokens, plus recurrent and draft state. It skips prompts shorter than 258 tokens, images, two-pass loops and other slots. A different eligible prompt can replace the entry. The state tensors use about 63.1 MiB on one GPU or 31.7 MiB per GPU on two. DFlash-2 adds 10 MiB on the first rank.
+- **Glimmer** already caches system prompts and completed histories. `SILEX_GLIMMER_TURN_CACHE=1` also saves the last complete prefill chunk up to the most recent end of turn. This can survive retries, changed assistant replies and tool calls. Each entry can use 78 MiB of local attention state plus 40 MiB of draft state, split across ranks. Keep space for the system, intermediate and final entries. Images bypass the cache.
+
+Both streaming and non-streaming chat completions report `usage.prompt_tokens_details.cached_tokens`. The total prompt size still includes the reused tokens. `timings.prefilled_tokens` counts the fresh tokens. Daemon `DONE` records include slot release time in milliseconds and a cumulative `cache_evictions_total`. When a prompt needs the space, the engine can reclaim cached pages.
 
 ## Benchmarks
 
@@ -555,6 +564,9 @@ The defaults give lossless NVFP4 and exact tree speculation. The one you are mos
 |---|---|---|
 | `SILEX_GLIMMER_NVFP4` | `31` (`all`) | Bitmask of target projections using lossless NVFP4 FP16-MMA (`31`/`all` = full lossless NVFP4, `15`/`hybrid` = NVFP4 except MLP gate/up, `0`/`u4s8` = re-quantized U4xS8 INT8-TC) |
 | `SILEX_GLIMMER_TC_PREFILL` | Auto | Use FP16 Tensor Cores for global prefill on one GPU with full NVFP4. Set `0` for the original kernel or `1` to opt in on other Glimmer profiles. |
+| `SILEX_GLIMMER_TC_LOCAL_PREFILL` | `0` | Use FP16 Tensor Cores for the 39 sliding-window layers during prefill. Floating-point reduction order can change. |
+| `SILEX_GLIMMER_DF2_PREFILL_SKIP` | `0` | Skip draft work for chunks outside the 2,048-token windows needed by the final prompt and each checkpoint. |
+| `SILEX_GLIMMER_TURN_CACHE` | `0` | Retain a fallback before the assistant reply when the prefix cache is enabled. |
 | `SILEX_NVFP4_F16ACC` | `1` | `1` uses scale-premultiplied 142-TFLOPS `mma.m16n8k16.f16` with per-`K=64` FP32 flush (`+18–27%` faster prefill, `KL=5.37e-6`); `0` uses `mma.f32` |
 | `SILEX_PREFIX_CACHE` | `1` | `1` enables cross-turn & system-prompt Prefix/KV cache reuse (`SILEX_PREFIX_CACHE_SLOTS` defaults to `8` on TP=2, `4` on TP=1); `0` disables |
 | `SILEX_AR_MODE` | `2` (`q8`) | TP=2 PHB AllReduce mode (`2`/`q8` default symmetric Q8, `4`/`q6` or `5`/`q6_16` opt-in higher-speed Q6, `0`/`f32`, `1`/`f16`) |
@@ -594,6 +606,8 @@ The three you are most likely to change:
 | `SILEX_DF2_QSCALE` | `0.35` | DFlash2 stochastic proposal temperature scale |
 | `SILEX_BLOCK_VERIFY` | `0` | `1` enables Sun et al. exact Block Verification (`0` = Leviathan/Chen tokenwise) |
 | `SILEX_Q6K_HC` / `SILEX_NO_Q6K` | `0` / `0` | `SILEX_Q6K_HC=1` keeps `hc_*_up` in native `Q6_K`; `SILEX_NO_Q6K=1` disables `MatQ6_K_SOA` `lm_head` |
+| `SILEX_PREFIX_CACHE` | `0` | Enable [one Qwen4 conversation checkpoint](#conversation-reuse). `SILEX_PREFIX_CACHE_SLOTS=0` disables it. A positive slot count still stores one entry. |
+| `SILEX_DETERMINISTIC_MOE` | `0` | Set to `1` for a fixed reduction order in short 4-bit MoE batches. The Qwen4 prefix parity tests use this setting to control cold-run variation. |
 | `SILEX_MOE_HW16` | `1` | Toggle `512`-thread `hw16` Gate+Up & fused atomic `HW16` MoE Down kernels (`IQ4_XS`/`Q4_K` & `NVFP4`) |
 | `SILEX_F32_ROUTER` | `0` | `0` = uniform `Q8_0` MoE router across all `T`; `1` = uniform `F32` MoE router across all `T` |
 | `SILEX_F32_ALLREDUCE` | `0` | `0` = fast `FP16` batched PHB AllReduce (`T >= 2`); `1` = opt-in `FP32` batched PHB AllReduce (`T <= 1024`) |

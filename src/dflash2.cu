@@ -1415,6 +1415,38 @@ void DFlash2Drafter::reset() {
     }
 }
 
+void DFlash2Drafter::save_kv_snapshot(half* dst_gpu0, cudaStream_t s0) const {
+    if (!loaded_ || !dst_gpu0) return;
+    Q4_CUDA_CHECK(cudaSetDevice(dev_id_));
+    const size_t layer_elems = size_t(kWindow) * size_t(kKVHeads) * size_t(kHeadDim);
+    const size_t layer_bytes = layer_elems * sizeof(half);
+    for (int l = 0; l < kLayers; ++l) {
+        Q4_CUDA_CHECK(cudaMemcpyAsync(
+            dst_gpu0 + (size_t(l) * 2ULL) * layer_elems,
+            d_kc_[l], layer_bytes, cudaMemcpyDeviceToDevice, s0));
+        Q4_CUDA_CHECK(cudaMemcpyAsync(
+            dst_gpu0 + (size_t(l) * 2ULL + 1ULL) * layer_elems,
+            d_vc_[l], layer_bytes, cudaMemcpyDeviceToDevice, s0));
+    }
+}
+
+void DFlash2Drafter::restore_kv_snapshot(const half* src_gpu0, cudaStream_t s0) {
+    if (!loaded_ || !src_gpu0) return;
+    Q4_CUDA_CHECK(cudaSetDevice(dev_id_));
+    const size_t layer_elems = size_t(kWindow) * size_t(kKVHeads) * size_t(kHeadDim);
+    const size_t layer_bytes = layer_elems * sizeof(half);
+    for (int l = 0; l < kLayers; ++l) {
+        Q4_CUDA_CHECK(cudaMemcpyAsync(
+            d_kc_[l],
+            src_gpu0 + (size_t(l) * 2ULL) * layer_elems,
+            layer_bytes, cudaMemcpyDeviceToDevice, s0));
+        Q4_CUDA_CHECK(cudaMemcpyAsync(
+            d_vc_[l],
+            src_gpu0 + (size_t(l) * 2ULL + 1ULL) * layer_elems,
+            layer_bytes, cudaMemcpyDeviceToDevice, s0));
+    }
+}
+
 void DFlash2Drafter::append_context_taps(const float* d_taps_gpu0, int pos0, int n, cudaStream_t s0) {
     if (!loaded_ || n <= 0) return;
     Q4_CUDA_CHECK(cudaSetDevice(dev_id_));

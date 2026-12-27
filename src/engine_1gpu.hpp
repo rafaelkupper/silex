@@ -9,6 +9,7 @@
 #include "quant_host.hpp"
 #include "quant_nvfp4.cuh"
 #include "quant_soa.cuh"
+#include "qwen_checkpoint.cuh"
 #include "safetensors.hpp"
 #include "sampler.hpp"
 #include "spec_driver.hpp"
@@ -205,9 +206,14 @@ public:
     // Multi-slot continuous batching API (1..16 concurrent requests on 1x RTX 3090, ZERO AllReduce!)
     int  max_slots() const { return max_slots_; }
     int  slot_pos(int sid) const { return (sid >= 0 && sid < max_slots_) ? slots_[sid].pos : 0; }
-    int  free_kv_pages() const { return static_cast<int>(free_pages_.size()); }
+    int  free_kv_pages() const { return static_cast<int>(free_pages_.size()) + prefix_cache_.reclaimable_pages(); }
+    int  last_prefix_hit_tokens() const { return prefix_cache_.last_hit_tokens(); }
+    uint64_t prefix_cache_evictions() const { return prefix_cache_.evictions(); }
+    bool prefix_cache_enabled() const { return prefix_cache_.enabled(); }
+    void clear_prefix_cache();
     int  alloc_slot();
     void free_slot(int sid);
+    void discard_slot(int sid);
     bool ensure_slot_pages(int sid, int needed_tokens);
     int32_t prefill_slot(int sid, const int32_t* tokens, int n,
                          const float* img_embs, int n_img,
@@ -294,6 +300,8 @@ private:
     DFlash2Drafter dflash2_;
     SuffixDrafter  suffix_;
     SpecDraftPolicy spec_policy_;
+    QwenPrefixCache prefix_cache_;
+    QwenDeviceCheckpoint<1> checkpoint_;
     float*         d_taps_ = nullptr; // [64, 5 * 2048]
 
     // Packets

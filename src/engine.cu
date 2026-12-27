@@ -43,6 +43,14 @@ static_assert(RaggedSlotDesc::kGdnStates == kStockGdn +
               Qwen4Config::gdn_idx(LoopAdapter::kCodaStart) - Qwen4Config::gdn_idx(LoopAdapter::kCoreStart));
 static_assert(RaggedSlotDesc::kQsaStates == kStockQsa +
               Qwen4Config::qsa_idx(LoopAdapter::kCodaStart) - Qwen4Config::qsa_idx(LoopAdapter::kCoreStart));
+static_assert(kQwenPrefixPageSize == kKvPageSize, "prefix page size must match KV page size");
+static_assert(QwenCheckpointLayout<2>::kPleHistElems == Qwen4Config::kPleHistLen * Qwen4Config::kHCDim,
+              "TP=2 PLE history layout mismatch");
+static_assert(QwenCheckpointLayout<2>::kGdnLayers == kStockGdn, "TP=2 GDN layer count mismatch");
+static_assert(QwenCheckpointLayout<2>::kQsaLayers == kStockQsa, "TP=2 QSA layer count mismatch");
+static_assert(QwenCheckpointLayout<2>::kGdnConvLayerElems == kGdnConvCells, "TP=2 GDN conv layout mismatch");
+static_assert(QwenCheckpointLayout<2>::kGdnSsmLayerElems == kGdnStateCells, "TP=2 GDN SSM layout mismatch");
+static_assert(QwenCheckpointLayout<2>::kIdxTailLayerElems == 4 * kIdxDim, "TP=2 indexer tail layout mismatch");
 
 int gdn_state_index(int layer, LoopStage stage) {
     const int stock_index = Qwen4Config::gdn_idx(layer);
@@ -348,6 +356,14 @@ bool Qwen4Engine::init(Qwen4Model* model, int max_seq, bool use_graphs, int max_
         alloc_dev(&s.b_samp_c_ti,   kMaxVerifyT * kLogitsChunks * kLogitsChunkTopK);
     }
 
+    prefix_cache_.configure(parse_qwen_prefix_cache_config_from_env(), free_pages_);
+    for (int r = 0; r < 2; ++r) {
+        auto& s = st_[r];
+        checkpoint_.bind_rank(r, r, s.comp_s, s.slot_page_tbl[0], s.slot_ple_hist[0],
+                              s.slot_gdn_conv[0], s.slot_gdn_ssm[0], s.slot_idx_tail[0]);
+    }
+    checkpoint_.allocate(prefix_cache_, free_pages_, false);
+
     reset_sequence();
     if (use_graphs_) {
         capture_graphs();
@@ -359,7 +375,13 @@ bool Qwen4Engine::init_dflash2(const std::string& pack_path, std::string& err) {
     if (!model_) { err = "init_dflash2 called before init()"; return false; }
     if (!dflash2_.load(pack_path, *model_, err)) return false;
     spec_policy_.configure(/*single_gpu=*/false, model_->is_q4_moe, dflash2_.draft_vocab_g0());
+    clear_prefix_cache();
+    checkpoint_.allocate(prefix_cache_, free_pages_, true);
     return true;
+}
+
+void Qwen4Engine::clear_prefix_cache() {
+    prefix_cache_.clear(free_pages_);
 }
 
 bool Qwen4Engine::init_loop_adapter(const std::string& safetensors_path, std::string& err) {
@@ -433,6 +455,8 @@ void Qwen4Engine::free_loop_state() {
 }
 
 void Qwen4Engine::destroy() {
+    prefix_cache_.clear(free_pages_);
+    checkpoint_.destroy();
     dflash2_.destroy();
     if (loop_.is_loaded()) free_loop_state();
     loop_.destroy();
@@ -551,6 +575,7 @@ void Qwen4Engine::reset_sequence() {
     history_.clear();
     suffix_.reset();
     dflash2_.reset();
+    prefix_cache_.clear(free_pages_);
     ar_.reset_steps();
     // Rebind slot 0 and restore identity page table + free page pool so single-stream
     // APIs remain safe even after multi-slot alloc_slot()/prefill_slot()/free_slot().
@@ -1325,7 +1350,7 @@ void Qwen4Engine::record_batch_rank(
                             lw.hc_ffn_up_t, lw.hc_ffn_up_q6k, residual, T);
 
         // Batched MoE Router (Q8_0 dp4a + parallel zero of moe_out!) + Dynamic EP=2 Grouping!
-        const bool use_q4_atomic = model_->is_q4_moe && (T >= 2 && T <= 8);
+        const bool use_q4_atomic = model_->is_q4_moe && silex_moe_atomic(T);
         float* q4_pw  = use_q4_atomic ? s.b_moe_pair_hid : nullptr;
         float* q4_zmo = use_q4_atomic ? s.b_moe_partial_f : nullptr;
         if (!dispatch_tb(T, [&](auto TB_tag) {
@@ -2125,6 +2150,7 @@ int Qwen4Engine::alloc_slot(int loop_passes) {
     }
     for (int sid = 0; sid < max_slots_; ++sid) {
         if (!slots_[sid].active) {
+            if (sid == 0) prefix_cache_.discard_staged();
             slots_[sid].active = true;
             slots_[sid].pos = 0;
             slots_[sid].loop_passes = (loop_passes >= 2 && loop_.is_loaded()) ? 2 : 1;
@@ -2147,18 +2173,28 @@ void Qwen4Engine::free_slot(int sid) {
         }
         commit_pending_ = false;
     }
-    for (int32_t pg : slots_[sid].pages) {
-        free_pages_.push_back(pg);
-    }
-    slots_[sid].pages.clear();
+    prefix_cache_.release_slot_pages_on_free(
+        sid, slots_[sid].pos, slots_[sid].history, slots_[sid].pages, free_pages_);
     slots_[sid].history.clear();
     slots_[sid].pos = 0;
     slots_[sid].after_think = false;
     slots_[sid].active = false;
 }
 
+void Qwen4Engine::discard_slot(int sid) {
+    if (sid == 0) prefix_cache_.discard_staged();
+    free_slot(sid);
+}
+
 bool Qwen4Engine::ensure_slot_pages(int sid, int needed_tokens) {
     if (sid < 0 || sid >= max_slots_ || !slots_[sid].active) return false;
+    const int cur_pages = static_cast<int>(slots_[sid].pages.size());
+    const int needed_pages = (std::max(1, needed_tokens) + kKvPageSize - 1) / kKvPageSize;
+    if (needed_pages > cur_pages) {
+        if (!prefix_cache_.ensure_free_pages_for(needed_pages - cur_pages, free_pages_)) {
+            return false;
+        }
+    }
     int old_n = 0, add = 0;
     if (!alloc_kv_slot_pages(slots_[sid].pages, free_pages_, needed_tokens, kKvPageSize, old_n, add)) {
         return false;
@@ -2204,33 +2240,84 @@ StepResult Qwen4Engine::prefill_slot(
     const SamplingParams& sp, FastRng& rng
 ) {
     StepResult res;
+    prefix_cache_.reset_last_hit();
     if (sid < 0 || sid >= max_slots_ || !slots_[sid].active || n <= 0) return res;
+    if (commit_pending_) {
+        for (int r = 0; r < 2; ++r) {
+            Q4_CUDA_CHECK(cudaSetDevice(r));
+            Q4_CUDA_CHECK(cudaStreamSynchronize(st_[r].copy_s));
+        }
+        commit_pending_ = false;
+    }
+    if (h2d_pending_) {
+        for (int r = 0; r < 2; ++r) Q4_CUDA_CHECK(cudaEventSynchronize(st_[r].ev_h2d));
+        h2d_pending_ = false;
+    }
+
     const int pos = slots_[sid].pos;
-    if (n > max_seq_ - pos ||
-        !ensure_slot_pages(sid, std::min(max_seq_, pos + n + kMaxVerifyT + 64))) {
+    if (n > max_seq_ - pos) {
+        res.out_of_kv = true;
+        return res;
+    }
+    const int needed_tokens = std::min(max_seq_, pos + n + kMaxVerifyT + 64);
+    const int needed_pages  = (std::max(1, needed_tokens) + kKvPageSize - 1) / kKvPageSize;
+    const int cur_pages     = static_cast<int>(slots_[sid].pages.size());
+    const int add_pages     = std::max(0, needed_pages - cur_pages);
+    if (static_cast<int>(free_pages_.size()) + prefix_cache_.reclaimable_pages() < add_pages) {
+        res.out_of_kv = true;
+        return res;
+    }
+
+    const bool eligible = sid == 0 && n_img == 0 && slots_[sid].loop_passes == 1;
+    const auto plan = prefix_cache_.prepare_prefill(
+        slots_[sid], tokens, n, eligible, dflash2_.is_loaded(), DFlash2Drafter::kWindow, free_pages_);
+    if (plan.restore_tokens) checkpoint_.restore(slots_[sid].pages, dflash2_);
+    if (!ensure_slot_pages(sid, needed_tokens)) {
         res.out_of_kv = true;
         return res;
     }
 
     bind_slot_as_active(sid);
     if (sid == 0) {
-        dflash2_.reset();
         suffix_.reset();
+        if (plan.restore_tokens) suffix_.append_batch(slots_[0].history.data(), plan.restore_tokens);
+        else dflash2_.reset();
     }
 
+    const int kPrefillChunk = silex_f32_allreduce() ? (kMaxPrefillT / 2) : kMaxPrefillT;
+    int img_cursor = 0;
     const bool greedy = (sp.temperature <= 0.0f);
     if (greedy) {
-        res = prefill_tokens_with_vision(tokens, n, img_embs, n_img, true, nullptr);
+        for (int off = plan.restore_tokens; off < n; ) {
+            const int nb = next_qwen_prefill_chunk(off, n, kPrefillChunk, plan.save_cut);
+            const bool is_last = (off + nb == n);
+            const bool need_taps = (sid == 0) && dflash2_.is_loaded() && (off + nb > plan.tap_cutoff);
+            run_batch_forward(tokens + off, nb, true, is_last,
+                              false, nullptr, 1.0f, need_taps,
+                              img_embs, n_img, &img_cursor);
+            if (is_last) {
+                if (h_b_best_v_[0][0] >= h_b_best_v_[1][0]) {
+                    res.next_token = h_b_best_i_[0][0];
+                    res.max_logit  = h_b_best_v_[0][0];
+                } else {
+                    res.next_token = h_b_best_i_[1][0];
+                    res.max_logit  = h_b_best_v_[1][0];
+                }
+            }
+            off += nb;
+            if (off == plan.save_cut) {
+                checkpoint_.save(prefix_cache_, history_, dflash2_);
+            }
+        }
     } else {
-        int img_cursor = 0;
-        if (n > 1) {
-            // Prefill first n-1 tokens (with vision), then sample the final token stochastically
-            const int kPrefillChunk = silex_f32_allreduce() ? (kMaxPrefillT / 2) : kMaxPrefillT;
-            for (int off = 0; off < n - 1; off += kPrefillChunk) {
-                int nb = std::min(kPrefillChunk, (n - 1) - off);
-                bool need_taps = (sid == 0) && dflash2_.is_loaded() && (off + nb > n - DFlash2Drafter::kWindow);
-                run_batch_forward(tokens + off, nb, /*commit_immediately=*/true, /*compute_logits=*/false,
-                                  false, nullptr, 1.0f, need_taps, img_embs, n_img, &img_cursor);
+        for (int off = plan.restore_tokens; off < n - 1; ) {
+            const int nb = next_qwen_prefill_chunk(off, n - 1, kPrefillChunk, plan.save_cut);
+            const bool need_taps = (sid == 0) && dflash2_.is_loaded() && (off + nb > plan.tap_cutoff);
+            run_batch_forward(tokens + off, nb, /*commit_immediately=*/true, /*compute_logits=*/false,
+                              false, nullptr, 1.0f, need_taps, img_embs, n_img, &img_cursor);
+            off += nb;
+            if (off == plan.save_cut) {
+                checkpoint_.save(prefix_cache_, history_, dflash2_);
             }
         }
         std::vector<ShardedPosDist> d1;

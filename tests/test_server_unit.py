@@ -229,7 +229,7 @@ for raw in sys.stdin:
         else:
             print(f"TOK {rid} {10 + ord('o')}", flush=True)
             print(f"TOK {rid} {10 + ord('k')}", flush=True)
-            print(f'DONE {rid} {{"prefill_ms":1.0,"decode_ms":2.0}}', flush=True)
+            print(f'DONE {rid} {{"prefill_ms":1.0,"decode_ms":2.0,"cached_tokens":7}}', flush=True)
 """
             engine = server.EngineClient([sys.executable, "-u", "-c", mock_script, str(log_path)])
             tok = FakeTokenizer()
@@ -343,6 +343,24 @@ for raw in sys.stdin:
                 self.assertIn('"content": "k"', raw_sse)
                 self.assertIn("data: [DONE]", raw_sse)
                 self.assertIn("top_k=40", read_log())
+                final = next(json.loads(line[6:]) for line in raw_sse.splitlines()
+                             if line.startswith("data: ") and '"usage"' in line)
+                usage = final["usage"]
+                self.assertEqual(usage["prompt_tokens_details"], {"cached_tokens": 7})
+                self.assertEqual(usage["total_tokens"], usage["prompt_tokens"] + 2)
+                fresh = usage["prompt_tokens"] - 7
+                self.assertEqual(final["timings"]["prefilled_tokens"], fresh)
+                self.assertEqual(final["timings"]["prompt_per_second"], fresh * 1000)
+
+                conn.request(
+                    "POST", "/v1/chat/completions",
+                    body=json.dumps({"model": "test-model", "messages": [{"role": "user", "content": "hi"}],
+                                     "max_tokens": 16, "stream": False}),
+                    headers={"Content-Type": "application/json"},
+                )
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.loads(response.read())["usage"], usage)
 
                 # 6. Stop sequence trims output AND sends CANCEL to daemon (streaming + non-streaming)
                 conn.request(

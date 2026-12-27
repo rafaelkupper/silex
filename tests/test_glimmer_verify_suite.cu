@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
     const char* env_draft = std::getenv("SILEX_GLIMMER_DRAFT");
     std::string model_dir = env_model ? env_model : "";
     std::string df2_dir   = env_draft ? env_draft : "";
-    std::string mode      = "all"; // dump | ragged | stoch | needle | all
+    std::string mode      = "all";
     std::string dump_out  = "build/silex_logits.bin";
     std::string needle_in = "";
     int tp        = 2;
@@ -56,9 +56,10 @@ int main(int argc, char** argv) {
         else if (a == "--max-slots") max_slots = std::atoi(next().c_str());
     }
 
-    if (model_dir.empty()) {
+    if (model_dir.empty() || (mode != "dump" && mode != "ragged" && mode != "stoch" &&
+                              mode != "needle" && mode != "prefix" && mode != "all")) {
         std::fprintf(stderr,
-            "Usage: %s --model <model_dir> [--dflash2 <assistant_dir>] [--mode dump|ragged|stoch|needle|all] "
+            "Usage: %s --model <model_dir> [--dflash2 <assistant_dir>] [--mode dump|ragged|stoch|needle|prefix|all] "
             "[--dump-out build/silex_logits.bin] [--tp 1|2] [--gpu-id 0]\n"
             "  (or set SILEX_GLIMMER_MODEL / SILEX_GLIMMER_DRAFT)\n",
             argv[0]);
@@ -77,6 +78,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (mode == "prefix" || mode == "all") setenv("SILEX_GLIMMER_TURN_CACHE", "1", 0);
     GlimmerEngine engine;
     if (!engine.init(&model, max_seq, /*use_graphs=*/true, max_slots)) {
         std::fprintf(stderr, "Engine init FAILED\n");
@@ -299,8 +301,9 @@ int main(int argc, char** argv) {
     // 5. Prefix / KV Cache Reuse Exactness (>2048 SWA wrap + partial-page CoW) & TTFT Speedup
     // -------------------------------------------------------------------------
     if (mode == "prefix" || mode == "all") {
-        if (!engine.dflash2_loaded() && !df2_dir.empty()) {
-            engine.init_dflash2(df2_dir, err);
+        if (!engine.dflash2_loaded() && !df2_dir.empty() && !engine.init_dflash2(df2_dir, err)) {
+            std::fprintf(stderr, "DFlash2 load FAILED: %s\n", err.c_str());
+            return 1;
         }
         // Build a 2,350-token prompt (> 2048 SWA window, non-128-aligned) with a system <|eot|> at 2200
         std::vector<int32_t> sys_toks(2200);
@@ -384,6 +387,151 @@ int main(int argc, char** argv) {
                     tp, hit1, match_sys, cold_sys_ms, hit_sys_ms, cold_sys_ms / std::max(hit_sys_ms, 0.1),
                     hit2, match_mt, cold_mt_ms, hit_mt_ms, cold_mt_ms / std::max(hit_mt_ms, 0.1),
                     prefix_ok ? "PASS" : "FAIL");
+
+        if (engine.turn_cache_enabled()) {
+            const int long_n       = (engine.max_seq() >= 8400) ? 8192 : 2350;
+            const int sys_eot_end  = 144;
+            const int user_eot_end = long_n - 2;
+            const int exp_turn_cp  = sys_eot_end + ((user_eot_end - sys_eot_end) / kPrefillChunkMax) * kPrefillChunkMax;
+
+            std::vector<int32_t> long_p(static_cast<size_t>(long_n));
+            long_p[0] = GlimmerConfig::kBosId;
+            for (int i = 1; i < long_n; ++i) long_p[size_t(i)] = 500 + ((i * 41) % 14000);
+            long_p[size_t(sys_eot_end - 1)]  = GlimmerConfig::kEotId;
+            long_p[size_t(user_eot_end - 1)] = GlimmerConfig::kEotId;
+
+            engine.clear_prefix_cache();
+            sid = engine.alloc_slot();
+            GlimmerStepResult lp_r = engine.prefill_slot(sid, long_p.data(), long_n, sp, rng);
+            std::vector<int32_t> ref_retry = {lp_r.next_token};
+            std::vector<int32_t> lp_full = long_p;
+            for (int i = 1; i < 16; ++i) {
+                lp_full.push_back(ref_retry.back());
+                ref_retry.push_back(engine.step_slot(sid, ref_retry.back(), sp, rng).next_token);
+            }
+            engine.free_slot(sid);
+
+            sid = engine.alloc_slot();
+            GlimmerStepResult retry_r = engine.prefill_slot(sid, long_p.data(), long_n, sp, rng);
+            const int retry_hit = engine.last_prefix_hit_tokens();
+            std::vector<int32_t> got_retry = {retry_r.next_token};
+            for (int i = 1; i < 16; ++i) got_retry.push_back(engine.step_slot(sid, got_retry.back(), sp, rng).next_token);
+            engine.discard_slot(sid);
+            int match_retry = 0;
+            for (int i = 0; i < 16; ++i) if (got_retry[size_t(i)] == ref_retry[size_t(i)]) ++match_retry;
+
+            std::vector<int32_t> changed_turn(long_p.begin(), long_p.begin() + user_eot_end);
+            for (int i = 0; i < 48; ++i) changed_turn.push_back(9000 + i * 7);
+            changed_turn.push_back(GlimmerConfig::kEotId);
+            changed_turn.push_back(1234);
+            sid = engine.alloc_slot();
+            GlimmerStepResult chg_r = engine.prefill_slot(sid, changed_turn.data(), int(changed_turn.size()), sp, rng);
+            const int chg_hit = engine.last_prefix_hit_tokens();
+            std::vector<int32_t> got_chg = {chg_r.next_token};
+            for (int i = 1; i < 16; ++i) got_chg.push_back(engine.step_slot(sid, got_chg.back(), sp, rng).next_token);
+            engine.discard_slot(sid);
+
+            std::vector<int32_t> exact_cont = lp_full;
+            for (int i = 0; i < 24; ++i) exact_cont.push_back(11000 + i * 5);
+            sid = engine.alloc_slot();
+            GlimmerStepResult full_r = engine.prefill_slot(sid, exact_cont.data(), int(exact_cont.size()), sp, rng);
+            const int full_hit = engine.last_prefix_hit_tokens();
+            (void)full_r;
+            engine.discard_slot(sid);
+
+            engine.clear_prefix_cache();
+            sid = engine.alloc_slot();
+            GlimmerStepResult cold_chg_r = engine.prefill_slot(sid, changed_turn.data(), int(changed_turn.size()), sp, rng);
+            std::vector<int32_t> ref_chg = {cold_chg_r.next_token};
+            for (int i = 1; i < 16; ++i) ref_chg.push_back(engine.step_slot(sid, ref_chg.back(), sp, rng).next_token);
+            engine.discard_slot(sid);
+            int match_chg = 0;
+            for (int i = 0; i < 16; ++i) if (got_chg[size_t(i)] == ref_chg[size_t(i)]) ++match_chg;
+
+            engine.clear_prefix_cache();
+            const int free_before_discard = engine.free_kv_pages();
+            std::vector<int32_t> disc_p(200);
+            disc_p[0] = GlimmerConfig::kBosId;
+            for (int i = 1; i < 200; ++i) disc_p[size_t(i)] = 3000 + i * 17;
+            sid = engine.alloc_slot();
+            GlimmerStepResult dr = engine.prefill_slot(sid, disc_p.data(), int(disc_p.size()), sp, rng);
+            std::vector<int32_t> disc_hist = disc_p;
+            int32_t dtok = dr.next_token;
+            for (int i = 0; i < 8; ++i) {
+                disc_hist.push_back(dtok);
+                dtok = engine.step_slot(sid, dtok, sp, rng).next_token;
+            }
+            engine.discard_slot(sid);
+            const int free_after_discard = engine.free_kv_pages();
+            disc_hist.push_back(4242);
+            sid = engine.alloc_slot();
+            engine.prefill_slot(sid, disc_hist.data(), int(disc_hist.size()), sp, rng);
+            const int discard_hit = engine.last_prefix_hit_tokens();
+            engine.discard_slot(sid);
+
+            bool ragged_df2_ok = true;
+            if (engine.dflash2_loaded() && engine.max_slots() >= 2) {
+                engine.clear_prefix_cache();
+                std::vector<int32_t> rp0(200), rp1(200);
+                rp0[0] = GlimmerConfig::kBosId;
+                rp1[0] = GlimmerConfig::kBosId;
+                for (int i = 1; i < 200; ++i) {
+                    rp0[size_t(i)] = 1500 + i * 19;
+                    rp1[size_t(i)] = 2500 + i * 23;
+                }
+                int s0 = engine.alloc_slot();
+                int s1 = engine.alloc_slot();
+                int32_t t0 = engine.prefill_slot(s0, rp0.data(), int(rp0.size()), sp, rng).next_token;
+                int32_t t1 = engine.prefill_slot(s1, rp1.data(), int(rp1.size()), sp, rng).next_token;
+                int sids_r[2] = {s0, s1};
+                int32_t cur_r[2] = {t0, t1};
+                int32_t nxt_r[2] = {-1, -1};
+                q4::SamplingParams sps_r[2] = {sp, sp};
+                q4::FastRng rngs_r[2] = {q4::FastRng(1), q4::FastRng(2)};
+                std::vector<int32_t> s0_hist = rp0;
+                for (int st = 0; st < 4; ++st) {
+                    s0_hist.push_back(cur_r[0]);
+                    ragged_df2_ok &= engine.decode_slots_ragged(sids_r, cur_r, 2, sps_r, rngs_r, nxt_r);
+                    cur_r[0] = nxt_r[0];
+                    cur_r[1] = nxt_r[1];
+                }
+                engine.free_slot(s0);
+                engine.free_slot(s1);
+                s0_hist.push_back(cur_r[0]);
+                s0 = engine.alloc_slot();
+                engine.prefill_slot(s0, s0_hist.data(), int(s0_hist.size()), sp, rng);
+                ragged_df2_ok &= (engine.last_prefix_hit_tokens() < 204);
+                engine.discard_slot(s0);
+            }
+
+            engine.clear_prefix_cache();
+            std::vector<float> dummy_img(static_cast<size_t>(GlimmerConfig::kEmbd), 0.0f);
+            std::vector<int32_t> img_p = disc_p;
+            img_p[10] = GlimmerConfig::kImageTokId;
+            sid = engine.alloc_slot();
+            engine.prefill_slot(sid, img_p.data(), int(img_p.size()), sp, rng, dummy_img.data(), 1);
+            const int img_hit = engine.last_prefix_hit_tokens();
+            engine.free_slot(sid);
+            img_p.push_back(4243);
+            sid = engine.alloc_slot();
+            engine.prefill_slot(sid, img_p.data(), int(img_p.size()), sp, rng);
+            const int after_img_hit = engine.last_prefix_hit_tokens();
+            engine.discard_slot(sid);
+            const bool no_img_ok = (img_hit == 0 && after_img_hit == 0);
+
+            const bool turn_ok = (retry_hit == exp_turn_cp && match_retry == 16 &&
+                                  chg_hit == exp_turn_cp && match_chg == 16 &&
+                                  full_hit == int(lp_full.size()) &&
+                                  free_before_discard == free_after_discard && discard_hit == 0 &&
+                                  ragged_df2_ok && no_img_ok);
+            all_ok &= turn_ok;
+            std::printf("[TURN_CACHE | TP=%d] len=%d exp_cp=%d RetryHit=%d(%d/16) ChangedHit=%d(%d/16) "
+                        "FullHit=%d DiscardHit=%d RaggedDF2=%s NoImg=%s -> %s\n",
+                        tp, long_n, exp_turn_cp, retry_hit, match_retry, chg_hit, match_chg,
+                        full_hit, discard_hit, ragged_df2_ok ? "PASS" : "FAIL",
+                        no_img_ok ? "PASS" : "FAIL",
+                        turn_ok ? "PASS" : "FAIL");
+        }
     }
 
     engine.destroy();

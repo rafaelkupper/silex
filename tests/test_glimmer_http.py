@@ -201,6 +201,9 @@ def main():
     })
     assert s == 200 and "72" in (r_hit["choices"][0]["message"].get("content") or ""), f"hit prefix failed: {r_hit}"
     t_hit = (r_hit.get("timings") or {}).get("prefill_ms", (time.monotonic() - t0) * 1000)
+    cached = r_hit["usage"]["prompt_tokens_details"]["cached_tokens"]
+    assert cached >= 1000, f"expected the shared system prompt to be cached, got {cached}"
+    assert r_hit["timings"]["prefilled_tokens"] == r_hit["usage"]["prompt_tokens"] - cached
     print(f"[PASS] Prefix/KV cache reuse: cold prefill={t_cold:.1f} ms -> hit prefill={t_hit:.1f} ms ({t_cold/max(t_hit,0.1):.1f}x)")
 
     # 7. Native Zero-Dependency Vision (pure-Python PNG -> data: URI -> silex-glimmer-vision -> GlimmerEngine)

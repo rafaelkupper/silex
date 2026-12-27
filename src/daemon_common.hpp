@@ -43,6 +43,7 @@ struct DaemonActiveReq {
     int sid = -1;
     int max_tokens = 256;
     int prompt_tokens = 0;
+    int cached_tokens = 0;
     int generated = 0;
     int reserved_total_pages = 0;
     int loop_passes = 1;
@@ -183,6 +184,7 @@ inline std::string format_daemon_provenance_json(const DaemonRuntimeConfig& cfg)
         "SILEX_DENSE_Q41",
         "SILEX_DF2_AR_MODE",
         "SILEX_DF2_LM_Q41",
+        "SILEX_DF2_MSE",
         "SILEX_DF2_Q41",
         "SILEX_DF2_QSCALE",
         "SILEX_DF2_U3_LM",
@@ -194,9 +196,13 @@ inline std::string format_daemon_provenance_json(const DaemonRuntimeConfig& cfg)
         "SILEX_F32_ALLREDUCE",
         "SILEX_F32_ROUTER",
         "SILEX_GAMMA",
+        "SILEX_GLIMMER_DF2_PREFILL_SKIP",
         "SILEX_GLIMMER_NVFP4",
+        "SILEX_GLIMMER_TC_LOCAL_PREFILL",
         "SILEX_GLIMMER_TC_PREFILL",
+        "SILEX_GLIMMER_TURN_CACHE",
         "SILEX_MINK",
+        "SILEX_DETERMINISTIC_MOE",
         "SILEX_MOE_HW16",
         "SILEX_NO_Q6K",
         "SILEX_NVFP4_F16ACC",
@@ -212,6 +218,7 @@ inline std::string format_daemon_provenance_json(const DaemonRuntimeConfig& cfg)
         "SILEX_TH5",
         "SILEX_TREE_MAX_T",
         "SILEX_TREE_SPEC",
+        "SILEX_U4S8_MSE",
         "SILEX_VR_MS",
         "SILEX_VRAM_GUARD",
     };
@@ -382,29 +389,43 @@ void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = st
 
     std::vector<ActiveReq> active;
 
+    auto take_cancel = [&](const std::string& rid) {
+        std::lock_guard<std::mutex> lk(q_mtx);
+        return cancelled_rids.erase(rid) != 0;
+    };
+
     auto finish_req = [&](ActiveReq& r, const char* mode) {
+        if (take_cancel(r.rid)) {
+            engine.discard_slot(r.sid);
+            return;
+        }
         double dec_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - r.t_decode0).count();
         double tok_s = (r.generated > 0 && dec_ms > 0.0) ? (1000.0 * r.generated / dec_ms) : 0.0;
+        auto release_start = std::chrono::steady_clock::now();
+        engine.free_slot(r.sid);
+        double release_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - release_start).count();
         std::fprintf(out,
             "DONE %s {\"prompt_tokens\":%d,\"generated_tokens\":%d,\"prefill_ms\":%.2f,"
+            "\"cached_tokens\":%d,\"prefilled_tokens\":%d,\"release_ms\":%.2f,\"cache_evictions_total\":%llu,"
             "\"decode_ms\":%.2f,\"tok_s\":%.2f,\"loop_passes\":%d,\"mode\":\"%s\","
             "\"seed\":%llu,\"explicit_seed\":%s,"
             "\"dflash2_steps\":%d,\"suffix_steps\":%d,\"draft_accepted\":%d,\"draft_proposed\":%d,"
             "\"verify_steps\":%d,\"draft_ms\":%.2f,\"verify_ms\":%.2f,\"commit_ms\":%.2f}\n",
-            r.rid.c_str(), r.prompt_tokens, r.generated, r.prefill_ms, dec_ms, tok_s,
-            r.loop_passes, mode,
+            r.rid.c_str(), r.prompt_tokens, r.generated, r.prefill_ms,
+            r.cached_tokens, r.prompt_tokens - r.cached_tokens, release_ms,
+            static_cast<unsigned long long>(engine.prefix_cache_evictions()), dec_ms, tok_s, r.loop_passes, mode,
             static_cast<unsigned long long>(r.sp.seed), r.sp.explicit_seed ? "true" : "false",
             r.stats.dflash2_steps, r.stats.suffix_steps, r.stats.draft_accepted, r.stats.draft_proposed,
             r.stats.verify_steps, r.stats.draft_ms, r.stats.verify_ms, r.stats.commit_ms);
         std::fflush(out);
-        engine.free_slot(r.sid);
     };
 
     auto fail_req = [&](ActiveReq& r, const char* msg) {
         std::fprintf(out, "ERR %s %s\n", r.rid.c_str(), msg);
         std::fflush(out);
-        engine.free_slot(r.sid);
+        engine.discard_slot(r.sid);
     };
 
     auto reap_cancelled = [&]() {
@@ -413,7 +434,7 @@ void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = st
         for (auto it = active.begin(); it != active.end(); ) {
             auto cit = cancelled_rids.find(it->rid);
             if (cit != cancelled_rids.end()) {
-                engine.free_slot(it->sid);
+                engine.discard_slot(it->sid);
                 cancelled_rids.erase(cit);
                 it = active.erase(it);
             } else {
@@ -552,10 +573,15 @@ void run_daemon_loop(Engine& engine, std::istream& in = std::cin, FILE* out = st
                 std::chrono::steady_clock::now() - tp0).count();
             ar.t_decode0 = std::chrono::steady_clock::now();
 
+            if (take_cancel(ar.rid)) {
+                engine.discard_slot(ar.sid);
+                continue;
+            }
             if (out_of_kv || first_tok == -2) {
                 fail_req(ar, "KV cache pool exhausted during prefill");
                 continue;
             }
+            ar.cached_tokens = engine.last_prefix_hit_tokens();
             if (trait_is_stop_tok<Traits>(first_tok, ar.eos_id)) {
                 finish_req(ar, "prefill_stop");
                 continue;

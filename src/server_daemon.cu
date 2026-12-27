@@ -104,7 +104,8 @@ int main(int argc, char** argv) {
     rcfg.q6k_lm         = (model.gpu[0].lm_head_q6k.qs != nullptr);
     rcfg.q6k_hc         = (model.gpu[0].layers[0].hc_attn_up_q6k.qs != nullptr);
     rcfg.dense_q41_mask = model.dense_q41_mask;
-    const std::string prov = format_daemon_provenance_json(rcfg);
+    const std::string prov = format_daemon_provenance_json(rcfg)
+        + ",\"prefix_cache\":" + (engine.prefix_cache_enabled() ? "true" : "false");
     std::printf(
         "READY {\"gpus\":2,\"quant\":\"%s\",\"max_seq\":%d,\"max_slots\":%d,\"dflash2\":%s,\"loop\":%s,\"cvec\":%s,"
         "\"free_mib_gpu0\":%.1f,\"free_mib_gpu1\":%.1f,%s}\n",

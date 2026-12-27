@@ -22,9 +22,10 @@ endif
 all: daemons tests
 
 daemons: $(BUILD_DIR)/silex-daemon $(BUILD_DIR)/silex-1gpu-daemon $(BUILD_DIR)/silex-glimmer-daemon $(BUILD_DIR)/silex-glimmer-vision
-tests: m0 m1 m2b m3 $(BUILD_DIR)/test_m5_1gpu $(BUILD_DIR)/test_gpu_sampler_verify glimmer-tests
+tests: m0 m1 m2b m3 $(BUILD_DIR)/test_m5_1gpu $(BUILD_DIR)/test_gpu_sampler_verify glimmer-tests \
+       $(BUILD_DIR)/test_qwen_prefix_1gpu $(BUILD_DIR)/test_qwen_prefix_2gpu
 glimmer: $(BUILD_DIR)/silex-glimmer-daemon $(BUILD_DIR)/silex-glimmer-vision
-glimmer-tests: $(BUILD_DIR)/test_glimmer_nvfp4 $(BUILD_DIR)/test_glimmer_u4s8 $(BUILD_DIR)/test_glimmer_parity $(BUILD_DIR)/test_glimmer_dflash2 $(BUILD_DIR)/test_glimmer_verify_suite $(BUILD_DIR)/test_glimmer_vision
+glimmer-tests: $(BUILD_DIR)/test_glimmer_nvfp4 $(BUILD_DIR)/test_glimmer_u4s8 $(BUILD_DIR)/test_glimmer_parity $(BUILD_DIR)/test_glimmer_dflash2 $(BUILD_DIR)/test_glimmer_verify_suite $(BUILD_DIR)/test_glimmer_vision $(BUILD_DIR)/test_glimmer_prefill_local_tc
 
 m0: $(BUILD_DIR)/bench_pcie_allreduce $(BUILD_DIR)/test_gguf_inspect
 m1: $(BUILD_DIR)/test_m1_parity
@@ -38,7 +39,7 @@ $(BUILD_DIR):
 
 CORE_SRCS := src/engine.cu src/model.cu src/dflash2.cu src/loop_adapter.cu src/gguf.cpp
 CORE_HDRS := src/engine.hpp src/model.hpp src/model_arena.cuh src/model_common.hpp src/model_safetensors.cuh src/daemon_common.hpp \
-             src/dflash2.hpp src/loop_adapter.hpp \
+             src/dflash2.hpp src/loop_adapter.hpp src/qwen_prefix_cache.hpp src/qwen_checkpoint.cuh \
              src/kernels_q8.cuh src/kernels_layers.cuh src/kernels_batch.cuh \
              src/kernels_ragged.cuh src/kernels_tc.cuh src/kernels_q4_1_tc.cuh src/kv_cache.cuh \
              src/quant_host.hpp src/quant_soa.cuh src/quant_nvfp4.cuh src/comm_pcie.cuh \
@@ -50,9 +51,22 @@ $(BUILD_DIR)/test_host_unit: tests/test_host_unit.cpp src/gguf.cpp src/gguf.hpp 
 $(BUILD_DIR)/test_scheduler_unit: tests/test_scheduler_unit.cpp src/daemon_common.hpp src/sampler.hpp src/spec_policy.hpp $(GIT_STAMP) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -o $@ tests/test_scheduler_unit.cpp -lpthread
 
-test-cpu: $(BUILD_DIR)/test_host_unit $(BUILD_DIR)/test_scheduler_unit
+$(BUILD_DIR)/test_glimmer_prefill_unit: tests/test_glimmer_prefill_unit.cpp src/glimmer/glimmer_prefill.hpp src/glimmer/glimmer_config.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -o $@ $<
+
+$(BUILD_DIR)/test_glimmer_cache_unit: tests/test_glimmer_cache_unit.cpp src/glimmer/glimmer_prefix_cache.hpp src/glimmer/glimmer_config.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -o $@ $<
+
+$(BUILD_DIR)/test_qwen_prefix_cache: tests/test_qwen_prefix_cache.cpp src/qwen_prefix_cache.hpp src/spec_driver.hpp src/suffix_drafter.hpp src/spec_policy.hpp src/sampler.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -o $@ $<
+
+test-cpu: $(BUILD_DIR)/test_host_unit $(BUILD_DIR)/test_scheduler_unit $(BUILD_DIR)/test_glimmer_prefill_unit \
+          $(BUILD_DIR)/test_glimmer_cache_unit $(BUILD_DIR)/test_qwen_prefix_cache
 	$(BUILD_DIR)/test_host_unit
 	$(BUILD_DIR)/test_scheduler_unit
+	$(BUILD_DIR)/test_glimmer_prefill_unit
+	$(BUILD_DIR)/test_glimmer_cache_unit
+	$(BUILD_DIR)/test_qwen_prefix_cache
 	$(PYTHON) -m unittest discover -s tests -p 'test_*_unit.py' -v
 
 verify-sparse: $(BUILD_DIR)/test_m3_longctx $(BUILD_DIR)/test_m5_1gpu
@@ -84,7 +98,7 @@ $(BUILD_DIR)/silex-daemon: src/server_daemon.cu $(CORE_SRCS) $(CORE_HDRS) $(GIT_
 
 CORE_1GPU_SRCS := src/engine_1gpu.cu src/model.cu src/dflash2.cu src/gguf.cpp
 CORE_1GPU_HDRS := src/engine_1gpu.hpp src/model_arena.cuh src/model_common.hpp src/model_safetensors.cuh src/daemon_common.hpp \
-                  src/quant_host.hpp src/quant_soa.cuh src/quant_nvfp4.cuh src/dflash2.hpp \
+                  src/quant_host.hpp src/quant_soa.cuh src/quant_nvfp4.cuh src/dflash2.hpp src/qwen_prefix_cache.hpp src/qwen_checkpoint.cuh \
                   src/kernels_q8.cuh src/kernels_layers.cuh src/kernels_batch.cuh src/kernels_ragged.cuh \
                   src/kernels_tc.cuh src/kernels_q4_1_tc.cuh src/kv_cache.cuh src/gguf.hpp src/safetensors.hpp \
                   src/sampler.hpp src/spec_driver.hpp src/spec_policy.hpp src/suffix_drafter.hpp
@@ -98,11 +112,18 @@ $(BUILD_DIR)/test_m5_1gpu: tests/test_m5_1gpu.cu tests/sparse_parity_common.hpp 
 $(BUILD_DIR)/silex-1gpu-daemon: src/server_daemon_1gpu.cu $(CORE_1GPU_SRCS) $(CORE_1GPU_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -o $@ src/server_daemon_1gpu.cu $(CORE_1GPU_SRCS) -lpthread
 
+$(BUILD_DIR)/test_qwen_prefix_1gpu: tests/test_qwen_prefix_cache.cu $(CORE_1GPU_SRCS) $(CORE_1GPU_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -DQWEN_PREFIX_TEST_1GPU -o $@ $< $(CORE_1GPU_SRCS) -lpthread
+
+$(BUILD_DIR)/test_qwen_prefix_2gpu: tests/test_qwen_prefix_cache.cu $(CORE_SRCS) $(CORE_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -DQWEN_PREFIX_TEST_2GPU -o $@ $< $(CORE_SRCS) -lpthread
+
 # ---- Meta Muse-Glimmer-1.5-30B-NVFP4 + Native NVFP4 DFlash-2 Backend ----
 GLIMMER_HDRS := src/glimmer/glimmer_config.hpp src/glimmer/glimmer_nvfp4.cuh \
                 src/glimmer/glimmer_u4s8.cuh \
                 src/glimmer/glimmer_kernels.cuh src/glimmer/glimmer_model.hpp \
-                src/glimmer/glimmer_engine.hpp src/glimmer/glimmer_dflash2.hpp \
+                src/glimmer/glimmer_engine.hpp src/glimmer/glimmer_prefill.hpp src/glimmer/glimmer_prefix_cache.hpp \
+                src/glimmer/glimmer_dflash2.hpp \
                 src/comm_pcie.cuh src/kernels_q8.cuh src/model_arena.cuh src/model_safetensors.cuh \
                 src/quant_nvfp4.cuh src/quant_host.hpp \
                 src/safetensors.hpp src/sampler.hpp src/spec_driver.hpp src/spec_policy.hpp \
@@ -127,6 +148,9 @@ $(BUILD_DIR)/test_glimmer_nvfp4: tests/test_glimmer_nvfp4.cu src/glimmer/glimmer
 
 $(BUILD_DIR)/test_glimmer_u4s8: tests/test_glimmer_u4s8.cu src/glimmer/glimmer_u4s8.cuh src/glimmer/glimmer_config.hpp | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc/glimmer -o $@ tests/test_glimmer_u4s8.cu -lpthread
+
+$(BUILD_DIR)/test_glimmer_prefill_local_tc: tests/test_glimmer_prefill_local_tc.cu $(GLIMMER_HDRS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc/glimmer -o $@ $< -lpthread
 
 $(BUILD_DIR)/test_glimmer_parity: tests/test_glimmer_parity.cu $(GLIMMER_OBJS) $(GLIMMER_HDRS) $(GIT_STAMP) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc/glimmer -o $@ tests/test_glimmer_parity.cu $(GLIMMER_OBJS) -lpthread

@@ -1238,7 +1238,8 @@ static __global__ __launch_bounds__(WT * 32, WT == 8 ? 2 : (WT == 4 ? 3 : 4)) vo
 
     const int q_pos_min = is_tree ? pos_base : (pos_base + t0);
     const int q_pos_max = pos_base + t0 + nt_cta - 1;
-    const int kv_start_cta = IS_LOCAL ? (max(0, q_pos_min - (GlimmerConfig::kSlidingWindow - 1)) & ~15) : 0;
+    const int first_live = IS_LOCAL ? max(0, q_pos_min - (GlimmerConfig::kSlidingWindow - 1)) : 0;
+    const int kv_start_cta = first_live & ~15;
     const int kv_end_cta   = q_pos_max + 1;
     const int kv_len_cta   = kv_end_cta - kv_start_cta;
 
@@ -1315,7 +1316,7 @@ static __global__ __launch_bounds__(WT * 32, WT == 8 ? 2 : (WT == 4 ? 3 : 4)) vo
         for (int item = tid; item < 512; item += NTHREADS) {
             const int kv_j = item >> 5;       // 0..15
             const int d4   = (item & 31) * 4; // 0, 4, ..., 124
-            if (kv_j < nb) {
+            if (kv_j < nb && (!IS_LOCAL || base + kv_j >= first_live)) {
                 const int kv_p = base + kv_j;
                 half kh0, kh1, kh2, kh3, vh0, vh1, vh2, vh3;
                 if constexpr (IS_LOCAL) {

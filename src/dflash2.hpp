@@ -77,6 +77,12 @@ public:
     bool is_loaded() const { return loaded_; }
     int  draft_vocab_g0() const { return draft_vocab_g0_; }
 
+    static constexpr size_t kv_snapshot_bytes() {
+        return size_t(kLayers) * 2ULL * size_t(kWindow) * size_t(kKVHeads) * size_t(kHeadDim) * sizeof(half);
+    }
+    void save_kv_snapshot(half* dst_gpu0, cudaStream_t s0) const;
+    void restore_kv_snapshot(const half* src_gpu0, cudaStream_t s0);
+
     // Append `n` newly accepted target positions [pos0 .. pos0 + n - 1] with tapped features
     // d_taps_gpu0: [n, 5 * 2048] FP32 resident on GPU 0.
     void append_context_taps(const float* d_taps_gpu0, int pos0, int n, cudaStream_t s0);
