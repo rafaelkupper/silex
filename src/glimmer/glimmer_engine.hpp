@@ -19,7 +19,9 @@
 
 namespace glimmer {
 
-static constexpr int kMaxVerifyT      = 32;   // Up to 32-node speculative tree (or linear suffix)
+static constexpr int kMaxVerifyT          = 32;   // Up to 32-node speculative tree (or linear suffix)
+static constexpr int kPrefillDmaSlots     = 4;    // Host-pinned DMA ring slots for TP=2 prefill AR
+static constexpr int kPrefillDmaMaxStages = 8;    // Max pipeline stages per DMA prefill AllReduce
 
 struct GlimmerPrefixGpuBufs {
     // Contiguous GPU snapshots per rank:
@@ -58,12 +60,16 @@ struct GlimmerRankState {
     std::vector<int> ragged_uploaded_pages;
 
     // CUDA-Graph input packets (device + pinned host)
-    GlimmerStepPacket*   d_step_pkt   = nullptr;
-    GlimmerStepPacket*   h_step_pkt   = nullptr;
-    GlimmerBatchPacket*  d_batch_pkt  = nullptr;
-    GlimmerBatchPacket*  h_batch_pkt  = nullptr;
-    GlimmerRaggedPacket* d_ragged_pkt = nullptr;
-    GlimmerRaggedPacket* h_ragged_pkt = nullptr;
+    GlimmerStepPacket*   d_step_pkt    = nullptr;
+    GlimmerStepPacket*   h_step_pkt    = nullptr;
+    GlimmerBatchPacket*  d_batch_pkt   = nullptr;
+    GlimmerBatchPacket*  h_batch_pkt   = nullptr;
+    GlimmerBatchPacket*  d_batch_pkt_a = nullptr;
+    GlimmerBatchPacket*  h_batch_pkt_a = nullptr;
+    GlimmerBatchPacket*  d_batch_pkt_b = nullptr;
+    GlimmerBatchPacket*  h_batch_pkt_b = nullptr;
+    GlimmerRaggedPacket* d_ragged_pkt  = nullptr;
+    GlimmerRaggedPacket* h_ragged_pkt  = nullptr;
 
     // Activation scratch (sized for kPrefillChunkMax = 512 tokens)
     float* d_residual  = nullptr; // [512, 6656]
@@ -125,6 +131,21 @@ struct GlimmerRankState {
     uint32_t* d_ar_arr  = nullptr;
     uint64_t* d_ar_peer = nullptr;
 
+    // TP=2 Pipelined Copy-Engine DMA Prefill AllReduce resources (lazy, allocated only when enabled)
+    uint8_t*     d_dma_my      = nullptr; // [kPrefillChunkMax * 416 * 18] device TX staging
+    uint8_t*     d_dma_peer    = nullptr; // [kPrefillChunkMax * 416 * 18] device RX staging
+    cudaStream_t ar_pack_s     = nullptr;
+    cudaStream_t ar_tx_s       = nullptr;
+    cudaStream_t ar_rx_s       = nullptr;
+    cudaStream_t ar_unpack_s   = nullptr;
+    cudaEvent_t  ev_ar_start   = nullptr;
+    cudaEvent_t  ev_ar_q[2][kPrefillDmaMaxStages]  = {};
+    cudaEvent_t  ev_ar_tx[2][kPrefillDmaMaxStages] = {};
+    cudaEvent_t  ev_ar_rx[2][kPrefillDmaMaxStages] = {};
+    cudaEvent_t  ev_ar_done[2]    = {}; // unpack_s done for microbatch 0 / 1
+    cudaEvent_t  ev_ar_tx_done[2] = {}; // tx_s done for microbatch 0 / 1
+    cudaEvent_t  ev_dma_slot_rx_done[kPrefillDmaSlots] = {};
+
     // Device pointer tables & packet for in-place speculative tree KV/tap compaction
     half**   d_local_k_ptrs   = nullptr; // [39]
     half**   d_local_v_ptrs   = nullptr; // [39]
@@ -166,6 +187,9 @@ public:
     bool tc_prefill() const { return tc_prefill_; }
     bool tc_local_prefill() const { return tc_local_prefill_; }
     bool df2_prefill_skip() const { return df2_prefill_skip_; }
+    bool prefill_ar_pipe() const { return prefill_ar_pipe_; }
+    bool prefill_ar_overlap() const { return prefill_ar_overlap_; }
+    int  prefill_ar_mode() const { return prefill_ar_mode_; }
     bool turn_cache_enabled() const { return cache_.turn_cache_enabled(); }
     uint64_t prefix_cache_evictions() const { return cache_.evictions(); }
     bool prefix_cache_enabled() const { return cache_.prefix_cache_enabled(); }
@@ -261,6 +285,8 @@ private:
         float* tap_ptr, int tap_stride, int tap_off,
         bool out_f16, bool out_xpk = false, bool out_i8_kpk = false
     );
+    void enqueue_prefill_dma_ar(int mb, int tok_off, int T, int dev_tok_off, bool overlapped, int stages_override = 0);
+    void enqueue_prefill_tp2(int chunk, bool record_taps, int pos_base, int slot_id);
     void sync_page_table(int sid);
     void sync_ragged_page_table(int sid);
     void enqueue_layers_t1(int r, bool record_taps);
@@ -290,14 +316,23 @@ private:
     bool tc_prefill_ = false;
     bool tc_local_prefill_ = false;
     bool df2_prefill_skip_ = false;
+    bool prefill_ar_pipe_ = false;
+    bool prefill_ar_overlap_ = false;
+    bool use_prefill_dma_ = false;
     int  ar_mode_   = 1; // 0=q4, 1=q8(default), 2=f16, 3=q5, 4=q6, 5=q6_16
+    int  prefill_ar_mode_ = 1;
 
     GlimmerRankState st_[2];
     q4::PhbAllReduce2 ar_;
     bool ar_inited_ = false;
-    static constexpr int kIndepArCtas = kMaxVerifyT; // up to 24 token-owned CTAs (also covers 8-CTA prefill AR!)
+    static constexpr int kIndepArCtas = kMaxVerifyT; // up to 32 token-owned CTAs (also covers 8-CTA prefill AR!)
     q4::PhbAllReduce2::FlagLine* h_indep_flags_    = nullptr;
     q4::PhbAllReduce2::FlagLine* d_indep_flags_[2] = {nullptr, nullptr};
+    uint8_t* h_prefill_dma_[kPrefillDmaSlots][2]   = {};
+    uint64_t prefill_dma_step_                     = 0;
+    bool     prefill_dma_slot_used_[kPrefillDmaSlots] = {};
+    bool     prefill_mb_tx_used_[2]                   = {};
+    bool     prefill_mb_rx_used_[2]                   = {};
 
     std::vector<GlimmerSlot>          slots_;
     GlimmerCachePool                  cache_;

@@ -33,6 +33,46 @@ void check_flags() {
         check(!read_prefill_flag(name, false, value), "invalid flag accepted");
     }
     unsetenv(name);
+
+    const char* ar_name = "SILEX_TEST_PREFILL_AR_MODE";
+    int mode = -1;
+    unsetenv(ar_name);
+    check(read_prefill_ar_mode(ar_name, 1, mode) && mode == 1, "ar mode unset fallback");
+    setenv(ar_name, "", 1);
+    check(read_prefill_ar_mode(ar_name, 4, mode) && mode == 4, "ar mode empty fallback");
+    setenv(ar_name, "q8", 1);
+    check(read_prefill_ar_mode(ar_name, 4, mode) && mode == 1, "ar mode q8");
+    setenv(ar_name, "q6", 1);
+    check(read_prefill_ar_mode(ar_name, 1, mode) && mode == 4, "ar mode q6");
+    setenv(ar_name, "q6_16", 1);
+    check(read_prefill_ar_mode(ar_name, 1, mode) && mode == 5, "ar mode q6_16");
+    for (const char* bad : {"q4", "f16", "q5", "Q8", "q6 ", "1"}) {
+        setenv(ar_name, bad, 1);
+        check(!read_prefill_ar_mode(ar_name, 1, mode), "invalid ar mode accepted");
+    }
+    unsetenv(ar_name);
+
+    for (int T = 1; T <= kPrefillMacroChunkMax; ++T) {
+        int t_a = 0, t_b = 0;
+        const bool split = plan_prefill_microbatches(T, t_a, t_b);
+        check(t_a + t_b == T, "microbatch sum mismatch");
+        if (T < 128) {
+            check(!split && t_a == T && t_b == 0, "small T should not split");
+        } else {
+            check(split && t_a >= 64 && t_a <= kPrefillChunkMax &&
+                  t_b >= 64 && t_b <= kPrefillChunkMax && (t_a % 64) == 0,
+                  "invalid microbatch split");
+        }
+        for (int ar_m : {1, 4, 5}) {
+            const int s_off = prefill_dma_stages(T, ar_m, false);
+            const int s_on  = prefill_dma_stages(T, ar_m, true);
+            check(s_off == 1, "non-pipelined stage count must be 1");
+            check(s_on >= 1 && s_on <= 8, "pipelined stage count out of range");
+        }
+    }
+    int t_a = 0, t_b = 0;
+    check(plan_prefill_microbatches(512, t_a, t_b) && t_a == 256 && t_b == 256, "512 splits 256+256");
+    check(plan_prefill_microbatches(1024, t_a, t_b) && t_a == 512 && t_b == 512, "1024 splits 512+512");
 }
 
 int check_windows(int begin, int end, int system = -1, int turn = -1) {

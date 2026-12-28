@@ -45,7 +45,9 @@ bool GlimmerEngine::init(const GlimmerModel* model, int max_seq, bool use_graphs
     if (!read_prefill_flag("SILEX_GLIMMER_TURN_CACHE", false, turn_cache_enabled) ||
         !read_prefill_flag("SILEX_GLIMMER_TC_PREFILL", tp_ == 1 && model->nvfp4_mask == kNvAll, tc_prefill_) ||
         !read_prefill_flag("SILEX_GLIMMER_TC_LOCAL_PREFILL", false, tc_local_prefill_) ||
-        !read_prefill_flag("SILEX_GLIMMER_DF2_PREFILL_SKIP", false, df2_prefill_skip_)) {
+        !read_prefill_flag("SILEX_GLIMMER_DF2_PREFILL_SKIP", false, df2_prefill_skip_) ||
+        !read_prefill_flag("SILEX_GLIMMER_PREFILL_AR_PIPE", false, prefill_ar_pipe_) ||
+        !read_prefill_flag("SILEX_GLIMMER_PREFILL_AR_OVERLAP", false, prefill_ar_overlap_)) {
         return false;
     }
     const bool prefix_cache_enabled = []() {
@@ -68,6 +70,16 @@ bool GlimmerEngine::init(const GlimmerModel* model, int max_seq, bool use_graphs
         }
         return 1;
     }();
+    if (!read_prefill_ar_mode("SILEX_GLIMMER_PREFILL_AR_MODE", ar_mode_, prefill_ar_mode_)) {
+        return false;
+    }
+    use_prefill_dma_ = (tp_ == 2) &&
+        (prefill_ar_pipe_ || prefill_ar_overlap_ || prefill_ar_mode_ == 5) &&
+        (prefill_ar_mode_ == 1 || prefill_ar_mode_ == 4 || prefill_ar_mode_ == 5);
+    prefill_dma_step_ = 0;
+    for (int sl = 0; sl < kPrefillDmaSlots; ++sl) prefill_dma_slot_used_[sl] = false;
+    prefill_mb_tx_used_[0] = prefill_mb_tx_used_[1] = false;
+    prefill_mb_rx_used_[0] = prefill_mb_rx_used_[1] = false;
 
     const int H_q       = GlimmerConfig::kNHead / tp_;
     const int H_kv      = GlimmerConfig::kNKVHead / tp_;
@@ -86,6 +98,15 @@ bool GlimmerEngine::init(const GlimmerModel* model, int max_seq, bool use_graphs
         Q4_CUDA_CHECK(cudaHostGetDevicePointer(&d_indep_flags_[0], h_indep_flags_, 0));
         Q4_CUDA_CHECK(cudaSetDevice(model->gpu[1].dev_id));
         Q4_CUDA_CHECK(cudaHostGetDevicePointer(&d_indep_flags_[1], h_indep_flags_, 0));
+        if (use_prefill_dma_) {
+            const size_t dma_bytes = size_t(kPrefillChunkMax) * size_t(GlimmerConfig::kEmbd / 16) * 18ULL;
+            Q4_CUDA_CHECK(cudaSetDevice(model->gpu[0].dev_id));
+            for (int sl = 0; sl < kPrefillDmaSlots; ++sl) {
+                for (int r = 0; r < 2; ++r) {
+                    Q4_CUDA_CHECK(cudaHostAlloc(&h_prefill_dma_[sl][r], dma_bytes, cudaHostAllocPortable));
+                }
+            }
+        }
     }
 
     for (int r = 0; r < tp_; ++r) {
@@ -123,22 +144,23 @@ bool GlimmerEngine::init(const GlimmerModel* model, int max_seq, bool use_graphs
         Q4_CUDA_CHECK(cudaHostAlloc(&s.h_batch_pkt, sizeof(GlimmerBatchPacket), cudaHostAllocDefault));
         Q4_CUDA_CHECK(cudaHostAlloc(&s.h_ragged_pkt, sizeof(GlimmerRaggedPacket), cudaHostAllocDefault));
 
-        // 4. Activation scratch (sized for kPrefillChunkMax = 512)
-        alloc_dev(&s.d_residual, size_t(kPrefillChunkMax) * GlimmerConfig::kEmbd);
-        alloc_dev(&s.d_h_f16,    size_t(kPrefillChunkMax) * GlimmerConfig::kEmbd);
-        alloc_dev(&s.d_delta,    size_t(kPrefillChunkMax) * GlimmerConfig::kEmbd);
-        alloc_dev(&s.d_qkv_gate, size_t(kPrefillChunkMax) * size_t(qkvg_dim));
-        alloc_dev(&s.d_q_buf,    size_t(kPrefillChunkMax) * size_t(Q_dim));
-        alloc_dev(&s.d_attn_f16, size_t(kPrefillChunkMax) * size_t(Q_dim));
+        // 4. Activation scratch (sized for kPrefillChunkMax = 512, or 1024 when TP=2 overlap is enabled)
+        const int prefill_cap = (use_prefill_dma_ && prefill_ar_overlap_) ? kPrefillMacroChunkMax : kPrefillChunkMax;
+        alloc_dev(&s.d_residual, size_t(prefill_cap) * GlimmerConfig::kEmbd);
+        alloc_dev(&s.d_h_f16,    size_t(prefill_cap) * GlimmerConfig::kEmbd);
+        alloc_dev(&s.d_delta,    size_t(prefill_cap) * GlimmerConfig::kEmbd);
+        alloc_dev(&s.d_qkv_gate, size_t(prefill_cap) * size_t(qkvg_dim));
+        alloc_dev(&s.d_q_buf,    size_t(prefill_cap) * size_t(Q_dim));
+        alloc_dev(&s.d_attn_f16, size_t(prefill_cap) * size_t(Q_dim));
         alloc_dev(&s.d_mlp_mid,  size_t(kPrefillChunkMax) * size_t(inter_loc));
         alloc_dev(&s.d_xpk,      size_t(std::max(GlimmerConfig::kEmbd, inter_loc) / 16) * 4ULL * 32ULL);
         alloc_dev(&s.d_xpk_mlp,  size_t(inter_loc / 16) * 4ULL * 32ULL);
         alloc_dev(&s.d_qpk,      size_t(GlimmerConfig::kEmbd / 64) * 4ULL * 32ULL);
         alloc_dev(&s.d_qpk_mlp,  size_t(inter_loc / 64) * 4ULL * 32ULL);
         const size_t max_k_act = size_t(std::max(GlimmerConfig::kEmbd, inter_loc));
-        alloc_dev(&s.d_act.q,     size_t(kPrefillChunkMax) * max_k_act);
-        alloc_dev(&s.d_act.sc,    size_t(kPrefillChunkMax) * (max_k_act / 64ULL));
-        alloc_dev(&s.d_act.bias8, size_t(kPrefillChunkMax) * (max_k_act / 64ULL));
+        alloc_dev(&s.d_act.q,     size_t(prefill_cap) * max_k_act);
+        alloc_dev(&s.d_act.sc,    size_t(prefill_cap) * (max_k_act / 64ULL));
+        alloc_dev(&s.d_act.bias8, size_t(prefill_cap) * (max_k_act / 64ULL));
         alloc_dev(&s.d_act.meta,  (max_k_act / 64ULL) * ActI8_G64::kMetaMaxT);
         alloc_dev(&s.d_act_mlp.q,     size_t(kPrefillChunkMax) * size_t(inter_loc));
         alloc_dev(&s.d_act_mlp.sc,    size_t(kPrefillChunkMax) * size_t(inter_loc / 64));
@@ -146,6 +168,35 @@ bool GlimmerEngine::init(const GlimmerModel* model, int max_seq, bool use_graphs
         alloc_dev(&s.d_act_mlp.meta,  size_t(inter_loc / 64) * ActI8_G64::kMetaMaxT);
         alloc_dev(&s.d_ar_arr,  size_t(q4::PhbAllReduce2::kSlots));
         alloc_dev(&s.d_ar_peer, size_t(q4::PhbAllReduce2::kSlots));
+
+        if (use_prefill_dma_) {
+            const size_t dma_bytes = size_t(prefill_cap) * size_t(GlimmerConfig::kEmbd / 16) * 18ULL;
+            alloc_dev(&s.d_batch_pkt_a, 1);
+            Q4_CUDA_CHECK(cudaHostAlloc(&s.h_batch_pkt_a, sizeof(GlimmerBatchPacket), cudaHostAllocDefault));
+            alloc_dev(&s.d_batch_pkt_b, 1);
+            Q4_CUDA_CHECK(cudaHostAlloc(&s.h_batch_pkt_b, sizeof(GlimmerBatchPacket), cudaHostAllocDefault));
+            alloc_dev(&s.d_dma_my,   dma_bytes);
+            alloc_dev(&s.d_dma_peer, dma_bytes);
+            int lo_prio = 0, hi_prio = 0;
+            Q4_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio));
+            Q4_CUDA_CHECK(cudaStreamCreateWithPriority(&s.ar_pack_s,   cudaStreamNonBlocking, hi_prio));
+            Q4_CUDA_CHECK(cudaStreamCreateWithPriority(&s.ar_tx_s,     cudaStreamNonBlocking, hi_prio));
+            Q4_CUDA_CHECK(cudaStreamCreateWithPriority(&s.ar_rx_s,     cudaStreamNonBlocking, hi_prio));
+            Q4_CUDA_CHECK(cudaStreamCreateWithPriority(&s.ar_unpack_s, cudaStreamNonBlocking, hi_prio));
+            Q4_CUDA_CHECK(cudaEventCreateWithFlags(&s.ev_ar_start, cudaEventDisableTiming));
+            for (int mb = 0; mb < 2; ++mb) {
+                Q4_CUDA_CHECK(cudaEventCreateWithFlags(&s.ev_ar_done[mb],    cudaEventDisableTiming));
+                Q4_CUDA_CHECK(cudaEventCreateWithFlags(&s.ev_ar_tx_done[mb], cudaEventDisableTiming));
+                for (int stg = 0; stg < kPrefillDmaMaxStages; ++stg) {
+                    Q4_CUDA_CHECK(cudaEventCreateWithFlags(&s.ev_ar_q[mb][stg],  cudaEventDisableTiming));
+                    Q4_CUDA_CHECK(cudaEventCreateWithFlags(&s.ev_ar_tx[mb][stg], cudaEventDisableTiming));
+                    Q4_CUDA_CHECK(cudaEventCreateWithFlags(&s.ev_ar_rx[mb][stg], cudaEventDisableTiming));
+                }
+            }
+            for (int sl = 0; sl < kPrefillDmaSlots; ++sl) {
+                Q4_CUDA_CHECK(cudaEventCreateWithFlags(&s.ev_dma_slot_rx_done[sl], cudaEventDisableTiming));
+            }
+        }
 
         // 4b. Device pointer tables + packet for in-place speculative tree KV compaction
         alloc_dev(&s.d_local_k_ptrs,   GlimmerConfig::kLocalLayers);
@@ -164,7 +215,7 @@ bool GlimmerEngine::init(const GlimmerModel* model, int max_seq, bool use_graphs
         Q4_CUDA_CHECK(cudaHostAlloc(&s.h_compact_pkt, sizeof(GlimmerCompactPacket), cudaHostAllocDefault));
 
         constexpr int verify_rows = kMaxVerifyT * kAttnMaxSplitK;
-        constexpr int prefill_rows = kPrefillChunkMax * kPrefillSplits;
+        const int prefill_rows = prefill_cap * kPrefillSplits;
         const size_t split_count = size_t(H_q) * std::max(verify_rows, prefill_rows);
         alloc_dev(&s.d_split_o, split_count * GlimmerConfig::kHeadDim);
         alloc_dev(&s.d_split_m, split_count);
@@ -203,9 +254,9 @@ bool GlimmerEngine::init(const GlimmerModel* model, int max_seq, bool use_graphs
         Q4_CUDA_CHECK(cudaHostAlloc(&s.h_vs_top_i,    size_t(kMaxVerifyT) * kVocabFinalTopK * sizeof(int32_t), cudaHostAllocDefault));
 
         Q4_CUDA_CHECK(cudaHostAlloc(&s.h_emb_stage,
-            size_t(kPrefillChunkMax) * GlimmerConfig::kEmbd * sizeof(float), cudaHostAllocDefault));
+            size_t(prefill_cap) * GlimmerConfig::kEmbd * sizeof(float), cudaHostAllocDefault));
 
-        alloc_dev(&s.d_taps, size_t(kPrefillChunkMax) * GlimmerConfig::kDf2NumTaps * GlimmerConfig::kEmbd);
+        alloc_dev(&s.d_taps, size_t(prefill_cap) * GlimmerConfig::kDf2NumTaps * GlimmerConfig::kEmbd);
 
         size_t free_b = 0, tot_b = 0;
         Q4_CUDA_CHECK(cudaMemGetInfo(&free_b, &tot_b));
@@ -246,6 +297,10 @@ void GlimmerEngine::destroy() {
         if (!s.stream) continue;
         cudaSetDevice(s.dev_id);
         cudaStreamSynchronize(s.stream);
+        if (s.ar_pack_s)   cudaStreamSynchronize(s.ar_pack_s);
+        if (s.ar_tx_s)     cudaStreamSynchronize(s.ar_tx_s);
+        if (s.ar_rx_s)     cudaStreamSynchronize(s.ar_rx_s);
+        if (s.ar_unpack_s) cudaStreamSynchronize(s.ar_unpack_s);
         if (s.graph_t1) { cudaGraphExecDestroy(s.graph_t1); s.graph_t1 = nullptr; }
         for (int t = 0; t <= kMaxVerifyT; ++t) {
             if (s.graph_verify_greedy[t]) { cudaGraphExecDestroy(s.graph_verify_greedy[t]); s.graph_verify_greedy[t] = nullptr; }
@@ -276,6 +331,23 @@ void GlimmerEngine::destroy() {
         cf(s.d_act.q); cf(s.d_act.sc); cf(s.d_act.bias8); cf(s.d_act.meta);
         cf(s.d_act_mlp.q); cf(s.d_act_mlp.sc); cf(s.d_act_mlp.bias8); cf(s.d_act_mlp.meta);
         cf(s.d_ar_arr); cf(s.d_ar_peer);
+        cf(s.d_batch_pkt_a); ch(s.h_batch_pkt_a);
+        cf(s.d_batch_pkt_b); ch(s.h_batch_pkt_b);
+        cf(s.d_dma_my); cf(s.d_dma_peer);
+        auto de = [](cudaEvent_t& e) { if (e) { cudaEventDestroy(e); e = nullptr; } };
+        auto ds = [](cudaStream_t& st) { if (st) { cudaStreamDestroy(st); st = nullptr; } };
+        de(s.ev_ar_start);
+        for (int mb = 0; mb < 2; ++mb) {
+            de(s.ev_ar_done[mb]);
+            de(s.ev_ar_tx_done[mb]);
+            for (int stg = 0; stg < kPrefillDmaMaxStages; ++stg) {
+                de(s.ev_ar_q[mb][stg]);
+                de(s.ev_ar_tx[mb][stg]);
+                de(s.ev_ar_rx[mb][stg]);
+            }
+        }
+        for (int sl = 0; sl < kPrefillDmaSlots; ++sl) de(s.ev_dma_slot_rx_done[sl]);
+        ds(s.ar_pack_s); ds(s.ar_tx_s); ds(s.ar_rx_s); ds(s.ar_unpack_s);
         cf(s.d_local_k_ptrs); cf(s.d_local_v_ptrs);
         cf(s.d_glob_k_qs_ptrs); cf(s.d_glob_k_d_ptrs); cf(s.d_glob_v_qs_ptrs); cf(s.d_glob_v_d_ptrs);
         cf(s.d_compact_pkt); ch(s.h_compact_pkt);
@@ -297,6 +369,17 @@ void GlimmerEngine::destroy() {
         delete df2_;
         df2_ = nullptr;
     }
+    for (int sl = 0; sl < kPrefillDmaSlots; ++sl) {
+        for (int r = 0; r < 2; ++r) {
+            if (h_prefill_dma_[sl][r]) {
+                cudaFreeHost(h_prefill_dma_[sl][r]);
+                h_prefill_dma_[sl][r] = nullptr;
+            }
+        }
+        prefill_dma_slot_used_[sl] = false;
+    }
+    prefill_mb_tx_used_[0] = prefill_mb_tx_used_[1] = false;
+    prefill_mb_rx_used_[0] = prefill_mb_rx_used_[1] = false;
     if (h_indep_flags_) {
         cudaFreeHost(h_indep_flags_);
         h_indep_flags_ = nullptr;
@@ -649,11 +732,12 @@ void GlimmerEngine::enqueue_ar_and_prn(
         return;
     }
     if (tp_ == 2) {
-        const int cnt = T * GlimmerConfig::kEmbd;
-        if (ar_mode_ == 2) {
+        const int cnt  = T * GlimmerConfig::kEmbd;
+        const int mode = is_prefill ? prefill_ar_mode_ : ar_mode_;
+        if (mode == 2) {
             k_glimmer_phb_allreduce_f32_via_fp16<<<1, 512, 0, st>>>(
                 s.d_delta, ar_.d_buf[r], ar_.d_flags[r], ar_.d_step[r], r, cnt);
-        } else if (ar_mode_ == 1) {
+        } else if (mode == 1) {
             if (d_indep_flags_[r]) {
                 k_glimmer_phb_allreduce_indep_q8<8><<<8, 256, 0, st>>>(
                     s.d_delta, ar_.d_buf[r], d_indep_flags_[r], ar_.d_step[r], s.d_ar_arr, r, cnt);
@@ -661,10 +745,10 @@ void GlimmerEngine::enqueue_ar_and_prn(
                 k_glimmer_phb_allreduce_mcta_q8<<<4, 256, 0, st>>>(
                     s.d_delta, ar_.d_buf[r], ar_.d_flags[r], ar_.d_step[r], s.d_ar_arr, s.d_ar_peer, r, cnt);
             }
-        } else if (ar_mode_ == 4 || ar_mode_ == 5) {
+        } else if (mode == 4 || mode == 5) {
             k_glimmer_phb_allreduce_mcta_q6<<<4, 256, 0, st>>>(
                 s.d_delta, ar_.d_buf[r], ar_.d_flags[r], ar_.d_step[r], s.d_ar_arr, s.d_ar_peer, r, cnt);
-        } else if (ar_mode_ == 3) {
+        } else if (mode == 3) {
             k_glimmer_phb_allreduce_mcta_q5<<<4, 256, 0, st>>>(
                 s.d_delta, ar_.d_buf[r], ar_.d_flags[r], ar_.d_step[r], s.d_ar_arr, s.d_ar_peer, r, cnt);
         } else {
@@ -833,7 +917,8 @@ void GlimmerEngine::enqueue_layers_t1(int r, bool record_taps) {
 }
 
 template <int TP, bool IS_LOCAL>
-static void prefill_attn(GlimmerRankState& s, int layer_idx, int T, int pos_base, int slot_id, bool tc) {
+static void prefill_attn(GlimmerRankState& s, int layer_idx, int T, int pos_base, int slot_id, bool tc,
+                         const GlimmerBatchPacket* d_pkt = nullptr) {
     constexpr int H_kv = GlimmerConfig::kNKVHead / TP;
     constexpr int H_q = GlimmerConfig::kNHead / TP;
     const auto lk = IS_LOCAL ? s.d_local_k[layer_idx] : nullptr;
@@ -853,9 +938,391 @@ static void prefill_attn(GlimmerRankState& s, int layer_idx, int T, int pos_base
     const dim3 grid(H_kv, kPrefillSplits, (T + warps - 1) / warps);
     k_glimmer_attn_tc_splitk<TP, IS_LOCAL, warps, GlimmerBatchPacket><<<grid, warps * 32, 0, s.stream>>>(
         s.d_q_buf, lk, lv, gkq, gkd, gvq, gvd, ptbl,
-        s.d_batch_pkt, s.d_split_o, s.d_split_m, s.d_split_l, kPrefillSplits);
+        d_pkt ? d_pkt : s.d_batch_pkt, s.d_split_o, s.d_split_m, s.d_split_l, kPrefillSplits);
     k_glimmer_attn_merge_gate_f16<TP><<<dim3(H_q, T), 128, 0, s.stream>>>(
         s.d_split_o, s.d_split_m, s.d_split_l, s.d_qkv_gate, s.d_attn_f16, kPrefillSplits);
+}
+
+void GlimmerEngine::enqueue_prefill_dma_ar(int mb, int tok_off, int T, int dev_tok_off, bool overlapped, int stages_override) {
+    const int sl   = int((prefill_dma_step_++) % uint64_t(kPrefillDmaSlots));
+    const int mode = prefill_ar_mode_;
+    const int S    = (stages_override > 0)
+        ? std::min(stages_override, kPrefillDmaMaxStages)
+        : prefill_dma_stages(T, mode, prefill_ar_pipe_ || prefill_ar_overlap_);
+    const int max_blocks = overlapped ? 12 : 64;
+    const int cnt  = T * GlimmerConfig::kEmbd;
+    const size_t buf_off_f = size_t(tok_off) * GlimmerConfig::kEmbd;
+    const size_t bytes_per_tok = (mode == 1)
+        ? (size_t(GlimmerConfig::kEmbd / 16) * 18ULL)
+        : (mode == 4)
+            ? (size_t(GlimmerConfig::kEmbd / 64) * 52ULL)
+            : (size_t(GlimmerConfig::kEmbd / 16) * 14ULL);
+    const size_t dev_base = size_t(dev_tok_off) * bytes_per_tok;
+
+    for (int r = 0; r < 2; ++r) {
+        GlimmerRankState& s = st_[r];
+        Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
+        Q4_CUDA_CHECK(cudaEventRecord(s.ev_ar_start, s.stream));
+        Q4_CUDA_CHECK(cudaStreamWaitEvent(s.ar_pack_s, s.ev_ar_start, 0));
+        if (prefill_mb_tx_used_[mb]) {
+            Q4_CUDA_CHECK(cudaStreamWaitEvent(s.ar_pack_s, s.ev_ar_tx_done[mb], 0));
+        }
+        if (prefill_dma_slot_used_[sl]) {
+            Q4_CUDA_CHECK(cudaStreamWaitEvent(s.ar_tx_s, st_[1 - r].ev_dma_slot_rx_done[sl], 0));
+        }
+        if (prefill_mb_rx_used_[mb]) {
+            Q4_CUDA_CHECK(cudaStreamWaitEvent(s.ar_rx_s, s.ev_ar_done[mb], 0));
+        }
+    }
+
+    for (int stg = 0; stg < S; ++stg) {
+        int g_lo = 0, n_g = 0;
+        size_t off = 0, bytes = 0;
+        if (mode == 1) {
+            const int total_g8 = (cnt >> 4) >> 3;
+            g_lo  = ((stg * total_g8) / S) << 3;
+            n_g   = (((stg + 1) * total_g8) / S << 3) - g_lo;
+            off   = size_t(g_lo) * 18ULL;
+            bytes = size_t(n_g)  * 18ULL;
+        } else if (mode == 4) {
+            const int total_g4 = (cnt >> 6) >> 2;
+            g_lo  = ((stg * total_g4) / S) << 2;
+            n_g   = (((stg + 1) * total_g4) / S << 2) - g_lo;
+            off   = size_t(g_lo) * 52ULL;
+            bytes = size_t(n_g)  * 52ULL;
+        } else {
+            const int total_g8 = (cnt >> 4) >> 3;
+            g_lo  = ((stg * total_g8) / S) << 3;
+            n_g   = (((stg + 1) * total_g8) / S << 3) - g_lo;
+            off   = size_t(g_lo) * 14ULL;
+            bytes = size_t(n_g)  * 14ULL;
+        }
+        if (n_g <= 0) continue;
+        const int blocks = std::min(max_blocks, (n_g + 255) / 256);
+
+        for (int r = 0; r < 2; ++r) {
+            GlimmerRankState& s = st_[r];
+            Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
+            float* buf_ptr = s.d_delta + buf_off_f;
+            uint8_t* d_tx  = s.d_dma_my + dev_base + off;
+            if (mode == 1)      k_glimmer_q8_pack_stage<<<blocks, 256, 0, s.ar_pack_s>>>(buf_ptr, d_tx, g_lo, n_g);
+            else if (mode == 4) k_glimmer_q6_g32_pack_stage<<<blocks, 256, 0, s.ar_pack_s>>>(buf_ptr, d_tx, g_lo, n_g);
+            else                k_glimmer_q6_g16_pack_stage<<<blocks, 256, 0, s.ar_pack_s>>>(buf_ptr, d_tx, g_lo, n_g);
+            Q4_CUDA_CHECK(cudaEventRecord(s.ev_ar_q[mb][stg], s.ar_pack_s));
+            Q4_CUDA_CHECK(cudaStreamWaitEvent(s.ar_tx_s, s.ev_ar_q[mb][stg], 0));
+            Q4_CUDA_CHECK(cudaMemcpyAsync(h_prefill_dma_[sl][r] + off, d_tx, bytes, cudaMemcpyDeviceToHost, s.ar_tx_s));
+            Q4_CUDA_CHECK(cudaEventRecord(s.ev_ar_tx[mb][stg], s.ar_tx_s));
+        }
+
+        for (int r = 0; r < 2; ++r) {
+            const int peer = 1 - r;
+            GlimmerRankState& s = st_[r];
+            Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
+            float* buf_ptr = s.d_delta + buf_off_f;
+            uint8_t* d_rx  = s.d_dma_peer + dev_base + off;
+            Q4_CUDA_CHECK(cudaStreamWaitEvent(s.ar_rx_s, st_[peer].ev_ar_tx[mb][stg], 0));
+            Q4_CUDA_CHECK(cudaMemcpyAsync(d_rx, h_prefill_dma_[sl][peer] + off, bytes, cudaMemcpyHostToDevice, s.ar_rx_s));
+            Q4_CUDA_CHECK(cudaEventRecord(s.ev_ar_rx[mb][stg], s.ar_rx_s));
+            Q4_CUDA_CHECK(cudaStreamWaitEvent(s.ar_unpack_s, s.ev_ar_rx[mb][stg], 0));
+            Q4_CUDA_CHECK(cudaStreamWaitEvent(s.ar_unpack_s, s.ev_ar_q[mb][stg], 0));
+            if (mode == 1)      k_glimmer_q8_unpack_add_stage<<<blocks, 256, 0, s.ar_unpack_s>>>(buf_ptr, d_rx, g_lo, n_g);
+            else if (mode == 4) k_glimmer_q6_g32_unpack_add_stage<<<blocks, 256, 0, s.ar_unpack_s>>>(buf_ptr, d_rx, g_lo, n_g);
+            else                k_glimmer_q6_g16_unpack_add_stage<<<blocks, 256, 0, s.ar_unpack_s>>>(buf_ptr, d_rx, g_lo, n_g);
+        }
+    }
+
+    for (int r = 0; r < 2; ++r) {
+        GlimmerRankState& s = st_[r];
+        Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
+        Q4_CUDA_CHECK(cudaEventRecord(s.ev_ar_tx_done[mb], s.ar_tx_s));
+        Q4_CUDA_CHECK(cudaEventRecord(s.ev_dma_slot_rx_done[sl], s.ar_rx_s));
+        Q4_CUDA_CHECK(cudaEventRecord(s.ev_ar_done[mb], s.ar_unpack_s));
+    }
+    prefill_dma_slot_used_[sl] = true;
+    prefill_mb_tx_used_[mb]    = true;
+    prefill_mb_rx_used_[mb]    = true;
+}
+
+void GlimmerEngine::enqueue_prefill_tp2(int chunk, bool record_taps, int pos_base, int slot_id) {
+    constexpr int H        = GlimmerConfig::kEmbd;
+    constexpr int NG64     = H / 64;
+    constexpr int H_q      = GlimmerConfig::kNHead / 2;
+    constexpr int H_kv     = GlimmerConfig::kNKVHead / 2;
+    constexpr int Q_dim    = H_q * GlimmerConfig::kHeadDim;
+    constexpr int KV_dim   = H_kv * GlimmerConfig::kHeadDim;
+    constexpr int qkvg_dim = 2 * Q_dim + 2 * KV_dim;
+
+    const bool nv_qkv  = model_->use_nvfp4(kNvQkvGate);
+    const bool nv_o    = model_->use_nvfp4(kNvOProj);
+    const bool nv_gu   = model_->use_nvfp4(kNvMlpGU);
+    const bool nv_down = model_->use_nvfp4(kNvMlpDown);
+    const bool nv_lm   = model_->use_nvfp4(kNvLmHead);
+
+    int t_a = chunk, t_b = 0;
+    const bool split = prefill_ar_overlap_ && plan_prefill_microbatches(chunk, t_a, t_b);
+
+    auto make_act_view = [&](const GlimmerRankState& s, int tok_off) -> ActI8_G64 {
+        if (!split) return s.d_act;
+        return ActI8_G64{
+            s.d_act.q     + size_t(tok_off) * H,
+            s.d_act.sc    + size_t(tok_off) * NG64,
+            s.d_act.bias8 + size_t(tok_off) * NG64,
+            nullptr
+        };
+    };
+
+    auto run_input_norm = [&](int mb, int tok_off, int T_mb) {
+        (void)mb;
+        for (int r = 0; r < 2; ++r) {
+            const GlimmerRankGPU& gm = model_->gpu[r];
+            GlimmerRankState& s      = st_[r];
+            Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
+            const float* res_mb = s.d_residual + size_t(tok_off) * H;
+            if (nv_qkv) {
+                k_glimmer_rmsnorm_f32_to_f16<<<T_mb, 256, 0, s.stream>>>(
+                    res_mb, gm.layers[0].input_ln, s.d_h_f16 + size_t(tok_off) * H, GlimmerConfig::kRmsEps);
+            } else {
+                k_glimmer_rmsnorm_f32_to_i8_g64<<<T_mb, 256, 0, s.stream>>>(
+                    res_mb, gm.layers[0].input_ln, make_act_view(s, tok_off), GlimmerConfig::kRmsEps);
+            }
+        }
+    };
+
+    auto wait_ar_and_prn = [&](int mb, int tok_off, int T_mb, int il, bool is_ffn) {
+        for (int r = 0; r < 2; ++r) {
+            const GlimmerRankGPU& gm = model_->gpu[r];
+            const GlimmerLayerWeightsGPU& lw = gm.layers[il];
+            GlimmerRankState& s      = st_[r];
+            Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
+            Q4_CUDA_CHECK(cudaStreamWaitEvent(s.stream, s.ev_ar_done[mb], 0));
+
+            const float* post_w = is_ffn ? lw.post_ffn_ln : lw.post_attn_ln;
+            const float* next_w = is_ffn
+                ? ((il + 1 < GlimmerConfig::kLayers) ? gm.layers[il + 1].input_ln : gm.final_norm)
+                : lw.pre_ffn_ln;
+            const bool out_f16  = is_ffn
+                ? ((il + 1 < GlimmerConfig::kLayers) ? nv_qkv : nv_lm)
+                : nv_gu;
+            const int tap_idx   = (is_ffn && record_taps) ? tap_slot_for_layer(il) : -1;
+            float* tap_ptr      = (tap_idx >= 0)
+                ? (s.d_taps + size_t(tok_off) * GlimmerConfig::kDf2NumTaps * H)
+                : nullptr;
+            const int tap_off   = (tap_idx >= 0) ? (tap_idx * H) : 0;
+
+            float* res_mb = s.d_residual + size_t(tok_off) * H;
+            const float* del_mb = s.d_delta + size_t(tok_off) * H;
+            if (out_f16) {
+                k_glimmer_post_res_prenorm<<<T_mb, 256, 0, s.stream>>>(
+                    res_mb, del_mb, post_w, next_w, s.d_h_f16 + size_t(tok_off) * H,
+                    tap_ptr, GlimmerConfig::kDf2NumTaps * H, tap_off);
+            } else {
+                k_glimmer_post_res_prenorm_i8_g64<<<T_mb, 256, 0, s.stream>>>(
+                    res_mb, del_mb, post_w, next_w, make_act_view(s, tok_off),
+                    tap_ptr, GlimmerConfig::kDf2NumTaps * H, tap_off);
+            }
+        }
+    };
+
+    auto run_attn_oproj = [&](int mb, int tok_off, int T_mb, int il) {
+        const bool is_glob = GlimmerConfig::is_global(il);
+        const int  li      = GlimmerConfig::local_idx(il);
+        const int  gi      = GlimmerConfig::global_idx(il);
+        const int  pos_mb  = pos_base + tok_off;
+        for (int r = 0; r < 2; ++r) {
+            const GlimmerRankGPU& gm = model_->gpu[r];
+            const GlimmerLayerWeightsGPU& lw = gm.layers[il];
+            GlimmerRankState& s      = st_[r];
+            cudaStream_t st          = s.stream;
+            Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
+
+            const GlimmerBatchPacket* d_pkt = !split ? s.d_batch_pkt : ((mb == 0) ? s.d_batch_pkt_a : s.d_batch_pkt_b);
+            if (nv_qkv) {
+                launch_gemm_nvfp4_mma<0>(lw.qkv_gate_nv, s.d_h_f16 + size_t(tok_off) * H, s.d_qkv_gate, T_mb, st);
+            } else {
+                launch_gemm_u4s8_mma<0>(lw.qkv_gate, make_act_view(s, tok_off), s.d_qkv_gate, T_mb, st);
+            }
+
+            ActI8_G64 o_act = split ? ActI8_G64{s.d_act_mlp.q, s.d_act_mlp.sc, s.d_act_mlp.bias8, nullptr} : s.d_act;
+            if (!is_glob) {
+                k_glimmer_qk_prep_store<2, true, GlimmerBatchPacket><<<dim3(H_q + H_kv, T_mb), 128, 0, st>>>(
+                    s.d_qkv_gate, s.d_q_buf, s.d_local_k[li], s.d_local_v[li],
+                    nullptr, nullptr, nullptr, nullptr, nullptr, d_pkt);
+                prefill_attn<2, true>(s, li, T_mb, pos_mb, slot_id, tc_local_prefill_, d_pkt);
+            } else {
+                k_glimmer_qk_prep_store<2, false, GlimmerBatchPacket><<<dim3(H_q + H_kv, T_mb), 128, 0, st>>>(
+                    s.d_qkv_gate, s.d_q_buf, nullptr, nullptr,
+                    s.d_glob_k_qs[gi], s.d_glob_k_d[gi], s.d_glob_v_qs[gi], s.d_glob_v_d[gi],
+                    s.d_page_tbl, d_pkt);
+                prefill_attn<2, false>(s, gi, T_mb, pos_mb, slot_id, tc_prefill_, d_pkt);
+            }
+            if (!nv_o) quantize_f16_to_i8_g64(s.d_attn_f16, o_act, T_mb, lw.o_proj.cols, st);
+
+            float* del_mb = s.d_delta + size_t(tok_off) * H;
+            if (nv_o) launch_gemm_nvfp4_mma<0>(lw.o_proj_nv, s.d_attn_f16, del_mb, T_mb, st);
+            else      launch_gemm_u4s8_mma<0>(lw.o_proj, o_act, del_mb, T_mb, st);
+        }
+    };
+
+    // For global layers in split mode: compute QKV+QK-prep per microbatch (so A overlaps
+    // with prev layer's MLP B AllReduce!), run Global Attention ONCE over the full chunk
+    // (avoiding 2x long-context KV cache reads!), then split O_proj + MLP back into A/B.
+    auto run_glob_qkv_prep = [&](int mb, int tok_off, int T_mb, int il) {
+        const int gi = GlimmerConfig::global_idx(il);
+        for (int r = 0; r < 2; ++r) {
+            const GlimmerRankGPU& gm = model_->gpu[r];
+            const GlimmerLayerWeightsGPU& lw = gm.layers[il];
+            GlimmerRankState& s      = st_[r];
+            cudaStream_t st          = s.stream;
+            Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
+
+            float* qkv_mb = s.d_qkv_gate + size_t(tok_off) * qkvg_dim;
+            float* q_mb   = s.d_q_buf    + size_t(tok_off) * Q_dim;
+            const GlimmerBatchPacket* d_pkt = (mb == 0) ? s.d_batch_pkt_a : s.d_batch_pkt_b;
+            if (nv_qkv) {
+                launch_gemm_nvfp4_mma<0>(lw.qkv_gate_nv, s.d_h_f16 + size_t(tok_off) * H, qkv_mb, T_mb, st);
+            } else {
+                launch_gemm_u4s8_mma<0>(lw.qkv_gate, make_act_view(s, tok_off), qkv_mb, T_mb, st);
+            }
+            k_glimmer_qk_prep_store<2, false, GlimmerBatchPacket><<<dim3(H_q + H_kv, T_mb), 128, 0, st>>>(
+                qkv_mb, q_mb, nullptr, nullptr,
+                s.d_glob_k_qs[gi], s.d_glob_k_d[gi], s.d_glob_v_qs[gi], s.d_glob_v_d[gi],
+                s.d_page_tbl, d_pkt);
+        }
+    };
+
+    auto run_glob_attn_full = [&](int il) {
+        const int gi = GlimmerConfig::global_idx(il);
+        for (int r = 0; r < 2; ++r) {
+            GlimmerRankState& s = st_[r];
+            Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
+            prefill_attn<2, false>(s, gi, chunk, pos_base, slot_id, tc_prefill_, s.d_batch_pkt);
+        }
+    };
+
+    auto run_oproj_slice = [&](int tok_off, int T_mb, int il) {
+        for (int r = 0; r < 2; ++r) {
+            const GlimmerRankGPU& gm = model_->gpu[r];
+            const GlimmerLayerWeightsGPU& lw = gm.layers[il];
+            GlimmerRankState& s      = st_[r];
+            cudaStream_t st          = s.stream;
+            Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
+
+            const half* attn_mb = s.d_attn_f16 + size_t(tok_off) * Q_dim;
+            float* del_mb       = s.d_delta + size_t(tok_off) * H;
+            if (nv_o) {
+                launch_gemm_nvfp4_mma<0>(lw.o_proj_nv, attn_mb, del_mb, T_mb, st);
+            } else {
+                ActI8_G64 o_act{s.d_act_mlp.q, s.d_act_mlp.sc, s.d_act_mlp.bias8, nullptr};
+                quantize_f16_to_i8_g64(attn_mb, o_act, T_mb, lw.o_proj.cols, st);
+                launch_gemm_u4s8_mma<0>(lw.o_proj, o_act, del_mb, T_mb, st);
+            }
+        }
+    };
+
+    auto run_mlp = [&](int mb, int tok_off, int T_mb, int il) {
+        (void)mb;
+        for (int r = 0; r < 2; ++r) {
+            const GlimmerRankGPU& gm = model_->gpu[r];
+            const GlimmerLayerWeightsGPU& lw = gm.layers[il];
+            GlimmerRankState& s      = st_[r];
+            cudaStream_t st          = s.stream;
+            Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
+
+            float* del_mb = s.d_delta + size_t(tok_off) * H;
+            ActI8_G64 x_act = make_act_view(s, tok_off);
+            if (lw.mlp_u3) {
+                const dim3 grid_gu((lw.mlp_gate_u3.rows + 31) / 32, (T_mb + 63) / 64);
+                k_mlp_gate_up_silu_u3s8_mma_prefill<<<grid_gu, 128, 0, st>>>(lw.mlp_gate_u3, lw.mlp_up_u3, x_act, s.d_mlp_mid, T_mb);
+                quantize_f16_to_i8_g64(s.d_mlp_mid, s.d_act_mlp, T_mb, lw.mlp_down_u3.cols, st);
+                const dim3 grid_dn((lw.mlp_down_u3.rows + 63) / 64, (T_mb + 63) / 64);
+                k_gemm_u3s8_mma_prefill<0><<<grid_dn, 128, 0, st>>>(lw.mlp_down_u3, s.d_act_mlp, del_mb, T_mb);
+            } else {
+                if (nv_gu) {
+                    launch_mlp_gate_up_silu_nvfp4_mma(lw.mlp_gate_nv, lw.mlp_up_nv, s.d_h_f16 + size_t(tok_off) * H, s.d_mlp_mid, T_mb, st);
+                } else {
+                    launch_mlp_gate_up_silu_u4s8_mma(lw.mlp_gate, lw.mlp_up, x_act, s.d_mlp_mid, T_mb, st);
+                }
+                if (nv_down) {
+                    launch_gemm_nvfp4_mma<0>(lw.mlp_down_nv, s.d_mlp_mid, del_mb, T_mb, st);
+                } else {
+                    quantize_f16_to_i8_g64(s.d_mlp_mid, s.d_act_mlp, T_mb, lw.mlp_down.cols, st);
+                    launch_gemm_u4s8_mma<0>(lw.mlp_down, s.d_act_mlp, del_mb, T_mb, st);
+                }
+            }
+        }
+    };
+
+    if (!split) {
+        run_input_norm(0, 0, chunk);
+        for (int il = 0; il < GlimmerConfig::kLayers; ++il) {
+            run_attn_oproj(0, 0, chunk, il);
+            enqueue_prefill_dma_ar(0, 0, chunk, 0, /*overlapped=*/false);
+            wait_ar_and_prn(0, 0, chunk, il, /*is_ffn=*/false);
+
+            run_mlp(0, 0, chunk, il);
+            enqueue_prefill_dma_ar(0, 0, chunk, 0, /*overlapped=*/false);
+            wait_ar_and_prn(0, 0, chunk, il, /*is_ffn=*/true);
+        }
+    } else {
+        // Causal Microbatch Ping-Pong with unsplit Global Attention:
+        //   - Local layers (39/52): overlap AR(A) || Attn(B), AR(B) || MLP(A), AR(A) || MLP(B), AR(B) || next Attn(A).
+        //   - Global layers (13/52): keep single full-chunk Global Attention pass (avoids 2x long-ctx KV reads),
+        //     then overlap O_proj(B) with AR(O A), MLP(A) with AR(O B), MLP(B) with AR(MLP A).
+        const int s_tight = (t_a >= 384) ? ((prefill_ar_mode_ == 1) ? 8 : 6) : 4;
+        const int s_wide  = (t_a >= 384) ? 4 : 2;
+        for (int il = 0; il < GlimmerConfig::kLayers; ++il) {
+            const bool is_glob = GlimmerConfig::is_global(il);
+            if (!is_glob) {
+                if (il == 0) run_input_norm(0, 0, t_a);
+                else         wait_ar_and_prn(0, 0, t_a, il - 1, /*is_ffn=*/true);
+                run_attn_oproj(0, 0, t_a, il);
+                enqueue_prefill_dma_ar(0, 0, t_a, 0, /*overlapped=*/true, s_tight);
+
+                if (il == 0) run_input_norm(1, t_a, t_b);
+                else         wait_ar_and_prn(1, t_a, t_b, il - 1, /*is_ffn=*/true);
+                run_attn_oproj(1, t_a, t_b, il);
+                enqueue_prefill_dma_ar(1, t_a, t_b, t_a, /*overlapped=*/true, s_wide);
+            } else {
+                // Global layer: QKV+prep A overlaps prev layer's MLP B AR; full-chunk Global Attn reads KV ONCE!
+                if (il == 0) run_input_norm(0, 0, t_a);
+                else         wait_ar_and_prn(0, 0, t_a, il - 1, /*is_ffn=*/true);
+                run_glob_qkv_prep(0, 0, t_a, il);
+
+                if (il == 0) run_input_norm(1, t_a, t_b);
+                else         wait_ar_and_prn(1, t_a, t_b, il - 1, /*is_ffn=*/true);
+                run_glob_qkv_prep(1, t_a, t_b, il);
+
+                run_glob_attn_full(il);
+
+                run_oproj_slice(0, t_a, il);
+                enqueue_prefill_dma_ar(0, 0, t_a, 0, /*overlapped=*/true, s_tight);
+
+                run_oproj_slice(t_a, t_b, il);
+                enqueue_prefill_dma_ar(1, t_a, t_b, t_a, /*overlapped=*/true, s_wide);
+            }
+
+            // MLP A (overlaps with Attn B AllReduce!)
+            wait_ar_and_prn(0, 0, t_a, il, /*is_ffn=*/false);
+            run_mlp(0, 0, t_a, il);
+            enqueue_prefill_dma_ar(0, 0, t_a, 0, /*overlapped=*/true, s_wide);
+
+            // MLP B (overlaps with MLP A AllReduce!)
+            wait_ar_and_prn(1, t_a, t_b, il, /*is_ffn=*/false);
+            run_mlp(1, t_a, t_b, il);
+            enqueue_prefill_dma_ar(1, t_a, t_b, t_a, /*overlapped=*/true, s_tight);
+        }
+        // Final layer epilogue
+        wait_ar_and_prn(0, 0, t_a, GlimmerConfig::kLayers - 1, /*is_ffn=*/true);
+        wait_ar_and_prn(1, t_a, t_b, GlimmerConfig::kLayers - 1, /*is_ffn=*/true);
+    }
+
+    // Ensure synchronizing comp_stream also guarantees all DMA TX streams have drained
+    for (int r = 0; r < 2; ++r) {
+        GlimmerRankState& s = st_[r];
+        Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
+        if (prefill_mb_tx_used_[0]) Q4_CUDA_CHECK(cudaStreamWaitEvent(s.stream, s.ev_ar_tx_done[0], 0));
+        if (split && prefill_mb_tx_used_[1]) Q4_CUDA_CHECK(cudaStreamWaitEvent(s.stream, s.ev_ar_tx_done[1], 0));
+    }
 }
 
 // =============================================================================
@@ -1577,14 +2044,25 @@ GlimmerStepResult GlimmerEngine::prefill_slot(
     const int final_pos = sl.pos + (n - off);
     const bool has_df2_slot = sl.df2_valid;
 
+    const bool allow_macro = use_prefill_dma_ && prefill_ar_overlap_;
     int img_cursor = 0;
     std::vector<int> chunk_img_idx;
     while (off < n) {
-        int chunk = std::min(kPrefillChunkMax, n - off);
-        if (sys_checkpoint > off && off + chunk > sys_checkpoint) {
-            chunk = sys_checkpoint - off;
-        }
         const int pos_base = sl.pos;
+        int chunk = (allow_macro && (n - off) >= kPrefillMacroChunkMax)
+            ? kPrefillMacroChunkMax
+            : std::min(kPrefillChunkMax, n - off);
+        if (sys_checkpoint > pos_base && pos_base + chunk > sys_checkpoint) {
+            chunk = std::min(kPrefillChunkMax, sys_checkpoint - pos_base);
+        }
+        if (turn_checkpoint > pos_base && pos_base + chunk > turn_checkpoint) {
+            chunk = std::min(kPrefillChunkMax, turn_checkpoint - pos_base);
+        }
+        if (df2_prefill_skip_ && has_df2_slot && chunk > kPrefillChunkMax &&
+            !prefill_needs_taps(pos_base, kPrefillChunkMax, final_pos, sys_checkpoint, turn_checkpoint) &&
+            prefill_needs_taps(pos_base, chunk, final_pos, sys_checkpoint, turn_checkpoint)) {
+            chunk = kPrefillChunkMax;
+        }
         const bool is_last_chunk = (off + chunk == n);
         const bool record_df2_taps = !df2_prefill_skip_ ||
             (has_df2_slot && prefill_needs_taps(pos_base, chunk, final_pos, sys_checkpoint, turn_checkpoint));
@@ -1622,6 +2100,8 @@ GlimmerStepResult GlimmerEngine::prefill_slot(
             lookup_range(0, chunk);
         }
 
+        int mb_a = chunk, mb_b = 0;
+        const bool use_dma_split = use_prefill_dma_ && prefill_ar_overlap_ && plan_prefill_microbatches(chunk, mb_a, mb_b);
         for (int r = 0; r < tp_; ++r) {
             GlimmerRankState& s = st_[r];
             Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
@@ -1630,45 +2110,70 @@ GlimmerStepResult GlimmerEngine::prefill_slot(
             s.h_batch_pkt->slot_id  = sid;
             s.h_batch_pkt->is_tree  = 0;
             Q4_CUDA_CHECK(cudaMemcpyAsync(s.d_batch_pkt, s.h_batch_pkt, sizeof(GlimmerBatchPacket), cudaMemcpyHostToDevice, s.stream));
+            if (use_dma_split) {
+                s.h_batch_pkt_a->pos_base = pos_base;
+                s.h_batch_pkt_a->T        = mb_a;
+                s.h_batch_pkt_a->slot_id  = sid;
+                s.h_batch_pkt_a->is_tree  = 0;
+                Q4_CUDA_CHECK(cudaMemcpyAsync(s.d_batch_pkt_a, s.h_batch_pkt_a, sizeof(GlimmerBatchPacket), cudaMemcpyHostToDevice, s.stream));
+                s.h_batch_pkt_b->pos_base = pos_base + mb_a;
+                s.h_batch_pkt_b->T        = mb_b;
+                s.h_batch_pkt_b->slot_id  = sid;
+                s.h_batch_pkt_b->is_tree  = 0;
+                Q4_CUDA_CHECK(cudaMemcpyAsync(s.d_batch_pkt_b, s.h_batch_pkt_b, sizeof(GlimmerBatchPacket), cudaMemcpyHostToDevice, s.stream));
+            }
             Q4_CUDA_CHECK(cudaMemcpyAsync(s.d_residual, st_[0].h_emb_stage,
                 size_t(chunk) * GlimmerConfig::kEmbd * sizeof(float), cudaMemcpyHostToDevice, s.stream));
         }
 
-        auto run_rank = [&](int r) {
+        auto run_lm_head = [&](int r) {
             GlimmerRankState& s = st_[r];
             const GlimmerRankGPU& gm = model_->gpu[r];
             Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
-            enqueue_layers_batch(r, chunk, /*is_prefill=*/true, record_df2_taps, pos_base, sid);
-            if (is_last_chunk) {
-                // Compute LM head ONLY on the last token of the final chunk!
-                if (model_->use_nvfp4(kNvLmHead)) {
-                    const half* last_h = s.d_h_f16 + size_t(chunk - 1) * GlimmerConfig::kEmbd;
-                    launch_gemm_nvfp4_mma<1>(gm.lm_head_nv, last_h, s.d_logits, 1, s.stream);
-                } else {
-                    ActI8_G64 last_act;
-                    last_act.q     = s.d_act.q     + size_t(chunk - 1) * GlimmerConfig::kEmbd;
-                    last_act.sc    = s.d_act.sc    + size_t(chunk - 1) * (GlimmerConfig::kEmbd / 64);
-                    last_act.bias8 = s.d_act.bias8 + size_t(chunk - 1) * (GlimmerConfig::kEmbd / 64);
-                    launch_gemm_u4s8_mma<1>(gm.lm_head, last_act, s.d_logits, 1, s.stream);
-                }
-                k_glimmer_argmax_stage1<<<dim3(64, 1), 256, 0, s.stream>>>(
-                    s.d_logits, s.d_argmax_blk_v, s.d_argmax_blk_i, gm.lm_rows, gm.lm_row_offset);
-                k_glimmer_argmax_stage2<<<1, 64, 0, s.stream>>>(
-                    s.d_argmax_blk_v, s.d_argmax_blk_i, s.d_argmax_v, s.d_argmax_i);
+            if (model_->use_nvfp4(kNvLmHead)) {
+                const half* last_h = s.d_h_f16 + size_t(chunk - 1) * GlimmerConfig::kEmbd;
+                launch_gemm_nvfp4_mma<1>(gm.lm_head_nv, last_h, s.d_logits, 1, s.stream);
+            } else {
+                ActI8_G64 last_act;
+                last_act.q     = s.d_act.q     + size_t(chunk - 1) * GlimmerConfig::kEmbd;
+                last_act.sc    = s.d_act.sc    + size_t(chunk - 1) * (GlimmerConfig::kEmbd / 64);
+                last_act.bias8 = s.d_act.bias8 + size_t(chunk - 1) * (GlimmerConfig::kEmbd / 64);
+                launch_gemm_u4s8_mma<1>(gm.lm_head, last_act, s.d_logits, 1, s.stream);
             }
+            k_glimmer_argmax_stage1<<<dim3(64, 1), 256, 0, s.stream>>>(
+                s.d_logits, s.d_argmax_blk_v, s.d_argmax_blk_i, gm.lm_rows, gm.lm_row_offset);
+            k_glimmer_argmax_stage2<<<1, 64, 0, s.stream>>>(
+                s.d_argmax_blk_v, s.d_argmax_blk_i, s.d_argmax_v, s.d_argmax_i);
         };
 
-        if (tp_ == 1) {
-            run_rank(0);
+        if (use_prefill_dma_) {
+            enqueue_prefill_tp2(chunk, record_df2_taps, pos_base, sid);
+            if (is_last_chunk) {
+                for (int r = 0; r < 2; ++r) run_lm_head(r);
+            }
         } else {
-            std::thread t1(run_rank, 1);
-            run_rank(0);
-            t1.join();
+            auto run_rank = [&](int r) {
+                GlimmerRankState& s = st_[r];
+                Q4_CUDA_CHECK(cudaSetDevice(s.dev_id));
+                enqueue_layers_batch(r, chunk, /*is_prefill=*/true, record_df2_taps, pos_base, sid);
+                if (is_last_chunk) run_lm_head(r);
+            };
+            if (tp_ == 1) {
+                run_rank(0);
+            } else {
+                std::thread t1(run_rank, 1);
+                run_rank(0);
+                t1.join();
+            }
         }
 
         if (has_df2_slot && record_df2_taps) {
-            df2_->append_context_taps(st_[0].d_taps, tp_ == 2 ? st_[1].d_taps : nullptr,
-                                      pos_base, chunk, st_[0].stream, tp_ == 2 ? st_[1].stream : nullptr);
+            for (int tap_off_t = 0; tap_off_t < chunk; tap_off_t += kPrefillChunkMax) {
+                const int tap_n = std::min(kPrefillChunkMax, chunk - tap_off_t);
+                const size_t tap_f = size_t(tap_off_t) * GlimmerConfig::kDf2NumTaps * GlimmerConfig::kEmbd;
+                df2_->append_context_taps(st_[0].d_taps + tap_f, tp_ == 2 ? (st_[1].d_taps + tap_f) : nullptr,
+                                          pos_base + tap_off_t, tap_n, st_[0].stream, tp_ == 2 ? st_[1].stream : nullptr);
+            }
         }
 
         // Wait for chunk completion before next chunk reuses h_emb_stage

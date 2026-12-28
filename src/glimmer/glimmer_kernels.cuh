@@ -3353,6 +3353,345 @@ static __global__ void k_glimmer_fused_tok_ar_prn_q6_g16(
 }
 
 // =============================================================================
+// 6h. Pipelined Copy-Engine DMA Prefill AllReduce Pack / Unpack Kernels
+// =============================================================================
+// Used for TP=2 prefill over PCIe PHB without NVLink: dedicated hardware Copy
+// Engines (D2H + H2D) achieve true full-duplex transfer and run concurrently
+// with SM compute in Causal Microbatch Ping-Pong.
+// Arithmetic is bit-identical to k_glimmer_phb_allreduce_indep_q8 (Q8),
+// k_glimmer_phb_allreduce_mcta_q6 (Q6 per-32), and k_glimmer_fused_tok_ar_prn_q6_g16 (Q6 per-16).
+
+// Q8 per-16 stage pack: 18 bytes/group = [qs: n_g*16 B | sc: n_g*2 B], n_g mult of 8.
+static __global__ void k_glimmer_q8_pack_stage(
+    float*   __restrict__ buf,
+    uint8_t* __restrict__ dst_blob,
+    int g_lo,
+    int n_g
+) {
+    const int tid   = threadIdx.x;
+    const int lane  = tid & 31;
+    const int l8    = lane & 7;
+    const int base8 = lane & ~7;
+
+    float4* buf4  = reinterpret_cast<float4*>(buf);
+    uint4*  qs_u4 = reinterpret_cast<uint4*>(dst_blob);
+    uint4*  sc_u4 = reinterpret_cast<uint4*>(dst_blob + size_t(n_g) * 16ULL);
+
+    for (int i0 = blockIdx.x * 256; i0 < n_g; i0 += gridDim.x * 256) {
+        const int i = i0 + tid;
+        uint32_t sc16 = 0u;
+        if (i < n_g) {
+            const int g = g_lo + i;
+            const float4 f0 = buf4[4 * g + 0], f1 = buf4[4 * g + 1];
+            const float4 f2 = buf4[4 * g + 2], f3 = buf4[4 * g + 3];
+            float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f0.z), fabsf(f0.w)));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f1.x), fabsf(f1.y)), fmaxf(fabsf(f1.z), fabsf(f1.w))));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f2.z), fabsf(f2.w))));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f3.x), fabsf(f3.y)), fmaxf(fabsf(f3.z), fabsf(f3.w))));
+            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            uint4 q4;
+            q4.x = pack4_i8_from_f4(f0, inv);
+            q4.y = pack4_i8_from_f4(f1, inv);
+            q4.z = pack4_i8_from_f4(f2, inv);
+            q4.w = pack4_i8_from_f4(f3, inv);
+            qs_u4[i] = q4;
+            sc16 = uint32_t(__half_as_ushort(__float2half(amax * (1.0f / 127.0f))));
+            const float lsc = __half2float(__ushort_as_half(uint16_t(sc16)));
+            buf4[4 * g + 0] = dequant_i8x4_scaled(q4.x, lsc);
+            buf4[4 * g + 1] = dequant_i8x4_scaled(q4.y, lsc);
+            buf4[4 * g + 2] = dequant_i8x4_scaled(q4.z, lsc);
+            buf4[4 * g + 3] = dequant_i8x4_scaled(q4.w, lsc);
+        }
+        uint32_t s0 = __shfl_sync(0xFFFFFFFFu, sc16, base8 + 0);
+        uint32_t s1 = __shfl_sync(0xFFFFFFFFu, sc16, base8 + 1);
+        uint32_t s2 = __shfl_sync(0xFFFFFFFFu, sc16, base8 + 2);
+        uint32_t s3 = __shfl_sync(0xFFFFFFFFu, sc16, base8 + 3);
+        uint32_t s4 = __shfl_sync(0xFFFFFFFFu, sc16, base8 + 4);
+        uint32_t s5 = __shfl_sync(0xFFFFFFFFu, sc16, base8 + 5);
+        uint32_t s6 = __shfl_sync(0xFFFFFFFFu, sc16, base8 + 6);
+        uint32_t s7 = __shfl_sync(0xFFFFFFFFu, sc16, base8 + 7);
+        if (l8 == 0 && i < n_g) {
+            sc_u4[i >> 3] = make_uint4(
+                s0 | (s1 << 16), s2 | (s3 << 16), s4 | (s5 << 16), s6 | (s7 << 16));
+        }
+    }
+}
+
+static __global__ void k_glimmer_q8_unpack_add_stage(
+    float*         __restrict__ buf,
+    const uint8_t* __restrict__ src_blob,
+    int g_lo,
+    int n_g
+) {
+    const int tid   = threadIdx.x;
+    const int lane  = tid & 31;
+    const int l8    = lane & 7;
+    const int base8 = lane & ~7;
+
+    float4*      buf4  = reinterpret_cast<float4*>(buf);
+    const uint4* qs_u4 = reinterpret_cast<const uint4*>(src_blob);
+    const uint4* sc_u4 = reinterpret_cast<const uint4*>(src_blob + size_t(n_g) * 16ULL);
+
+    for (int i0 = blockIdx.x * 256; i0 < n_g; i0 += gridDim.x * 256) {
+        const int i = i0 + tid;
+        uint4 su4 = (l8 == 0 && i < n_g) ? sc_u4[i >> 3] : make_uint4(0, 0, 0, 0);
+        uint32_t wx = __shfl_sync(0xFFFFFFFFu, su4.x, base8);
+        uint32_t wy = __shfl_sync(0xFFFFFFFFu, su4.y, base8);
+        uint32_t wz = __shfl_sync(0xFFFFFFFFu, su4.z, base8);
+        uint32_t ww = __shfl_sync(0xFFFFFFFFu, su4.w, base8);
+        if (i < n_g) {
+            const int g = g_lo + i;
+            uint32_t pair = (l8 < 2) ? wx : ((l8 < 4) ? wy : ((l8 < 6) ? wz : ww));
+            uint16_t sc16 = uint16_t((l8 & 1) ? (pair >> 16) : (pair & 0xFFFFu));
+            const float psc = __half2float(__ushort_as_half(sc16));
+            const uint4 pq = qs_u4[i];
+            buf4[4 * g + 0] = add_i8x4_scaled(buf4[4 * g + 0], pq.x, psc);
+            buf4[4 * g + 1] = add_i8x4_scaled(buf4[4 * g + 1], pq.y, psc);
+            buf4[4 * g + 2] = add_i8x4_scaled(buf4[4 * g + 2], pq.z, psc);
+            buf4[4 * g + 3] = add_i8x4_scaled(buf4[4 * g + 3], pq.w, psc);
+        }
+    }
+}
+
+// Q6 per-32 stage pack: 52 bytes/64-elem group = [lo_a | lo_b | hi | sc], n_g64 mult of 4.
+static __global__ void k_glimmer_q6_g32_pack_stage(
+    float*   __restrict__ buf,
+    uint8_t* __restrict__ dst_blob,
+    int g64_lo,
+    int n_g64
+) {
+    const int tid   = threadIdx.x;
+    const int lane  = tid & 31;
+    const int l4    = lane & 3;
+    const int base4 = lane & ~3;
+
+    float4* buf4 = reinterpret_cast<float4*>(buf);
+    const size_t plane = size_t(n_g64) * 16ULL;
+    uint4* lo_a = reinterpret_cast<uint4*>(dst_blob);
+    uint4* lo_b = reinterpret_cast<uint4*>(dst_blob + plane);
+    uint4* hi_p = reinterpret_cast<uint4*>(dst_blob + plane * 2);
+    uint4* sc_p = reinterpret_cast<uint4*>(dst_blob + plane * 3);
+
+    for (int i0 = blockIdx.x * 256; i0 < n_g64; i0 += gridDim.x * 256) {
+        const int i = i0 + tid;
+        uint32_t sc32 = 0u;
+        if (i < n_g64) {
+            const int g = g64_lo + i;
+            float4 a[8], b[8];
+            float ama = 0.0f, amb = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                a[k] = buf4[16 * g + k];
+                ama = fmaxf(ama, fmaxf(fmaxf(fabsf(a[k].x), fabsf(a[k].y)), fmaxf(fabsf(a[k].z), fabsf(a[k].w))));
+            }
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                b[k] = buf4[16 * g + 8 + k];
+                amb = fmaxf(amb, fmaxf(fmaxf(fabsf(b[k].x), fabsf(b[k].y)), fmaxf(fabsf(b[k].z), fabsf(b[k].w))));
+            }
+            const float inva = (ama > 0.0f) ? (31.0f / ama) : 0.0f;
+            const float invb = (amb > 0.0f) ? (31.0f / amb) : 0.0f;
+            uint4 la, lb; uint32_t h0, h1, h2, h3, h4, h5, h6, h7;
+            pack8_q6(a[0], a[1], inva, la.x, h0); pack8_q6(a[2], a[3], inva, la.y, h1);
+            pack8_q6(a[4], a[5], inva, la.z, h2); pack8_q6(a[6], a[7], inva, la.w, h3);
+            pack8_q6(b[0], b[1], invb, lb.x, h4); pack8_q6(b[2], b[3], invb, lb.y, h5);
+            pack8_q6(b[4], b[5], invb, lb.z, h6); pack8_q6(b[6], b[7], invb, lb.w, h7);
+            lo_a[i] = la;
+            lo_b[i] = lb;
+            hi_p[i] = make_uint4(h0 | (h1 << 16), h2 | (h3 << 16), h4 | (h5 << 16), h6 | (h7 << 16));
+            half2 h2s = __floats2half2_rn(ama * (1.0f / 31.0f), amb * (1.0f / 31.0f));
+            sc32 = *reinterpret_cast<const uint32_t*>(&h2s);
+            const float2 lsc = __half22float2(h2s);
+            dequant_q6x8_scaled(a[0], a[1], la.x, h0, lsc.x);
+            dequant_q6x8_scaled(a[2], a[3], la.y, h1, lsc.x);
+            dequant_q6x8_scaled(a[4], a[5], la.z, h2, lsc.x);
+            dequant_q6x8_scaled(a[6], a[7], la.w, h3, lsc.x);
+            dequant_q6x8_scaled(b[0], b[1], lb.x, h4, lsc.y);
+            dequant_q6x8_scaled(b[2], b[3], lb.y, h5, lsc.y);
+            dequant_q6x8_scaled(b[4], b[5], lb.z, h6, lsc.y);
+            dequant_q6x8_scaled(b[6], b[7], lb.w, h7, lsc.y);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) buf4[16 * g + k] = a[k];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) buf4[16 * g + 8 + k] = b[k];
+        }
+        uint32_t s0 = __shfl_sync(0xFFFFFFFFu, sc32, base4 + 0);
+        uint32_t s1 = __shfl_sync(0xFFFFFFFFu, sc32, base4 + 1);
+        uint32_t s2 = __shfl_sync(0xFFFFFFFFu, sc32, base4 + 2);
+        uint32_t s3 = __shfl_sync(0xFFFFFFFFu, sc32, base4 + 3);
+        if (l4 == 0 && i < n_g64) sc_p[i >> 2] = make_uint4(s0, s1, s2, s3);
+    }
+}
+
+static __global__ void k_glimmer_q6_g32_unpack_add_stage(
+    float*         __restrict__ buf,
+    const uint8_t* __restrict__ src_blob,
+    int g64_lo,
+    int n_g64
+) {
+    const int tid   = threadIdx.x;
+    const int lane  = tid & 31;
+    const int l4    = lane & 3;
+    const int base4 = lane & ~3;
+
+    float4* buf4 = reinterpret_cast<float4*>(buf);
+    const size_t plane = size_t(n_g64) * 16ULL;
+    const uint4* pr_lo_a  = reinterpret_cast<const uint4*>(src_blob);
+    const uint4* pr_lo_b  = reinterpret_cast<const uint4*>(src_blob + plane);
+    const uint4* pr_hi_ab = reinterpret_cast<const uint4*>(src_blob + plane * 2);
+    const uint4* pr_sc    = reinterpret_cast<const uint4*>(src_blob + plane * 3);
+
+    for (int i0 = blockIdx.x * 256; i0 < n_g64; i0 += gridDim.x * 256) {
+        const int i = i0 + tid;
+        uint4 su4 = (l4 == 0 && i < n_g64) ? pr_sc[i >> 2] : make_uint4(0, 0, 0, 0);
+        uint32_t w0 = __shfl_sync(0xFFFFFFFFu, su4.x, base4);
+        uint32_t w1 = __shfl_sync(0xFFFFFFFFu, su4.y, base4);
+        uint32_t w2 = __shfl_sync(0xFFFFFFFFu, su4.z, base4);
+        uint32_t w3 = __shfl_sync(0xFFFFFFFFu, su4.w, base4);
+        if (i < n_g64) {
+            const int g = g64_lo + i;
+            uint32_t sc32 = (l4 == 0) ? w0 : ((l4 == 1) ? w1 : ((l4 == 2) ? w2 : w3));
+            const float2 psc = __half22float2(*reinterpret_cast<const half2*>(&sc32));
+            const uint4 la = pr_lo_a[i];
+            const uint4 lb = pr_lo_b[i];
+            const uint4 hi = pr_hi_ab[i];
+            float4 a0 = buf4[16 * g + 0], a1 = buf4[16 * g + 1]; add_q6x8_scaled(a0, a1, la.x, hi.x & 0xFFFFu, psc.x);
+            buf4[16 * g + 0] = a0; buf4[16 * g + 1] = a1;
+            float4 a2 = buf4[16 * g + 2], a3 = buf4[16 * g + 3]; add_q6x8_scaled(a2, a3, la.y, hi.x >> 16,     psc.x);
+            buf4[16 * g + 2] = a2; buf4[16 * g + 3] = a3;
+            float4 a4 = buf4[16 * g + 4], a5 = buf4[16 * g + 5]; add_q6x8_scaled(a4, a5, la.z, hi.y & 0xFFFFu, psc.x);
+            buf4[16 * g + 4] = a4; buf4[16 * g + 5] = a5;
+            float4 a6 = buf4[16 * g + 6], a7 = buf4[16 * g + 7]; add_q6x8_scaled(a6, a7, la.w, hi.y >> 16,     psc.x);
+            buf4[16 * g + 6] = a6; buf4[16 * g + 7] = a7;
+
+            float4 b0 = buf4[16 * g + 8],  b1 = buf4[16 * g + 9];  add_q6x8_scaled(b0, b1, lb.x, hi.z & 0xFFFFu, psc.y);
+            buf4[16 * g + 8]  = b0; buf4[16 * g + 9]  = b1;
+            float4 b2 = buf4[16 * g + 10], b3 = buf4[16 * g + 11]; add_q6x8_scaled(b2, b3, lb.y, hi.z >> 16,     psc.y);
+            buf4[16 * g + 10] = b2; buf4[16 * g + 11] = b3;
+            float4 b4 = buf4[16 * g + 12], b5 = buf4[16 * g + 13]; add_q6x8_scaled(b4, b5, lb.z, hi.w & 0xFFFFu, psc.y);
+            buf4[16 * g + 12] = b4; buf4[16 * g + 13] = b5;
+            float4 b6 = buf4[16 * g + 14], b7 = buf4[16 * g + 15]; add_q6x8_scaled(b6, b7, lb.w, hi.w >> 16,     psc.y);
+            buf4[16 * g + 14] = b6; buf4[16 * g + 15] = b7;
+        }
+    }
+}
+
+// Q6 per-16 stage pack: 14 bytes/16-elem group = [lo: 8*n_g | hi: 4*n_g | sc: 2*n_g], n_g mult of 8.
+static __global__ void k_glimmer_q6_g16_pack_stage(
+    float*   __restrict__ buf,
+    uint8_t* __restrict__ dst_blob,
+    int g_lo,
+    int n_g
+) {
+    const int tid   = threadIdx.x;
+    const int lane  = tid & 31;
+    const int l2 = lane & 1, base2 = lane & ~1;
+    const int l4 = lane & 3, base4 = lane & ~3;
+    const int l8 = lane & 7, base8 = lane & ~7;
+
+    float4* buf4  = reinterpret_cast<float4*>(buf);
+    uint4*  lo_u4 = reinterpret_cast<uint4*>(dst_blob);
+    uint4*  hi_u4 = reinterpret_cast<uint4*>(dst_blob + size_t(n_g) * 8ULL);
+    uint4*  sc_u4 = reinterpret_cast<uint4*>(dst_blob + size_t(n_g) * 12ULL);
+
+    for (int i0 = blockIdx.x * 256; i0 < n_g; i0 += gridDim.x * 256) {
+        const int i = i0 + tid;
+        uint32_t lo0 = 0u, lo1 = 0u, hi32 = 0u, sc16 = 0u;
+        if (i < n_g) {
+            const int g = g_lo + i;
+            float4 f0 = buf4[4 * g + 0], f1 = buf4[4 * g + 1];
+            float4 f2 = buf4[4 * g + 2], f3 = buf4[4 * g + 3];
+            float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f0.z), fabsf(f0.w)));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f1.x), fabsf(f1.y)), fmaxf(fabsf(f1.z), fabsf(f1.w))));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f2.z), fabsf(f2.w))));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f3.x), fabsf(f3.y)), fmaxf(fabsf(f3.z), fabsf(f3.w))));
+            const float inv = (amax > 0.0f) ? (31.0f / amax) : 0.0f;
+            uint32_t h0, h1;
+            pack8_q6(f0, f1, inv, lo0, h0);
+            pack8_q6(f2, f3, inv, lo1, h1);
+            hi32 = h0 | (h1 << 16);
+            sc16 = uint32_t(__half_as_ushort(__float2half(amax * (1.0f / 31.0f))));
+            const float lsc = __half2float(__ushort_as_half(uint16_t(sc16)));
+            dequant_q6x8_scaled(f0, f1, lo0, h0, lsc);
+            dequant_q6x8_scaled(f2, f3, lo1, h1, lsc);
+            buf4[4 * g + 0] = f0; buf4[4 * g + 1] = f1;
+            buf4[4 * g + 2] = f2; buf4[4 * g + 3] = f3;
+        }
+        uint32_t lo0_b = __shfl_sync(0xFFFFFFFFu, lo0, base2 + 1);
+        uint32_t lo1_b = __shfl_sync(0xFFFFFFFFu, lo1, base2 + 1);
+        if (l2 == 0 && i < n_g) lo_u4[i >> 1] = make_uint4(lo0, lo1, lo0_b, lo1_b);
+        uint32_t h_0 = __shfl_sync(0xFFFFFFFFu, hi32, base4 + 0);
+        uint32_t h_1 = __shfl_sync(0xFFFFFFFFu, hi32, base4 + 1);
+        uint32_t h_2 = __shfl_sync(0xFFFFFFFFu, hi32, base4 + 2);
+        uint32_t h_3 = __shfl_sync(0xFFFFFFFFu, hi32, base4 + 3);
+        if (l4 == 0 && i < n_g) hi_u4[i >> 2] = make_uint4(h_0, h_1, h_2, h_3);
+        uint32_t s0 = __shfl_sync(0xFFFFFFFFu, sc16, base8 + 0);
+        uint32_t s1 = __shfl_sync(0xFFFFFFFFu, sc16, base8 + 1);
+        uint32_t s2 = __shfl_sync(0xFFFFFFFFu, sc16, base8 + 2);
+        uint32_t s3 = __shfl_sync(0xFFFFFFFFu, sc16, base8 + 3);
+        uint32_t s4 = __shfl_sync(0xFFFFFFFFu, sc16, base8 + 4);
+        uint32_t s5 = __shfl_sync(0xFFFFFFFFu, sc16, base8 + 5);
+        uint32_t s6 = __shfl_sync(0xFFFFFFFFu, sc16, base8 + 6);
+        uint32_t s7 = __shfl_sync(0xFFFFFFFFu, sc16, base8 + 7);
+        if (l8 == 0 && i < n_g) {
+            sc_u4[i >> 3] = make_uint4(s0 | (s1 << 16), s2 | (s3 << 16), s4 | (s5 << 16), s6 | (s7 << 16));
+        }
+    }
+}
+
+static __global__ void k_glimmer_q6_g16_unpack_add_stage(
+    float*         __restrict__ buf,
+    const uint8_t* __restrict__ src_blob,
+    int g_lo,
+    int n_g
+) {
+    const int tid   = threadIdx.x;
+    const int lane  = tid & 31;
+    const int l2 = lane & 1, base2 = lane & ~1;
+    const int l4 = lane & 3, base4 = lane & ~3;
+    const int l8 = lane & 7, base8 = lane & ~7;
+
+    float4*      buf4  = reinterpret_cast<float4*>(buf);
+    const uint4* lo_u4 = reinterpret_cast<const uint4*>(src_blob);
+    const uint4* hi_u4 = reinterpret_cast<const uint4*>(src_blob + size_t(n_g) * 8ULL);
+    const uint4* sc_u4 = reinterpret_cast<const uint4*>(src_blob + size_t(n_g) * 12ULL);
+
+    for (int i0 = blockIdx.x * 256; i0 < n_g; i0 += gridDim.x * 256) {
+        const int i = i0 + tid;
+        uint4 lu4 = (l2 == 0 && i < n_g) ? lo_u4[i >> 1] : make_uint4(0, 0, 0, 0);
+        uint32_t lx = __shfl_sync(0xFFFFFFFFu, lu4.x, base2);
+        uint32_t ly = __shfl_sync(0xFFFFFFFFu, lu4.y, base2);
+        uint32_t lz = __shfl_sync(0xFFFFFFFFu, lu4.z, base2);
+        uint32_t lw = __shfl_sync(0xFFFFFFFFu, lu4.w, base2);
+        uint4 hu4 = (l4 == 0 && i < n_g) ? hi_u4[i >> 2] : make_uint4(0, 0, 0, 0);
+        uint32_t hx = __shfl_sync(0xFFFFFFFFu, hu4.x, base4);
+        uint32_t hy = __shfl_sync(0xFFFFFFFFu, hu4.y, base4);
+        uint32_t hz = __shfl_sync(0xFFFFFFFFu, hu4.z, base4);
+        uint32_t hw = __shfl_sync(0xFFFFFFFFu, hu4.w, base4);
+        uint4 su4 = (l8 == 0 && i < n_g) ? sc_u4[i >> 3] : make_uint4(0, 0, 0, 0);
+        uint32_t sx = __shfl_sync(0xFFFFFFFFu, su4.x, base8);
+        uint32_t sy = __shfl_sync(0xFFFFFFFFu, su4.y, base8);
+        uint32_t sz = __shfl_sync(0xFFFFFFFFu, su4.z, base8);
+        uint32_t sw = __shfl_sync(0xFFFFFFFFu, su4.w, base8);
+        if (i < n_g) {
+            const int g = g_lo + i;
+            const uint32_t plo0 = (l2 == 0) ? lx : lz;
+            const uint32_t plo1 = (l2 == 0) ? ly : lw;
+            const uint32_t phi  = (l4 == 0) ? hx : ((l4 == 1) ? hy : ((l4 == 2) ? hz : hw));
+            const uint32_t spair = (l8 < 2) ? sx : ((l8 < 4) ? sy : ((l8 < 6) ? sz : sw));
+            const uint16_t sc16 = uint16_t((l8 & 1) ? (spair >> 16) : (spair & 0xFFFFu));
+            const float psc = __half2float(__ushort_as_half(sc16));
+            float4 a0 = buf4[4 * g + 0], a1 = buf4[4 * g + 1];
+            float4 a2 = buf4[4 * g + 2], a3 = buf4[4 * g + 3];
+            add_q6x8_scaled(a0, a1, plo0, phi & 0xFFFFu, psc);
+            add_q6x8_scaled(a2, a3, plo1, phi >> 16, psc);
+            buf4[4 * g + 0] = a0; buf4[4 * g + 1] = a1;
+            buf4[4 * g + 2] = a2; buf4[4 * g + 3] = a3;
+        }
+    }
+}
+
+// =============================================================================
 // Fused 4-Warp No-SplitK MLP Gate+Up+SiLU -> DIRECT ActI8_G64 (TP=2 T<=16 win!)
 // Eliminates d_mlp_mid VRAM round-trip & 52+5 quantize_f16_to_i8_g64 launches.
 // =============================================================================
