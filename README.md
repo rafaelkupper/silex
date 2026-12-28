@@ -569,6 +569,9 @@ The defaults give lossless NVFP4 and exact tree speculation. The one you are mos
 | `SILEX_GLIMMER_TC_LOCAL_PREFILL` | `0` | Use FP16 Tensor Cores for the 39 sliding-window layers during prefill. Floating-point reduction order can change. |
 | `SILEX_GLIMMER_DF2_PREFILL_SKIP` | `0` | Skip draft work for chunks outside the 2,048-token windows needed by the final prompt and each checkpoint. |
 | `SILEX_GLIMMER_TURN_CACHE` | `0` | Retain a fallback before the assistant reply when the prefix cache is enabled. |
+| `SILEX_GLIMMER_PREFILL_AR_PIPE` | `0` | `1` uses pipelined Copy-Engine DMA for TP=2 prefill AllReduce (bit-exact Q8, full-duplex PCIe). See [AllReduce report](docs/glimmer-allreduce.md). |
+| `SILEX_GLIMMER_PREFILL_AR_OVERLAP` | `0` | `1` overlaps TP=2 prefill AllReduce with compute via causal microbatch ping-pong (`1,024`-token macro-chunks, unsplit global attention, bit-exact Q8, `+134 MiB/GPU`). |
+| `SILEX_GLIMMER_PREFILL_AR_MODE` | *(inherits `SILEX_AR_MODE`)* | Prefill-only TP=2 AllReduce format (`q8`, `q6`, or `q6_16`), keeping decode on `SILEX_AR_MODE`. |
 | `SILEX_NVFP4_F16ACC` | `1` | `1` uses scale-premultiplied 142-TFLOPS `mma.m16n8k16.f16` with per-`K=64` FP32 flush (`+18–27%` faster prefill, `KL=5.37e-6`); `0` uses `mma.f32` |
 | `SILEX_PREFIX_CACHE` | `1` | `1` enables cross-turn & system-prompt Prefix/KV cache reuse (`SILEX_PREFIX_CACHE_SLOTS` defaults to `8` on TP=2, `4` on TP=1); `0` disables |
 | `SILEX_AR_MODE` | `2` (`q8`) | TP=2 PHB AllReduce mode (`2`/`q8` default symmetric Q8, `4`/`q6` or `5`/`q6_16` opt-in higher-speed Q6, `0`/`f32`, `1`/`f16`) |

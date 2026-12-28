@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Glimmer prefill AllReduce on two RTX 3090s | Measured results</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.4 var(--font-sans,system-ui,-apple-system,sans-serif);color:var(--foreground,CanvasText);font-variant-numeric:tabular-nums}
+:root{
+  --base:color-mix(in srgb,var(--foreground,CanvasText) 28%,transparent);
+  --pipe:var(--chart-1,#3b82f6);
+  --ov:var(--chart-2,#059669);
+  --q6:var(--chart-4,#d97706);
+  --dim:var(--muted-foreground,color-mix(in srgb,var(--foreground,CanvasText) 65%,transparent));
+  --track:color-mix(in srgb,var(--foreground,CanvasText) 10%,transparent);
+  --line:var(--border,color-mix(in srgb,var(--foreground,CanvasText) 18%,transparent));
+}
+.head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:0 0 10px}
+.head strong{font-size:14px;font-weight:600}
+.ctrls{display:flex;gap:6px;flex-wrap:wrap}
+select{font:13px/1.2 var(--font-sans,system-ui,sans-serif);background:var(--card,Canvas);color:inherit;border:1px solid var(--line);border-radius:var(--radius,6px);padding:4px 8px;cursor:pointer}
+.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--dim);margin:0 0 10px}
+.legend span{display:inline-flex;align-items:center;gap:5px}
+.legend i{display:inline-block;width:9px;height:9px;border-radius:2px}
+.rows{position:relative;display:flex;flex-direction:column;gap:8px}
+.row{display:grid;grid-template-columns:138px minmax(90px,1fr) 168px;gap:10px;align-items:center}
+.lbl{font-size:13px;line-height:1.25}
+.lbl small{display:block;font-size:11px;color:var(--dim)}
+.track{position:relative;height:22px;border-radius:4px;background:var(--track);overflow:visible}
+.fill{height:100%;border-radius:4px;transition:width .18s ease}
+.target-line{position:absolute;top:-3px;bottom:-3px;width:0;border-left:1.5px dashed var(--foreground,CanvasText);opacity:.55;pointer-events:none}
+.target-tag{position:absolute;top:-16px;transform:translateX(-50%);font-size:10px;color:var(--dim);white-space:nowrap}
+.val{text-align:right;font-size:13px;line-height:1.28;white-space:nowrap}
+.val b{font-weight:650}
+.val .rng{font-size:11px;color:var(--dim);font-weight:400}
+.val small{display:block;font-size:11px;color:var(--dim)}
+.val .win{color:var(--ov);font-weight:600}
+.foot{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:4px 12px;margin-top:12px;padding-top:9px;border-top:1px solid var(--line);font-size:12.5px}
+.foot strong{font-weight:600}
+.foot span{color:var(--dim)}
+.note{margin-top:6px;font-size:11.5px;color:var(--dim);line-height:1.38}
+@media(max-width:480px){
+  .row{grid-template-columns:108px minmax(52px,1fr) 98px;gap:7px}
+  .lbl{font-size:12px}.val{font-size:12px}.val .rng{display:none}
+  select{font-size:12px;padding:3px 6px}
+}
+</style>
+</head>
+<body>
+<div class="head">
+  <strong id="title">Glimmer 2× RTX 3090 prefill · Measured</strong>
+  <div class="ctrls">
+    <select id="view" aria-label="Benchmark view">
+      <option value="hybrid">Hybrid NVFP4=11 (5-seed)</option>
+      <option value="nv31">Full NVFP4=31 (3-seed)</option>
+      <option value="chat">8K edited chat (turn cache)</option>
+      <option value="micro">Standalone AllReduce (T=512)</option>
+    </select>
+    <select id="sub" aria-label="Prompt length or metric"></select>
+  </div>
+</div>
+<div class="legend" id="legend"></div>
+<div class="rows" id="rows"></div>
+<div class="foot" aria-live="polite"><strong id="headline"></strong><span id="detail"></span></div>
+<div class="note" id="note"></div>
+<script>
+// Source: benchmarks/glimmer_allreduce_3090_2026-12-28.json (two RTX 3090s: PCIe 3.0 x8 + x16, PHB, no NVLink).
+const VIEWS = {
+  hybrid: {
+    title: "Hybrid Glimmer (NVFP4=11) cold prefill · 2× RTX 3090",
+    legend: [
+      ["var(--base)", "Stock Q8 (TC + DF2 skip)"],
+      ["var(--pipe)", "CE-DMA pipelined Q8 (bit-exact)"],
+      ["var(--ov)", "CE-DMA overlap Q8 (bit-exact)"],
+      ["var(--q6)", "Prefill-only Q6 (lossy)"]
+    ],
+    subs: [
+      { id: "32768", label: "32,768 tokens", unit: "s", div: 1000, dec: 2,
+        headline: "4.98 s saved with bit-exact Q8 overlap (1.32× · −24.5%)",
+        detail: "2,134 tok/s · 2-GPU scaling vs 1-GPU (24.62 s): 1.21× → 1.60×",
+        rows: [
+          { name: "Stock Q8", sub: "baseline", val: 20337.8, rng: "20.30–20.37 s", color: "var(--base)", delta: "1.00×" },
+          { name: "Pipe Q8 (#1)", sub: "bit-exact · 0 KL", val: 18143.6, rng: "18.13–18.15 s", color: "var(--pipe)", delta: "−10.8% · 1.12×" },
+          { name: "Pipe Q6 (#1+#3)", sub: "KL 0.011 · 47/48", val: 17208.0, rng: "17.19–17.23 s", color: "var(--q6)", delta: "−15.4% · 1.18×" },
+          { name: "Overlap Q8 (#1+#2)", sub: "bit-exact · 0 KL", val: 15359.1, rng: "15.28–15.38 s", color: "var(--ov)", delta: "−24.5% · 1.32×", win: true },
+          { name: "Overlap Q6-g16", sub: "KL 0.007 · 48/48", val: 15159.2, rng: "15.14–15.17 s", color: "var(--q6)", delta: "−25.4% · 1.34×" }
+        ]
+      },
+      { id: "8192", label: "8,192 tokens", unit: "s", div: 1000, dec: 2,
+        headline: "1.31 s saved with bit-exact Q8 overlap (1.39× · −27.9%)",
+        detail: "2,419 tok/s · 2-GPU scaling vs 1-GPU (5.29 s): 1.13× → 1.56×",
+        rows: [
+          { name: "Stock Q8", sub: "baseline", val: 4700.1, rng: "4.69–4.70 s", color: "var(--base)", delta: "1.00×" },
+          { name: "Pipe Q8 (#1)", sub: "bit-exact · 0 KL", val: 4134.4, rng: "4.12–4.14 s", color: "var(--pipe)", delta: "−12.1% · 1.14×" },
+          { name: "Pipe Q6 (#1+#3)", sub: "KL 0.011 · 47/48", val: 3910.2, rng: "3.91–3.92 s", color: "var(--q6)", delta: "−16.8% · 1.20×" },
+          { name: "Overlap Q8 (#1+#2)", sub: "bit-exact · 0 KL", val: 3386.7, rng: "3.36–3.39 s", color: "var(--ov)", delta: "−27.9% · 1.39×", win: true },
+          { name: "Overlap Q6-g16", sub: "KL 0.007 · 48/48", val: 3325.7, rng: "3.32–3.33 s", color: "var(--q6)", delta: "−29.3% · 1.41×" }
+        ]
+      },
+      { id: "2183", label: "2,183 tokens", unit: "ms", div: 1, dec: 0,
+        headline: "312 ms saved with bit-exact Q8 overlap (1.33× · −24.7%)",
+        detail: "2,307 tok/s · partial-chunk boundary verified bit-exact",
+        rows: [
+          { name: "Stock Q8", sub: "baseline", val: 1258.1, rng: "1,255–1,259 ms", color: "var(--base)", delta: "1.00×" },
+          { name: "Pipe Q8 (#1)", sub: "bit-exact · 0 KL", val: 1109.8, rng: "1,107–1,114 ms", color: "var(--pipe)", delta: "−11.8% · 1.13×" },
+          { name: "Pipe Q6 (#1+#3)", sub: "KL 0.011 · 47/48", val: 1050.8, rng: "1,050–1,052 ms", color: "var(--q6)", delta: "−16.4% · 1.20×" },
+          { name: "Overlap Q8 (#1+#2)", sub: "bit-exact · 0 KL", val: 946.3, rng: "935–948 ms", color: "var(--ov)", delta: "−24.7% · 1.33×", win: true },
+          { name: "Overlap Q6-g16", sub: "KL 0.007 · 48/48", val: 930.1, rng: "927–933 ms", color: "var(--q6)", delta: "−26.0% · 1.35×" }
+        ]
+      },
+      { id: "513", label: "513 tokens", unit: "ms", div: 1, dec: 1,
+        headline: "73.4 ms saved with bit-exact Q8 overlap (1.32× · −24.3%)",
+        detail: "2,264 tok/s · 512+1 chunk boundary matches stock token-for-token",
+        rows: [
+          { name: "Stock Q8", sub: "baseline", val: 300.0, rng: "299.1–300.4 ms", color: "var(--base)", delta: "1.00×" },
+          { name: "Pipe Q8 (#1)", sub: "bit-exact · 0 KL", val: 264.6, rng: "263.7–264.7 ms", color: "var(--pipe)", delta: "−11.8% · 1.13×" },
+          { name: "Pipe Q6 (#1+#3)", sub: "KL 0.011 · 47/48", val: 250.4, rng: "250.1–250.7 ms", color: "var(--q6)", delta: "−16.5% · 1.20×" },
+          { name: "Overlap Q8 (#1+#2)", sub: "bit-exact · 0 KL", val: 226.6, rng: "225.0–228.5 ms", color: "var(--ov)", delta: "−24.3% · 1.32×", win: true },
+          { name: "Overlap Q6-g16", sub: "KL 0.007 · 48/48", val: 222.8, rng: "221.4–224.3 ms", color: "var(--q6)", delta: "−25.7% · 1.35×" }
+        ]
+      }
+    ],
+    note: "Medians of 5 rotated guarded seeds (510–550), caching off, TC global + local + DF2 skip on. 100/100 exact retrieval answers and 100/100 matching output hashes vs stock Q8. Q6 KL measured over 48 forced positions × 202,048 logits."
+  },
+  nv31: {
+    title: "Full NVFP4 Glimmer (NVFP4=31) cold prefill · 2× RTX 3090",
+    legend: [
+      ["var(--base)", "Stock Q8 (TC + DF2 skip)"],
+      ["var(--pipe)", "CE-DMA pipelined Q8 (bit-exact)"],
+      ["var(--ov)", "CE-DMA overlap Q8 (bit-exact)"]
+    ],
+    subs: [
+      { id: "32768", label: "32,768 tokens", unit: "s", div: 1000, dec: 2,
+        headline: "4.11 s saved with bit-exact Q8 overlap (1.23× · −18.7%)",
+        detail: "1,492 → 1,835 tok/s · 12/12 exact and output-hash identical",
+        rows: [
+          { name: "Stock Q8", sub: "baseline", val: 21967.1, rng: "21.95–21.97 s", color: "var(--base)", delta: "1.00×" },
+          { name: "Pipe Q8 (#1)", sub: "bit-exact · 0 KL", val: 20214.5, rng: "20.21–20.23 s", color: "var(--pipe)", delta: "−7.9% · 1.09×" },
+          { name: "Overlap Q8 (#1+#2)", sub: "bit-exact · 0 KL", val: 17853.8, rng: "17.82–17.89 s", color: "var(--ov)", delta: "−18.7% · 1.23×", win: true }
+        ]
+      },
+      { id: "8192", label: "8,192 tokens", unit: "s", div: 1000, dec: 2,
+        headline: "1.06 s saved with bit-exact Q8 overlap (1.26× · −20.8%)",
+        detail: "1,611 → 2,034 tok/s · max-seq 65,536, 4 slots",
+        rows: [
+          { name: "Stock Q8", sub: "baseline", val: 5086.0, rng: "5.09–5.10 s", color: "var(--base)", delta: "1.00×" },
+          { name: "Pipe Q8 (#1)", sub: "bit-exact · 0 KL", val: 4664.0, rng: "4.66–4.67 s", color: "var(--pipe)", delta: "−8.4% · 1.09×" },
+          { name: "Overlap Q8 (#1+#2)", sub: "bit-exact · 0 KL", val: 4028.2, rng: "4.02–4.04 s", color: "var(--ov)", delta: "−20.8% · 1.26×", win: true }
+        ]
+      },
+      { id: "2183", label: "2,183 tokens", unit: "ms", div: 1, dec: 0,
+        headline: "248 ms saved with bit-exact Q8 overlap (1.22× · −18.1%)",
+        detail: "1,597 → 1,950 tok/s",
+        rows: [
+          { name: "Stock Q8", sub: "baseline", val: 1367.2, rng: "1,367–1,371 ms", color: "var(--base)", delta: "1.00×" },
+          { name: "Pipe Q8 (#1)", sub: "bit-exact · 0 KL", val: 1258.0, rng: "1,255–1,262 ms", color: "var(--pipe)", delta: "−8.0% · 1.09×" },
+          { name: "Overlap Q8 (#1+#2)", sub: "bit-exact · 0 KL", val: 1119.4, rng: "1,112–1,128 ms", color: "var(--ov)", delta: "−18.1% · 1.22×", win: true }
+        ]
+      },
+      { id: "513", label: "513 tokens", unit: "ms", div: 1, dec: 1,
+        headline: "64.9 ms saved with bit-exact Q8 overlap (1.25× · −19.5%)",
+        detail: "1,570 → 1,959 tok/s",
+        rows: [
+          { name: "Stock Q8", sub: "baseline", val: 326.8, rng: "325.4–327.3 ms", color: "var(--base)", delta: "1.00×" },
+          { name: "Pipe Q8 (#1)", sub: "bit-exact · 0 KL", val: 298.4, rng: "297.7–298.5 ms", color: "var(--pipe)", delta: "−8.7% · 1.10×" },
+          { name: "Overlap Q8 (#1+#2)", sub: "bit-exact · 0 KL", val: 261.9, rng: "261.9–263.1 ms", color: "var(--ov)", delta: "−19.5% · 1.25×", win: true }
+        ]
+      }
+    ],
+    note: "Medians of 3 rotated guarded seeds (510–530), NVFP4=31, U4S8_MSE=0, max-seq 65,536, 4 slots. 36/36 exact answers and 36/36 matching output hashes."
+  },
+  chat: {
+    title: "8,192-token chat with turn cache · 2× RTX 3090",
+    legend: [
+      ["var(--base)", "Stock Q8 + turn cache + TC + DF2 skip"],
+      ["var(--ov)", "Overlap Q8 + turn cache + TC + DF2 skip"]
+    ],
+    subs: [
+      { id: "both", label: "Edited chat · both turns", unit: "s", div: 1000, dec: 2,
+        headline: "1.28 s saved across both turns (−25.5%)",
+        detail: "7,866 tokens reused on turn 2 · 24/24 exact, 12/12 hash-identical",
+        rows: [
+          { name: "Stock Q8 · Turn 1", sub: "8,192 cold tokens", val: 4727.0, rng: "4.71–4.73 s", color: "var(--base)", delta: "prefill" },
+          { name: "Overlap Q8 · Turn 1", sub: "8,192 cold tokens", val: 3492.7, rng: "3.48–3.50 s", color: "var(--ov)", delta: "−26.1%", win: true },
+          { name: "Stock Q8 · Both turns", sub: "incl. generation", val: 5020.0, rng: "5.01–5.03 s", color: "var(--base)", delta: "1.00×" },
+          { name: "Overlap Q8 · Both turns", sub: "incl. generation", val: 3740.0, rng: "3.74–3.76 s", color: "var(--ov)", delta: "−25.5% · 1.34×", win: true }
+        ]
+      },
+      { id: "t2", label: "Follow-up turn 2 prefill", unit: "ms", div: 1, dec: 1,
+        headline: "Edited follow-up drops 228.4 → 189.8 ms (−16.9%)",
+        detail: "Unedited 25-token follow-up: 45.9 → 48.2 ms (+2.3 ms tiny-T DMA overhead)",
+        rows: [
+          { name: "Edited · Stock Q8", sub: "353 fresh / 7,866 cached", val: 228.4, rng: "227.5–229.2 ms", color: "var(--base)", delta: "1.00×" },
+          { name: "Edited · Overlap Q8", sub: "353 fresh / 7,866 cached", val: 189.8, rng: "188.8–191.0 ms", color: "var(--ov)", delta: "−16.9% · 1.20×", win: true },
+          { name: "Unedited · Stock Q8", sub: "25 fresh / 8,194 cached", val: 45.9, rng: "45.8–47.7 ms", color: "var(--base)", delta: "1.00×" },
+          { name: "Unedited · Overlap Q8", sub: "25 fresh / 8,194 cached", val: 48.2, rng: "48.2–49.0 ms", color: "var(--ov)", delta: "+5.0% (+2.3 ms)" }
+        ]
+      }
+    ],
+    note: "Medians of 3 repeats (seed 810), hybrid NVFP4=11 with SILEX_PREFIX_CACHE=1 and SILEX_GLIMMER_TURN_CACHE=1. Both-turns unedited chat dropped 4.84 → 3.61 s (−25.4%)."
+  },
+  micro: {
+    title: "Standalone per-call AllReduce latency · 2× RTX 3090",
+    legend: [
+      ["var(--base)", "Stock SM zero-copy"],
+      ["var(--pipe)", "Bit-exact Q8 pipelined"],
+      ["var(--q6)", "Lossy Q6 (prefill-only candidate)"]
+    ],
+    subs: [
+      { id: "t512", label: "T = 512 (3.83 MB Q8)", unit: "ms", div: 1, dec: 3, target: 0.95,
+        headline: "CE-DMA Q8 hits 0.834 ms/call — beating the < 0.95 ms target by 12%",
+        detail: "1.51× faster than stock Q8 (1.262 ms), bit-exact · raw bidir DMA = 0.688 ms",
+        rows: [
+          { name: "Stock SM Q8", sub: "sequential write→read", val: 1.262, rng: "131.3 ms / 104", color: "var(--base)", delta: "1.00×" },
+          { name: "Pipe SM Q8 (8+8)", sub: "bit-exact · MSHR limited", val: 1.088, rng: "113.2 ms / 104", color: "var(--pipe)", delta: "−13.8% · 1.16×" },
+          { name: "Stock SM Q6-g32", sub: "sequential · −28% bytes", val: 0.905, rng: "94.1 ms / 104", color: "var(--q6)", delta: "−28.3% · 1.39×" },
+          { name: "CE-DMA Q8 (S=8)", sub: "bit-exact · shipped #1", val: 0.834, rng: "86.7 ms / 104", color: "var(--ov)", delta: "−33.9% · 1.51×", win: true },
+          { name: "CE-DMA Q6-g16 (S=6)", sub: "−22% bytes · KL 0.007", val: 0.661, rng: "68.8 ms / 104", color: "var(--q6)", delta: "−47.6% · 1.91×" },
+          { name: "CE-DMA Q6-g32 (S=6)", sub: "−28% bytes · KL 0.011", val: 0.658, rng: "68.4 ms / 104", color: "var(--q6)", delta: "−47.9% · 1.92×" }
+        ]
+      },
+      { id: "t256", label: "T = 256 (1.92 MB Q8)", unit: "ms", div: 1, dec: 3,
+        headline: "CE-DMA Q8 hits 0.446 ms/call (1.42×) and hides ~84% behind compute",
+        detail: "Overlap microbench: +0.071 ms net AR overhead on 0.460 ms & 0.916 ms compute",
+        rows: [
+          { name: "Stock SM Q8", sub: "sequential write→read", val: 0.632, rng: "65.7 ms / 104", color: "var(--base)", delta: "1.00×" },
+          { name: "Pipe SM Q8 (6+6)", sub: "bit-exact", val: 0.558, rng: "58.0 ms / 104", color: "var(--pipe)", delta: "−11.7% · 1.13×" },
+          { name: "CE-DMA Q8 (S=4)", sub: "bit-exact · shipped", val: 0.446, rng: "46.4 ms / 104", color: "var(--ov)", delta: "−29.4% · 1.42×", win: true },
+          { name: "CE-DMA Q6-g32 (S=4)", sub: "bit-exact vs stock Q6", val: 0.363, rng: "37.8 ms / 104", color: "var(--q6)", delta: "−42.6% · 1.74×" },
+          { name: "CE-DMA Q6-g16 (S=4)", sub: "per-16 Q6", val: 0.358, rng: "37.2 ms / 104", color: "var(--q6)", delta: "−43.4% · 1.77×" }
+        ]
+      }
+    ],
+    note: "Standalone CUDA microbenchmark on unRaptor (GPU 0 PCIe 3.0 x8, GPU 1 PCIe 3.0 x16, PHB, asyncEngines=2). Hardware Copy Engines achieve 1.79× full-duplex PCIe speedup (0.688 ms bidir vs 1.232 ms D2H+H2D)."
+  }
+};
+
+const $ = id => document.getElementById(id);
+const viewSel = $("view"), subSel = $("sub");
+
+function fmt(val, div, dec, unit) {
+  const n = val / div;
+  return n.toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec }) + " " + unit;
+}
+
+function populateSub() {
+  const v = VIEWS[viewSel.value];
+  subSel.innerHTML = v.subs.map(s => `<option value="${s.id}">${s.label}</option>`).join("");
+}
+
+function render() {
+  const v = VIEWS[viewSel.value];
+  const s = v.subs.find(x => x.id === subSel.value) || v.subs[0];
+  $("title").textContent = v.title;
+  $("legend").innerHTML = v.legend.map(([c, l]) => `<span><i style="background:${c}"></i>${l}</span>`).join("");
+  $("rows").style.marginTop = s.target ? "14px" : "0";
+  const maxV = Math.max(...s.rows.map(r => r.val));
+  $("rows").innerHTML = s.rows.map((r, idx) => {
+    const pct = (100 * r.val / maxV).toFixed(2);
+    const tMark = (s.target && idx === 0)
+      ? `<div class="target-line" style="left:${(100 * s.target / maxV).toFixed(2)}%"><span class="target-tag">0.95 ms target</span></div>`
+      : (s.target ? `<div class="target-line" style="left:${(100 * s.target / maxV).toFixed(2)}%"></div>` : "");
+    return `<div class="row">
+      <div class="lbl">${r.name}<small>${r.sub}</small></div>
+      <div class="track"><div class="fill" style="width:${pct}%;background:${r.color}"></div>${tMark}</div>
+      <div class="val"><b>${fmt(r.val, s.div, s.dec, s.unit)}</b> <span class="rng">(${r.rng})</span><small class="${r.win ? "win" : ""}">${r.delta}</small></div>
+    </div>`;
+  }).join("");
+  $("headline").textContent = s.headline;
+  $("detail").textContent = s.detail;
+  $("note").textContent = v.note;
+}
+
+viewSel.addEventListener("change", () => { populateSub(); render(); });
+subSel.addEventListener("change", render);
+populateSub();
+render();
+</script>
+</body>
+</html>
