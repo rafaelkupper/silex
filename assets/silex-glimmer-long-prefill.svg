@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" width="1200" height="440" role="img" aria-labelledby="t d">
+  <title id="t">Muse-Glimmer cold 32,768-token prefill on one and two RTX 3090s</title>
+  <desc id="d">Median cold prefill time for a 32,768-token prompt with hybrid Glimmer weights. One RTX 3090 fell from 63.8 seconds to 24.6 seconds. Two RTX 3090s fell from 41.7 seconds to 15.4 seconds. Lower is better.</desc>
+  <defs>
+    <linearGradient id="amber">
+      <stop offset="0" stop-color="#bc5916"/>
+      <stop offset="1" stop-color="#ffa253"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.5" y="0.5" width="1199" height="439" rx="18" fill="#0c0e11" stroke="#272d35"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace">
+    <text x="36" y="47" font-size="21" fill="#f6f7f9" font-weight="700">Muse-Glimmer  ·  32,768-token cold prefill</text>
+    <text x="1164" y="47" font-size="16" fill="#a6b0bf" text-anchor="end">SECONDS  ·  LOWER IS BETTER</text>
+    <path d="M36 74H1164" stroke="#272d35"/>
+
+    <text x="36" y="104" font-size="16" fill="#ffa253" letter-spacing="1.1">2× RTX 3090  ·  PCIe 3.0, NO NVLINK</text>
+    <text x="36" y="149" font-size="19" fill="#e5e8ee">Recommended profile</text>
+    <rect x="398" y="132" width="640" height="20" rx="4" fill="#1b2027"/>
+    <rect x="398" y="132" width="153.6" height="20" rx="4" fill="url(#amber)"/>
+    <text x="1164" y="149" font-size="22" fill="#fff" text-anchor="end" font-weight="700">15.4 s</text>
+    <text x="36" y="193" font-size="19" fill="#a6b0bf">Original kernels</text>
+    <rect x="398" y="176" width="640" height="20" rx="4" fill="#1b2027"/>
+    <rect x="398" y="176" width="417.0" height="20" rx="4" fill="#758297"/>
+    <text x="1164" y="193" font-size="22" fill="#c4cbd5" text-anchor="end" font-weight="700">41.7 s</text>
+
+    <text x="36" y="240" font-size="16" fill="#ffa253" letter-spacing="1.1">1× RTX 3090</text>
+    <text x="36" y="285" font-size="19" fill="#e5e8ee">Recommended profile</text>
+    <rect x="398" y="268" width="640" height="20" rx="4" fill="#1b2027"/>
+    <rect x="398" y="268" width="246.2" height="20" rx="4" fill="url(#amber)"/>
+    <text x="1164" y="285" font-size="22" fill="#fff" text-anchor="end" font-weight="700">24.6 s</text>
+    <text x="36" y="329" font-size="19" fill="#a6b0bf">Original kernels</text>
+    <rect x="398" y="312" width="640" height="20" rx="4" fill="#1b2027"/>
+    <rect x="398" y="312" width="638.1" height="20" rx="4" fill="#758297"/>
+    <text x="1164" y="329" font-size="22" fill="#c4cbd5" text-anchor="end" font-weight="700">63.8 s</text>
+
+    <text x="398" y="374" font-size="15" fill="#a6b0bf" text-anchor="middle">0</text>
+    <text x="558" y="374" font-size="15" fill="#a6b0bf" text-anchor="middle">16</text>
+    <text x="718" y="374" font-size="15" fill="#a6b0bf" text-anchor="middle">32</text>
+    <text x="878" y="374" font-size="15" fill="#a6b0bf" text-anchor="middle">48</text>
+    <text x="1038" y="374" font-size="15" fill="#a6b0bf" text-anchor="middle">64</text>
+    <text x="36" y="417" font-size="16" fill="#a6b0bf">Medians of five matched prompts  ·  hybrid weights (mask 11)  ·  every retrieval answer exact  ·  2.7× and 2.6× faster</text>
+  </g>
+</svg>

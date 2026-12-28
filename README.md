@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="#whats-new">What's new</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#fidelity">Fidelity</a> ·
@@ -24,6 +25,8 @@
 Silex is a from-scratch engine for two models on one GPU family: Muse-Glimmer-1.5-30B and Qwen4-35B-A3B on Ampere (SM86). It uses no cuBLAS, PyTorch, or NCCL, runs two cards over plain PCIe 3.0 without NVLink, and serves an OpenAI-compatible HTTP/SSE API.
 
 - **Fast single stream.** Muse-Glimmer decodes at a 325 tok/s median (438 peak) across an 18-task coding suite on two 3090s and finishes it in 46.5 s, against 70.5 s for the earlier Strata INT4 reference on one card. In the [single-card comparison](#coding-throughput), one 3090 reached 250 tok/s in `U4xS8` mode and 222 tok/s with the published NVFP4 weights.
+- **[Long prompts](#long-prompts-on-one-and-two-rtx-3090s).** A cold 32,768-token Muse-Glimmer prompt now prefills in 15.4 s on two 3090s and 24.6 s on one, down from 41.7 s and 63.8 s.
+- **[Multi-turn chats](#conversation-reuse).** A follow-up to an 8,192-token chat reaches its first token in 84 to 97 ms on Qwen4 and 231 to 250 ms on Muse-Glimmer, even when the client edited the previous reply.
 - **[FP16 prefill](#fp16-prefill-on-one-rtx-3090).** One 3090 processed an 8,192-token prompt at 941 tok/s, up from 784 tok/s with the original kernel.
 - **The published weights, unconverted.** Silex computes directly on the Hugging Face NVFP4 safetensors. It loads in 4.5 to 6.8 s and matches the FP32 reference logits to a KL of 5.4e-6 on one card and 3.0e-5 on two.
 - **Exact speculative decoding.** A native DFlash-2 drafter proposes a tree of up to 24 candidate tokens per step and one CUDA-graphed pass verifies it, greedy or sampled (0-KL vs. Silex's own target distribution).
@@ -38,6 +41,29 @@ Silex is a from-scratch engine for two models on one GPU family: Muse-Glimmer-1.
 | Coding, 2× RTX 3090 | 325 tok/s median, 438 peak | 458 to 491 tok/s, 560 peak |
 | Coding, 1× RTX 3090 | 250 tok/s (U4xS8), 222 tok/s (lossless NVFP4) | 369 to 406 tok/s |
 | Also | Tool calling, 16-slot batching | Tool calling, vision, 16-slot batching, `256K` paged KV |
+
+## What's new
+
+**2026-12-28: faster long prompts and multi-turn chats.** Decode speed is unchanged. These changes cut the wait before the first token.
+
+<p align="center">
+  <img src="assets/silex-glimmer-long-prefill.svg" alt="Median cold prefill of a 32,768-token Muse-Glimmer prompt: two RTX 3090s fell from 41.7 s to 15.4 s and one RTX 3090 from 63.8 s to 24.6 s." width="100%" />
+</p>
+
+| Change | Before | Now | Output |
+|---|---:|---:|---|
+| Cold 32,768-token Glimmer prompt, 2× RTX 3090 | 41.7 s | **15.4 s** (2.7×) | Small floating-point differences |
+| Cold 32,768-token Glimmer prompt, 1× RTX 3090 | 63.8 s | **24.6 s** (2.6×) | Small floating-point differences |
+| Edited follow-up in an 8,192-token Glimmer chat, 2× / 1× | 6.74 s / 9.36 s | **231 ms / 250 ms** | Byte-identical in the sampled coding test |
+| Edited follow-up in an 8,192-token Qwen4 chat, 2× / 1× | 1.80 s / 1.72 s | **84 ms / 97 ms** | Identical arithmetic |
+| Eight-turn Qwen4 chat, 2× / 1× | 8.61 s / 8.28 s | **1.99 s / 2.08 s** | 32/32 answers correct |
+
+- **Conversation checkpoints.** Qwen4 and Glimmer reuse an earlier checkpoint when a client retries, edits a reply, strips reasoning or reformats a tool call. Unchanged Glimmer replies no longer miss the cache after speculative decoding. [Report](docs/conversation-prefill.md)
+- **Tensor Core attention for prefill.** Glimmer's 39 sliding-window layers join the 13 global layers on FP16 Tensor Cores, and draft work outside the final 2,048-token window is skipped. [Report](docs/conversation-prefill.md#cold-glimmer-prefill)
+- **Two-card AllReduce.** Prefill reductions now use both PCIe directions at once and overlap with compute. This cut a 32,768-token prefill by another 4.98 s with bit-identical logits, and raised two-card scaling over one card from 1.21× to 1.60×. [Report](docs/glimmer-allreduce.md)
+- **Serving defaults.** The [example profiles](configs/llama-swap.example.yaml) enable all of the above and unload idle models after five minutes. Compiled-in defaults are unchanged, so a bare daemon launch behaves as before. See [recommended settings](#recommended-settings).
+
+The Glimmer rows use hybrid weights (`SILEX_GLIMMER_NVFP4=11`) and are medians of five matched runs. The eight-turn chat is a single conversation per layout.
 
 ## Demo
 
@@ -106,6 +132,24 @@ python3 server/server.py \
 ```
 
 Point any OpenAI client at `http://127.0.0.1:8091/v1`. The server answers `POST /v1/chat/completions` (streaming and non-streaming, including `image_url` multimodal inputs and `<atem:function_calls>` tool calling), `GET /v1/models`, and `GET /health`. Prefix/KV cache reuse across turns is enabled by default, and native zero-dependency CUDA Vision (`build/silex-glimmer-vision`, lazy-loaded on first image at `0 MiB` idle VRAM) auto-enables when the checkpoint contains `vision_config` (disable with `--no-vision`). Check `/health` for `"quant"` and `"dflash2"` to confirm what loaded.
+
+#### Recommended settings
+
+The daemon's compiled-in defaults keep the original prefill kernels. For chats and long prompts, set these before launching the server. The [example profiles](configs/llama-swap.example.yaml) already do.
+
+```bash
+# Muse-Glimmer on one or two cards: edit-tolerant chat cache, Tensor Core attention, draft skipping
+export SILEX_PREFIX_CACHE=1 SILEX_GLIMMER_TURN_CACHE=1
+export SILEX_GLIMMER_TC_PREFILL=1 SILEX_GLIMMER_TC_LOCAL_PREFILL=1 SILEX_GLIMMER_DF2_PREFILL_SKIP=1
+
+# Two cards only: full-duplex, overlapped prefill AllReduce (bit-exact, +134 MiB VRAM per GPU)
+export SILEX_GLIMMER_PREFILL_AR_PIPE=1 SILEX_GLIMMER_PREFILL_AR_OVERLAP=1
+
+# Qwen4: one conversation checkpoint on slot 0
+export SILEX_PREFIX_CACHE=1
+```
+
+The two Tensor Core attention switches can change floating-point reduction order. In 60 sampled coding comparisons every response matched the original kernels byte for byte. The cache and AllReduce switches do not change the arithmetic. Cached entries are shared by every caller of one daemon, so set `SILEX_PREFIX_CACHE=0` when sessions must not share state.
 
 <details>
 <summary><strong>Single RTX 3090 and weight modes</strong></summary>
@@ -216,11 +260,20 @@ Expected in `MODELS_DIR`:
 
 </details>
 
-See [configs/llama-swap.example.yaml](configs/llama-swap.example.yaml) for a ready-to-adapt `llama-swap` configuration and [configs/custom-profile.example.env](configs/custom-profile.example.env) for optional machine/workload tuning overrides.
+See [configs/llama-swap.example.yaml](configs/llama-swap.example.yaml) for a ready-to-adapt `llama-swap` configuration with the recommended settings and a five-minute idle unload (`ttl: 300`), and [configs/custom-profile.example.env](configs/custom-profile.example.env) for optional machine/workload tuning overrides.
 
 ### Conversation reuse
 
 On one RTX 3090, an edited follow-up to an 8,192-token prompt reached its first token in **97 ms** for Qwen4 and **530 ms** for hybrid Glimmer (mask 11, U4S8 MSE) with checkpoint reuse alone. Stock Silex took 1,715 ms and 9,359 ms, respectively. These are medians of five matched chats. Glimmer reached **250 ms** with both Tensor Core attention switches and draft skipping. See [measurements, tradeoffs and reproduction steps](docs/conversation-prefill.md).
+
+| Edited follow-up, 8,192-token chat | Stock | Checkpoint | Checkpoint + faster prefill | Both turns |
+|---|---:|---:|---:|---:|
+| Qwen4, 1× RTX 3090 | 1,715 ms | **97 ms** | n/a | 3.49 s to 1.89 s |
+| Qwen4, 2× RTX 3090 | 1,801 ms | **84 ms** | n/a | 3.64 s to 1.94 s |
+| Glimmer, 1× RTX 3090 | 9,359 ms | 530 ms | **250 ms** | 18.83 s to 5.64 s |
+| Glimmer, 2× RTX 3090 | 6,741 ms | 356 ms | **231 ms** | 13.64 s to 5.04 s |
+
+Times are client time to first token. *Both turns* is wall time including generation, stock against the fastest setting. With the [two-card AllReduce changes](docs/glimmer-allreduce.md#two-gpu-conversation-with-turn-cache) added, a separate three-run check cut the same two-card Glimmer conversation by a further 25% (5.02 s to 3.74 s). Over HTTP, two streamed Python edits finished 31 to 35% sooner on Qwen4 and 54 to 61% sooner on Glimmer, with byte-identical responses.
 
 Set these environment variables on the daemon or its parent process before launch. Keep sending the full conversation. Silex compares the rendered token IDs and only reuses an exact prefix shorter than the new prompt. A hit saves prompt processing time. It does not expand the context limit. Entries live in one process and can be shared across requests with matching tokens. Disable reuse with `SILEX_PREFIX_CACHE=0` when requests must never share state.
 
@@ -244,6 +297,21 @@ With full NVFP4 weights, FP16 global attention increased prefill throughput by *
 The [2026-12-23 measurements](benchmarks/glimmer/prefill_and_decode_2026-12-23.json) used `a80758b`, DFlash-2, one slot, a 32K context pool and greedy decoding. Each mode ran once per length with the same synthetic log and no prefix reuse. Timing starts at request submission and ends after generation. Both modes returned all six codes in order at both lengths.
 
 An earlier instrumented prototype ran five pairs at 8,192 tokens with a 256K pool. Median throughput rose from 770.5 (769.2 to 774.0) to 916.9 (916.6 to 921.4) tok/s. All ten answers were exact.
+
+#### Long prompts on one and two RTX 3090s
+
+Median cold prefill in seconds with hybrid weights (`SILEX_GLIMMER_NVFP4=11`), caching off, five matched seeds per setting. Every configuration returned exact retrieval answers.
+
+| GPUs | Prompt tokens | Original kernels | Tensor Core attention + draft skip | + AllReduce pipe and overlap | Speedup | Prompt tok/s |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 8,192 | 9.40 | **5.29** | n/a | 1.78× | 872 to 1,549 |
+| 1 | 32,768 | 63.81 | **24.62** | n/a | 2.59× | 514 to 1,331 |
+| 2 | 8,192 | 6.80 | 4.69 | **3.39** | 2.01× | 1,204 to 2,419 |
+| 2 | 32,768 | 41.70 | 20.32 | **15.36** | 2.72× | 786 to 2,134 |
+
+The second card used to add little to prefill. With Tensor Core attention on, 41% of a two-card 32,768-token run was spent inside the cross-card reduction. Silex now moves those payloads through both GPUs' copy engines in both PCIe directions at once and overlaps them with the next microbatch's compute. The reduction step is bit-identical to the original across 9.7M compared logits, and decode speed is unchanged. With full NVFP4 weights the same change cut a two-card 32,768-token prefill from 21.97 s to 17.85 s.
+
+Details, ranges and reproduction steps are in the [attention report](docs/conversation-prefill.md#cold-glimmer-prefill) and the [AllReduce report](docs/glimmer-allreduce.md). Raw data: [`conversation_3090_2026-12-27.json`](benchmarks/conversation_3090_2026-12-27.json) and [`glimmer_allreduce_3090_2026-12-28.json`](benchmarks/glimmer_allreduce_3090_2026-12-28.json).
 
 #### Coding throughput
 
@@ -523,7 +591,7 @@ The full kernel-level write-up of the Qwen4 engine is in [`docs/architecture.md`
 **The Muse-Glimmer engine** lives in `src/glimmer/` and shares the scheduler, sampler, and server with the Qwen4 path. Its differences:
 
 1. **NVFP4 in place.** Scale-premultiplied 142-TFLOPS FP16 Tensor-Core kernels (`mma.m16n8k16.f16` with per-`K=64` FP32 flush, `SILEX_NVFP4_F16ACC=1` default) consume the published 4-bit weights directly, which is why startup takes seconds and prefill reaches `70–83 TFLOPS`. `SILEX_GLIMMER_NVFP4=0` swaps in INT8 Tensor-Core kernels over weights re-quantized at load.
-2. **Tensor parallelism on two cards.** Each GPU holds half of every MLP and half of the `202,048`-entry vocabulary. A fused 8-bit AllReduce over the same PCIe doorbell joins them inside the verify kernels.
+2. **Tensor parallelism on two cards.** Each GPU holds half of every MLP and half of the `202,048`-entry vocabulary. A fused 8-bit AllReduce over the same PCIe doorbell joins them inside the verify kernels. Prefill can instead send the same 8-bit payloads through both copy engines in full duplex and overlap them with compute ([report](docs/glimmer-allreduce.md)).
 3. **Tree speculation.** The 5-layer DFlash-2 assistant drafts a 15-token block, expanded into a calibrated tree of up to 24 nodes (16 on one card). One CUDA-graphed pass scores the whole tree. Greedy decoding keeps the longest verified branch, and sampling runs exact multi-branch rejection sampling over it.
 4. **Hybrid attention state & Prefix/KV cache reuse.** 39 of the 52 layers use a 2,048-token sliding window held in ring buffers, while the 13 global layers use a refcounted CoW paged KV cache. Complete system prefixes (at the first `<|eot|>`) and multi-turn histories are snapshotted automatically across global pages, 39 SWA rings, and 5 DFlash-2 KV rings for `23–35×` faster multi-turn TTFT with exact `16/16` greedy parity.
 5. **Zero-dependency native Vision.** `silex-glimmer-vision` decodes PNG/JPEG/BMP/GIF via vendored `stb_image.h`, applies exact Lanczos-3 `smart_resize`, and runs the 50-layer mixed-precision ViT (`MXFP8` + `W4A16 NVFP4`, FP32 residual stream) + adapter + projection directly from shard 5 (`1.62 GiB` lazy-loaded on first image, `~50–65 ms/image`, closer to HF FP32 than HF `torch.bfloat16`).
@@ -560,7 +628,7 @@ All compiled-in defaults are hardware- and language-neutral and need no tuning.
 
 ### Muse-Glimmer-1.5-30B variables
 
-The defaults give lossless NVFP4 and exact tree speculation. The one you are most likely to change is `SILEX_GLIMMER_NVFP4` on a single card.
+The defaults give lossless NVFP4 and exact tree speculation. The one you are most likely to change is `SILEX_GLIMMER_NVFP4` on a single card. The prefill and turn-cache switches below default to off in the binary and are turned on by the [recommended settings](#recommended-settings).
 
 | Variable | Default | Scope / Purpose |
 |---|---|---|
