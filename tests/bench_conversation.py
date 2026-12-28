@@ -70,6 +70,28 @@ def fixture(tok, vocab, arch, length, seed, case):
         return [(first, eos, codes[0])]
     if case == "retry":
         return [(first, eos, codes[0])] * 2
+
+    def next_turn(code):
+        ids, _ = render()
+        (start,) = [i for i in range(len(ids)) if ids[i:i + len(needle)] == needle]
+        ids[start:start + len(needle)] = document
+        return ids, eos, code
+
+    if case == "dialogue":
+        turns = [(first, eos, codes[0])]
+        names = ("Cedar", "Quartz")
+        for turn, edit in enumerate(("exact", "space", "label", "exact", "label", "space", "exact")):
+            previous = turn % 2
+            current = 1 - previous
+            prefix = {"exact": "", "space": " ", "label": names[previous] + ": "}[edit]
+            messages.append({"role": "assistant", "content": prefix + str(codes[previous])})
+            extra = "".join(f"Inspection {10000 + 8 * turn + i}: station {rng.randrange(500)} "
+                            f"recorded {rng.randrange(9999)} units.\n" for i in range(8))
+            question = extra + f"What is the code for {names[current]}? Digits only."
+            messages.append({"role": "user", "content": question})
+            turns.append(next_turn(codes[current]))
+        return turns
+
     if case == "miss":
         messages[0]["content"] = "Revised " + system
     if case == "tool":
@@ -84,10 +106,7 @@ def fixture(tok, vocab, arch, length, seed, case):
         answer = str(codes[0]) if case == "follow" else f"Cedar: {codes[0]}"
         messages.append({"role": "assistant", "content": answer})
     messages.append({"role": "user", "content": "What is the code for Quartz? Digits only."})
-    second, _ = render()
-    (offset,) = [i for i in range(len(second)) if second[i:i + len(needle)] == needle]
-    second[offset:offset + len(needle)] = document
-    return [(first, eos, codes[0]), (second, eos, codes[1])]
+    return [(first, eos, codes[0]), next_turn(codes[1])]
 
 
 def measure(engine, tok, prompt, seed, temperature):
@@ -123,7 +142,7 @@ def main():
     parser.add_argument("--arch", choices=("glimmer", "qwen4"), required=True)
     parser.add_argument("--tokenizer", required=True)
     parser.add_argument("--lengths", nargs="+", type=int, default=[8192])
-    parser.add_argument("--case", choices=("cold", "retry", "follow", "rewrite", "tool", "miss"),
+    parser.add_argument("--case", choices=("cold", "retry", "follow", "rewrite", "tool", "miss", "dialogue"),
                         nargs="+", default=["rewrite"])
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--seed", type=int, default=400)
@@ -140,7 +159,8 @@ def main():
         if "--dflash2" in args.daemon and not ready["dflash2"]:
             raise RuntimeError("DFlash-2 failed to load")
         print(json.dumps({"ready": ready, "temperature": args.temperature}), flush=True)
-        warmup = fixture(tok, vocab, args.arch, 1024, args.seed - 1, args.case[0])
+        warmup_case = "cold" if args.case[0] == "dialogue" else args.case[0]
+        warmup = fixture(tok, vocab, args.arch, 1024, args.seed - 1, warmup_case)
         evictions = 0
         for prompt in warmup:
             row = measure(engine, tok, prompt, args.seed - 1, args.temperature)
